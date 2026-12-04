@@ -1,0 +1,141 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+    paths-ignore:
+      - "README.md"
+      - "docs/RFC-*.md"
+  pull_request:
+    paths-ignore:
+      - "README.md"
+      - "docs/RFC-*.md"
+  schedule:
+    # Weekly supply-chain & cross-platform verification (Monday 04:00 UTC)
+    - cron: "0 4 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  CARGO_NET_RETRY: "10"
+  RUST_BACKTRACE: "1"
+
+jobs:
+  fmt:
+    name: Format
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - run: cargo fmt --all -- --check
+
+  deny:
+    name: Dependency & Security Audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check advisories bans licenses sources
+
+  clippy:
+    name: Clippy
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: clippy
+          cache-on-failure: true
+      - run: cargo clippy --locked --profile ci --all-targets -- -D warnings
+
+  test-and-eval:
+    name: Test & Golden Eval (Linux)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: taiki-e/install-action@nextest
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: test-eval-linux
+          cache-on-failure: true
+      - name: Run unit & adversarial tests (nextest)
+        run: cargo nextest run --locked --cargo-profile ci --profile ci
+      - name: Run doc-tests
+        run: cargo test --locked --profile ci --doc
+      - name: Run Single-Turn Golden Snapshot evals
+        run: cargo run --locked --profile ci -- eval
+      - name: Upload JUnit test report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: nextest-junit-linux
+          path: target/nextest/ci/junit.xml
+          if-no-files-found: ignore
+          retention-days: 7
+
+  cross-platform:
+    name: Test & Eval (${{ matrix.os }})
+    if: github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    needs: [fmt, clippy]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: taiki-e/install-action@nextest
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: test-eval-${{ matrix.os }}
+          cache-on-failure: true
+      - name: Run tests (nextest)
+        run: cargo nextest run --locked --cargo-profile ci --profile ci
+      - name: Run Single-Turn Golden Snapshot evals
+        run: cargo run --locked --profile ci -- eval
+
+  release-check:
+    name: Release Build & Binary Size
+    if: github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    needs: [clippy, test-and-eval]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-linux
+          cache-on-failure: true
+      - name: Build optimized release binary
+        run: cargo build --locked --release --bin just-martin
+      - name: Smoke-test release binary (eval)
+        run: ./target/release/just-martin eval
+      - name: Report release binary size
+        shell: bash
+        run: |
+          SIZE_BYTES=$(stat -c%s target/release/just-martin)
+          SIZE_MIB=$(awk "BEGIN { printf \"%.2f\", $SIZE_BYTES / 1048576 }")
+          echo "### Release Binary Size (x86_64-unknown-linux-gnu)" >> "$GITHUB_STEP_SUMMARY"
+          echo "- \`just-martin\`: **${SIZE_MIB} MiB** (${SIZE_BYTES} bytes)" >> "$GITHUB_STEP_SUMMARY"

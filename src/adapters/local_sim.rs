@@ -1,0 +1,277 @@
+use crate::cognition::SocialEngine;
+use crate::core::seams::{AdapterSeam, SeamError};
+use crate::core::types::{
+    ActiveScope, EventFrame, InboundEvent, InboundEventKind, OutboundAction, TrustTier,
+};
+use crate::emotion::state_machine::decay_room_tempo;
+use crate::memory::dreaming::DreamingRunner;
+use async_trait::async_trait;
+use std::io::{self, BufRead, Write};
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+use tokio_util::sync::CancellationToken;
+
+/// Local CLI `AdapterSeam` implementation for interactive simulation and testing.
+pub struct LocalSimAdapter;
+
+#[async_trait]
+impl AdapterSeam for LocalSimAdapter {
+    fn platform(&self) -> &str {
+        "local-sim"
+    }
+
+    async fn send(&self, action: OutboundAction) -> Result<Option<String>, SeamError> {
+        match action {
+            OutboundAction::Text { text, .. } => println!("  Martin: {text}"),
+            OutboundAction::Reaction { emoji, .. } => println!("  Martin reacted: {emoji}"),
+            OutboundAction::Sticker { phash, .. } => println!("  Martin sent sticker: {phash}"),
+        }
+        Ok(Some(format!(
+            "sim-out-{}",
+            &uuid::Uuid::new_v4().simple().to_string()[..8]
+        )))
+    }
+
+    fn parse_inbound(&self, raw: serde_json::Value) -> Result<InboundEvent, SeamError> {
+        serde_json::from_value(raw).map_err(|e| SeamError::Adapter(e.to_string()))
+    }
+}
+
+/// Interactive CLI multi-user group chat & private DM simulator for V0/V1 verification.
+pub async fn run_local_sim(
+    engine: &SocialEngine,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let adapter = LocalSimAdapter;
+    let mut current_scope = ActiveScope::group("local-sim", "dev-group")?;
+    let mut current_actor = ("alice".to_string(), "老王".to_string(), TrustTier::Member);
+
+    println!("=== Just-Martin V1 Local Social Simulator ===");
+    println!("Commands:");
+    println!("  /group <id>                Switch to group chat");
+    println!("  /dm <user_id>              Switch to private DM");
+    println!(
+        "  /as <id> <name> <tier>     Switch speaker (tier: owner|trusted|member|unknown|bot)"
+    );
+    println!("  /edit <event_id> <text>    Simulate in-place message edit");
+    println!("  /recall <event_id>         Simulate message recall tombstone");
+    println!("  /remind <secs> <text>      Schedule a timed reminder in worker_tasks");
+    println!("  /dream                     Run one-shot offline Dreaming consolidation");
+    println!("  /search <query>            Test Chinese jieba-rs FTS5 + wiki recall");
+    println!(
+        "  /state                     Inspect live (decayed) RoomTempo & injected Wiki context"
+    );
+    println!("  /quit                      Exit");
+    println!("Tip: Prefix message with `@martin` to mention the bot.\n");
+
+    let stdin = io::stdin();
+    loop {
+        print!(
+            "[{} | {}({})] > ",
+            current_scope,
+            current_actor.1,
+            current_actor.2.as_str()
+        );
+        io::stdout().flush()?;
+        let mut line = String::new();
+        if stdin.lock().read_line(&mut line)? == 0 {
+            break;
+        }
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line == "/quit" {
+            break;
+        }
+        if let Some(id) = line.strip_prefix("/group ") {
+            current_scope = ActiveScope::group("local-sim", id.trim())?;
+            println!("-> Switched to {current_scope}");
+            continue;
+        }
+        if let Some(id) = line.strip_prefix("/dm ") {
+            current_scope = ActiveScope::private("local-sim", id.trim())?;
+            println!("-> Switched to {current_scope}");
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("/as ") {
+            let parts: Vec<&str> = rest.split_whitespace().collect();
+            if parts.len() >= 3 {
+                let tier = match parts[2].to_ascii_lowercase().as_str() {
+                    "owner" => TrustTier::Owner,
+                    "trusted" => TrustTier::Trusted,
+                    "unknown" => TrustTier::Unknown,
+                    "bot" => TrustTier::Bot,
+                    _ => TrustTier::Member,
+                };
+                current_actor = (parts[0].to_string(), parts[1].to_string(), tier);
+                println!(
+                    "-> Now speaking as {} ({:?})",
+                    current_actor.1, current_actor.2
+                );
+            }
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("/edit ") {
+            if let Some((target_id, new_text)) = rest.trim().split_once(' ') {
+                let updated = engine.memory.apply_message_edit(
+                    &current_scope,
+                    target_id.trim(),
+                    &current_actor.0,
+                    new_text.trim(),
+                )?;
+                println!("-> Edit `{}` applied={updated}", target_id.trim());
+            }
+            continue;
+        }
+        if let Some(target_id) = line.strip_prefix("/recall ") {
+            let ts = now_ms();
+            let seq = engine
+                .memory
+                .tombstone_recall(&current_scope, target_id.trim(), ts)?;
+            println!(
+                "-> Recalled `{}` (seq={:?}), FTS & Wiki + historical blobs scrubbed.",
+                target_id.trim(),
+                seq
+            );
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("/remind ") {
+            if let Some((secs_str, msg)) = rest.trim().split_once(' ')
+                && let Ok(secs) = secs_str.trim().parse::<i64>()
+            {
+                let now = now_ms();
+                let tid = format!("rem-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
+                engine.memory.insert_worker_task(
+                    &tid,
+                    &current_scope,
+                    "sim-cli",
+                    &current_actor.0,
+                    current_actor.2,
+                    msg.trim(),
+                    "[\"schedule_reminder\"]",
+                    "SCHEDULED",
+                    Some(now + secs.max(1) * 1_000),
+                    now,
+                )?;
+                println!("-> Scheduled reminder `{tid}` in {secs}s: {}", msg.trim());
+            }
+            continue;
+        }
+        if line == "/dream" {
+            let runner = DreamingRunner::new(Arc::clone(&engine.memory), Arc::clone(&engine.llm));
+            let out = runner.run_once(None, CancellationToken::new()).await?;
+            println!(
+                "-> Dreaming {} complete: scopes_updated={}, cas_conflicts={}, archived={}",
+                out.run_id,
+                out.scopes_updated.len(),
+                out.cas_conflicts.len(),
+                out.archived_members
+            );
+            continue;
+        }
+        if let Some(q) = line.strip_prefix("/search ") {
+            let res = engine.memory.recall(&current_scope, q.trim(), None, 5)?;
+            println!(
+                "-> Wiki hits: {}, Transcript hits: {}",
+                res.wiki_chunks.len(),
+                res.transcript_excerpts.len()
+            );
+            for w in res.wiki_chunks {
+                println!("   [wiki:{}#{}] {}", w.filename, w.heading, w.excerpt);
+            }
+            for t in res.transcript_excerpts {
+                println!(
+                    "   [ev:{} id={}] {}: {}",
+                    t.seq, t.event_id, t.actor_name, t.text
+                );
+            }
+            continue;
+        }
+        if line == "/state" {
+            let now = now_ms();
+            let raw_tempo = engine.memory.load_room_tempo(&current_scope, now)?;
+            let latest_seq = engine.memory.latest_scope_seq(&current_scope)?;
+            let tempo = decay_room_tempo(&raw_tempo, current_scope.is_group(), now, latest_seq);
+            let injected = engine.memory.get_injected_context(
+                &current_scope,
+                None,
+                &[current_actor.0.clone()],
+            )?;
+            println!(
+                "-> RoomTempo (decayed): {}({})",
+                tempo.tag.as_str(),
+                tempo.level.value()
+            );
+            println!(
+                "-> Intraday Highlights: {}",
+                injected.intraday_highlights.len()
+            );
+            for h in injected.intraday_highlights {
+                println!("   * [ev:{}] {}: {}", h.seq, h.actor_name, h.text);
+            }
+            continue;
+        }
+
+        let ts = now_ms();
+        let ev_id = format!("sim-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
+        let mentions_bot = line.contains("@martin") || line.contains("@马丁");
+        let ev = InboundEvent {
+            event_id: ev_id.clone(),
+            seq: None,
+            ts,
+            platform: "local-sim".to_string(),
+            scope: current_scope.clone(),
+            channel_id: current_scope.to_key(),
+            actor_id: current_actor.0.clone(),
+            actor_name: current_actor.1.clone(),
+            trust_tier: current_actor.2,
+            kind: InboundEventKind::Message,
+            text: Some(line.to_string()),
+            reply_to_event_id: None,
+            target_event_id: None,
+            mentions_bot,
+            attachments: vec![],
+        };
+        let frame = EventFrame {
+            frame_id: format!("frame-{ev_id}"),
+            scope: current_scope.clone(),
+            platform: "local-sim".to_string(),
+            channel_id: current_scope.to_key(),
+            events: vec![ev],
+            started_at: ts,
+            closed_at: ts,
+        };
+
+        let outcome = engine
+            .handle_frame(&frame, None, true, CancellationToken::new())
+            .await?;
+        let cache_str = outcome
+            .token_usage
+            .as_ref()
+            .map(|u| {
+                format!(
+                    " | tok={}/{} (cached={})",
+                    u.input_tokens, u.output_tokens, u.cached_tokens
+                )
+            })
+            .unwrap_or_default();
+        println!(
+            "  [event_id={ev_id} | gate={:?} | provider={} ({}ms) | salience={}{cache_str}]",
+            outcome.gate_action,
+            outcome.decision_provider,
+            outcome.decision_latency_ms,
+            outcome.salience
+        );
+        if let Some(out) = outcome.outbound {
+            let _ = adapter.send(out).await;
+        }
+    }
+    Ok(())
+}
+
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as i64
+}

@@ -1,0 +1,84 @@
+[package]
+name = "just-martin"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+description = "Social-Native AI Agent Harness for group chats and private DMs"
+
+[[bin]]
+name = "just-martin"
+path = "src/main.rs"
+# All unit tests live in the library target; skipping the empty bin test harness
+# avoids compiling and linking a duplicate ~18 MB test binary on every test run.
+test = false
+
+[dependencies]
+async-trait = "0.1"
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+hex = { version = "0.4", default-features = false, features = ["alloc"] }
+jieba-rs = "0.8"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+rusqlite = { version = "0.37", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+thiserror = "2"
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-tungstenite = { version = "0.26", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] }
+tokio-util = "0.7"
+tracing = { version = "0.1", default-features = false, features = ["std"] }
+tracing-subscriber = { version = "0.3", default-features = false, features = ["ansi", "env-filter", "fmt", "smallvec"] }
+url = "2"
+uuid = { version = "1", default-features = false, features = ["v4"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+dbg_macro = "warn"
+todo = "warn"
+
+[profile.dev]
+# Line tables keep full file:line backtraces for this crate while avoiding full DWARF/PDB bloat.
+debug = "line-tables-only"
+
+# Strip debuginfo from third-party dependencies in dev/test/ci to cut cold compile time,
+# linker I/O, PDB/DWARF size, and CI rust-cache footprint without losing crate backtraces.
+[profile.dev.package."*"]
+debug = false
+
+# Optimize only runtime-hot dictionary decompression/segmentation crates in dev & test
+# so tests and `eval` stay fast without slowing cold dependency compilation.
+[profile.dev.package.jieba-rs]
+opt-level = 2
+
+[profile.dev.package.cedarwood]
+opt-level = 2
+
+[profile.dev.package.zstd]
+opt-level = 2
+
+[profile.dev.package.zstd-safe]
+opt-level = 2
+
+[profile.dev.package.libflate]
+opt-level = 2
+
+[profile.dev.package.libflate_lz77]
+opt-level = 2
+
+[profile.ci]
+inherits = "dev"
+debug = "line-tables-only"
+# Single-shot CI builds are faster and produce much smaller rust-cache entries without incremental state.
+incremental = false
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"

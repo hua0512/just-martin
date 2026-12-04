@@ -1,0 +1,85 @@
+{
+  "$comment": "Model Quirks & Cross-Provider Calibration Kept as Data (arXiv:2608.23953). Switch System 1 / System 2 backends without touching core loops.",
+  "decisionRouter": {
+    "primary": "decision-openai-luna",
+    "fallbackChain": [
+      "decision-jev",
+      "decision-local-logprobs",
+      "decision-system0-rules"
+    ],
+    "liveDeadlineMs": 300,
+    "circuitBreaker": {
+      "failureRatioThreshold": 0.3,
+      "windowSeconds": 20,
+      "openDurationMs": 30000
+    }
+  },
+  "profiles": {
+    "decision-openai-luna": {
+      "kind": "openai-decisions",
+      "endpoint": "https://api.openai.com/v1/decisions",
+      "model": "gpt-6-luna",
+      "supportsNativeBatch": true,
+      "maxBatchQuestions": 400,
+      "supportsVision": true,
+      "calibration": {
+        "default": { "method": "platt", "a": 0.92, "b": -0.15 },
+        "gate.action": { "method": "platt", "a": 0.92, "b": -0.15, "targetFprThreshold": 0.84, "maxEntropy": 0.55 },
+        "gate.inspect_vision": { "targetFprThreshold": 0.78 }
+      }
+    },
+    "decision-jev": {
+      "kind": "jev-api",
+      "endpoint": "https://api.typesafe.ai/v1/decide",
+      "supportsNativeBatch": true,
+      "maxBatchQuestions": 32,
+      "supportsVision": false,
+      "calibration": {
+        "default": { "method": "platt", "a": 1.0, "b": 0.0 },
+        "gate.action": { "method": "platt", "a": 1.0, "b": 0.0, "targetFprThreshold": 0.80, "maxEntropy": 0.55 }
+      }
+    },
+    "decision-local-logprobs": {
+      "kind": "llm-as-jev",
+      "$note": "Single-step logprobs extraction (arXiv:2610.02076). Disable thinking & keep requestTemperature=1.0 to avoid collapsed logprobs.",
+      "model": "qwen3-4b-instruct",
+      "supportsNativeBatch": false,
+      "maxBatchQuestions": 16,
+      "supportsVision": false,
+      "disableThinking": true,
+      "requestTemperature": 1.0,
+      "logitTemperature": 1.75,
+      "topLogprobs": 16,
+      "maxUnassignedMass": 0.25,
+      "calibration": {
+        "default": { "method": "platt", "a": 1.0, "b": 0.0 },
+        "gate.action": { "method": "platt", "a": 1.0, "b": 0.0, "targetFprThreshold": 0.84, "maxEntropy": 0.50 }
+      }
+    },
+    "decision-system0-rules": {
+      "kind": "system0-rules",
+      "supportsNativeBatch": true,
+      "maxBatchQuestions": 64,
+      "supportsVision": false,
+      "failClosedActions": ["DELEGATE_SLOW", "inspect_vision"]
+    },
+    "chat-fast": {
+      "kind": "openai-compatible",
+      "model": "deepseek-chat",
+      "supportsPrefixCaching": true,
+      "minPrefixCacheTokens": 1024,
+      "temperature": 0.85,
+      "maxOutputTokens": 240,
+      "stripMarkdownLists": true
+    },
+    "agent-strong": {
+      "kind": "anthropic-compatible",
+      "model": "claude-sonnet-5-5",
+      "supportsPrefixCaching": true,
+      "minPrefixCacheTokens": 1024,
+      "cacheControlBreakpoints": ["zone1", "zone2", "zone3"],
+      "temperature": 0.4,
+      "maxToolSteps": 12
+    }
+  }
+}
