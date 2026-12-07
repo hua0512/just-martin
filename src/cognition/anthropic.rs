@@ -106,21 +106,47 @@ pub fn build_anthropic_payload(
     }
 
     let mut messages: Vec<serde_json::Value> = Vec::new();
-    let turns = &input.prompt.transcript_turns;
-    for (idx, turn) in turns.iter().enumerate() {
-        let is_last_turn = idx + 1 == turns.len();
-        let mut block = serde_json::json!({
+    for turn in &input.prompt.transcript_turns {
+        if turn.content.trim().is_empty() {
+            continue;
+        }
+        let block = serde_json::json!({
             "type": "text",
             "text": turn.content,
         });
-        // Place Zone 3 breakpoint on the last stable Zone 3 turn (before Zone 4 volatile tail)
-        if is_last_turn && has_bp("zone3") {
-            block["cache_control"] = serde_json::json!({ "type": "ephemeral" });
+        // Merge consecutive same-role turns so Anthropic always sees strictly alternating roles
+        if let Some(last) = messages.last_mut()
+            && last["role"] == turn.role
+            && let Some(arr) = last["content"].as_array_mut()
+        {
+            arr.push(block);
+        } else {
+            messages.push(serde_json::json!({
+                "role": turn.role,
+                "content": [block],
+            }));
         }
-        messages.push(serde_json::json!({
-            "role": turn.role,
-            "content": [block],
-        }));
+    }
+
+    // Place Zone 3 breakpoint on the last stable non-empty Zone 3 block (before Zone 4 volatile tail)
+    if has_bp("zone3")
+        && let Some(last_msg) = messages.last_mut()
+        && let Some(arr) = last_msg["content"].as_array_mut()
+        && let Some(last_blk) = arr.last_mut()
+    {
+        last_blk["cache_control"] = serde_json::json!({ "type": "ephemeral" });
+    }
+
+    // Anthropic `/v1/messages` strictly requires `messages[0].role == "user"` (rejects leading `assistant` with HTTP 400).
+    // Step-compaction OFFSET, early recalls, or scheduled reminders can leave an assistant turn first -> prepend user anchor!
+    if messages.first().is_some_and(|m| m["role"] == "assistant") {
+        messages.insert(
+            0,
+            serde_json::json!({
+                "role": "user",
+                "content": [{ "type": "text", "text": "<context_continued/>" }],
+            }),
+        );
     }
 
     let mut tail_blocks: Vec<serde_json::Value> = Vec::new();
@@ -157,13 +183,16 @@ pub fn build_anthropic_payload(
         }));
     }
 
-    serde_json::json!({
+    let mut body = serde_json::json!({
         "model": cfg.model,
         "max_tokens": input.max_tokens,
         "temperature": cfg.temperature,
-        "system": system_blocks,
         "messages": messages,
-    })
+    });
+    if !system_blocks.is_empty() {
+        body["system"] = serde_json::Value::Array(system_blocks);
+    }
+    body
 }
 
 fn media_to_anthropic_block(media: &DecisionMediaPart) -> Option<serde_json::Value> {
@@ -186,7 +215,8 @@ fn media_to_anthropic_block(media: &DecisionMediaPart) -> Option<serde_json::Val
                 "data": b64,
             }
         }))
-    } else if raw.starts_with("https://") || raw.starts_with("http://") {
+    } else if raw.starts_with("https://") {
+        // Anthropic rejects plaintext `http://` image URLs; only HTTPS or System-0 base64 data URIs are permitted.
         Some(serde_json::json!({
             "type": "image",
             "source": {
@@ -259,13 +289,18 @@ impl LlmSeam for AnthropicCompatibleLlm {
             })
             .collect();
 
-        let mut system_block = serde_json::json!({
-            "type": "text",
-            "text": input.system_prompt,
-        });
-        if self.has_breakpoint("zone1") {
-            system_block["cache_control"] = serde_json::json!({ "type": "ephemeral" });
-        }
+        let system_blocks = if input.system_prompt.trim().is_empty() {
+            Vec::new()
+        } else {
+            let mut system_block = serde_json::json!({
+                "type": "text",
+                "text": input.system_prompt,
+            });
+            if self.has_breakpoint("zone1") {
+                system_block["cache_control"] = serde_json::json!({ "type": "ephemeral" });
+            }
+            vec![system_block]
+        };
 
         let mut messages: Vec<serde_json::Value> = vec![serde_json::json!({
             "role": "user",
@@ -289,15 +324,27 @@ impl LlmSeam for AnthropicCompatibleLlm {
             if input.cancel.is_cancelled() {
                 return Err(SeamError::Cancelled);
             }
+            let is_final_step = step + 1 == max_steps;
             let mut body = serde_json::json!({
                 "model": self.cfg.model,
                 "max_tokens": input.max_tokens,
                 "temperature": self.cfg.temperature,
-                "system": [system_block.clone()],
                 "messages": messages,
             });
+            if !system_blocks.is_empty() {
+                body["system"] = serde_json::Value::Array(system_blocks.clone());
+            }
+            // Keep `tools` defined on the final step whenever prior steps invoked tools
+            // (Anthropic requires `tools` whenever `tool_use`/`tool_result` blocks exist in `messages`),
+            // and disable further tool calls via `tool_choice: { type: "none" }` so the model synthesizes cleanly.
             if !tools_json.is_empty() {
-                body["tools"] = serde_json::Value::Array(tools_json.clone());
+                if !is_final_step {
+                    body["tools"] = serde_json::Value::Array(tools_json.clone());
+                    body["tool_choice"] = serde_json::json!({ "type": "auto" });
+                } else if !tools_called.is_empty() {
+                    body["tools"] = serde_json::Value::Array(tools_json.clone());
+                    body["tool_choice"] = serde_json::json!({ "type": "none" });
+                }
             }
 
             let req = self
@@ -336,8 +383,11 @@ impl LlmSeam for AnthropicCompatibleLlm {
                 match blk.kind.as_str() {
                     "text" => {
                         let t = blk.text.unwrap_or_default();
-                        step_texts.push(t.clone());
-                        assistant_blocks.push(serde_json::json!({ "type": "text", "text": t }));
+                        // Never push empty text blocks (Anthropic rejects `text: ""` with HTTP 400!)
+                        if !t.trim().is_empty() {
+                            step_texts.push(t.clone());
+                            assistant_blocks.push(serde_json::json!({ "type": "text", "text": t }));
+                        }
                     }
                     "tool_use" => {
                         let id = blk.id.unwrap_or_else(|| format!("tu-{step}"));
@@ -358,7 +408,10 @@ impl LlmSeam for AnthropicCompatibleLlm {
                 last_text = step_texts.join("\n");
             }
 
-            if tool_calls.is_empty() || parsed.stop_reason.as_deref() != Some("tool_use") {
+            if is_final_step
+                || tool_calls.is_empty()
+                || parsed.stop_reason.as_deref() != Some("tool_use")
+            {
                 return Ok(ToolLoopOutput {
                     text: last_text,
                     steps_used: step + 1,
@@ -467,7 +520,7 @@ mod tests {
         let cfg = AnthropicConfig {
             endpoint: "https://api.anthropic.com/v1/messages".into(),
             api_key: "test".into(),
-            model: "claude-sonnet-5-5".into(),
+            model: "claude-sonnet-4-5".into(),
             temperature: 0.4,
             cache_breakpoints: vec!["zone1".into(), "zone2".into(), "zone3".into()],
         };
@@ -503,5 +556,176 @@ mod tests {
             payload["messages"][0]["content"][2]["source"]["type"],
             "base64"
         );
+
+        // Leading assistant turn (e.g. after step-compaction OFFSET) must prepend a synthetic user message!
+        let leading_asst = GenerateTextInput {
+            tier: LlmTier::Strong,
+            prompt: FourZonePrompt {
+                static_prefix: "Z1".into(),
+                low_freq_memory_block: String::new(),
+                transcript_turns: vec![
+                    ChatTurn {
+                        role: "assistant".into(),
+                        content: "之前的回复".into(),
+                    },
+                    ChatTurn {
+                        role: "user".into(),
+                        content: "新问题".into(),
+                    },
+                ],
+                transient_tail: String::new(),
+            },
+            max_tokens: 100,
+            media: vec![DecisionMediaPart {
+                phash: "http".into(),
+                mime_type: "image/png".into(),
+                data_or_url: "http://example.com/plain.png".into(), // Plaintext HTTP must be dropped!
+            }],
+            cancel: CancellationToken::new(),
+        };
+        let p2 = build_anthropic_payload(&cfg, &leading_asst);
+        assert_eq!(p2["messages"][0]["role"], "user");
+        assert_eq!(p2["messages"][1]["role"], "assistant");
+        // Plaintext http:// image was dropped -> user message has only its text block
+        assert_eq!(p2["messages"][2]["content"].as_array().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn anthropic_tool_loop_keeps_tools_with_tool_choice_none_on_final_synthesis_step() {
+        use crate::core::seams::{ToolExecutor, ToolSpec};
+        use crate::core::types::{ActiveScope, TrustTier};
+        use std::sync::Mutex;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        struct EchoTool;
+        #[async_trait]
+        impl ToolExecutor for EchoTool {
+            fn definitions(&self, _tier: TrustTier) -> Vec<ToolSpec> {
+                vec![ToolSpec {
+                    name: "echo".into(),
+                    description: "echo".into(),
+                    parameters_schema: serde_json::json!({"type": "object"}),
+                }]
+            }
+            async fn execute(
+                &self,
+                _tool_name: &str,
+                _arguments: serde_json::Value,
+                _ctx: &ToolCallContext,
+                _cancel: CancellationToken,
+            ) -> Result<String, String> {
+                Ok("tool-output-ok".into())
+            }
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
+        let captured_srv = Arc::clone(&captured);
+
+        let srv = tokio::spawn(async move {
+            for step in 0..2 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let mut content_len: Option<usize> = None;
+                let mut header_end: Option<usize> = None;
+                loop {
+                    let n = sock.read(&mut tmp).await.unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                    if header_end.is_none()
+                        && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        header_end = Some(pos + 4);
+                        let hdr = String::from_utf8_lossy(&buf[..pos]);
+                        for line in hdr.lines() {
+                            if let Some(v) =
+                                line.to_ascii_lowercase().strip_prefix("content-length:")
+                            {
+                                content_len = v.trim().parse().ok();
+                            }
+                        }
+                    }
+                    if let (Some(he), Some(cl)) = (header_end, content_len)
+                        && buf.len() >= he + cl
+                    {
+                        break;
+                    }
+                }
+                let body_bytes = &buf[header_end.unwrap_or(buf.len())..];
+                let req_json: serde_json::Value =
+                    serde_json::from_slice(body_bytes).unwrap_or(serde_json::json!({}));
+                captured_srv.lock().unwrap().push(req_json);
+
+                let resp_body = if step == 0 {
+                    serde_json::json!({
+                        "content": [
+                            { "type": "text", "text": "   " },
+                            { "type": "tool_use", "id": "tu_1", "name": "echo", "input": {} }
+                        ],
+                        "stop_reason": "tool_use",
+                        "usage": { "input_tokens": 50, "output_tokens": 10 }
+                    })
+                    .to_string()
+                } else {
+                    serde_json::json!({
+                        "content": [{ "type": "text", "text": "final-synthesized-answer" }],
+                        "stop_reason": "end_turn",
+                        "usage": { "input_tokens": 80, "output_tokens": 12 }
+                    })
+                    .to_string()
+                };
+                let http_resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    resp_body.len(),
+                    resp_body
+                );
+                sock.write_all(http_resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        let llm = AnthropicCompatibleLlm::new(AnthropicConfig {
+            endpoint: format!("http://{addr}/v1/messages"),
+            api_key: "test-key".into(),
+            model: "claude-sonnet-4-5".into(),
+            temperature: 0.2,
+            cache_breakpoints: vec!["zone1".into()],
+        });
+        let out = llm
+            .run_tool_loop(ToolLoopInput {
+                system_prompt: "SYS".into(),
+                goal: "run echo".into(),
+                active_scope: ActiveScope::group("qq", "1").unwrap(),
+                channel_id: "1".into(),
+                trigger_event_id: "e1".into(),
+                requester_id: "u1".into(),
+                effective_tier: TrustTier::Member,
+                executor: Arc::new(EchoTool),
+                max_steps: 2,
+                max_tokens: 200,
+                cancel: CancellationToken::new(),
+            })
+            .await
+            .unwrap();
+        srv.await.unwrap();
+
+        assert_eq!(out.text, "final-synthesized-answer");
+        assert_eq!(out.steps_used, 2);
+        assert_eq!(out.tools_called, vec!["echo".to_string()]);
+
+        let reqs = captured.lock().unwrap();
+        assert_eq!(reqs.len(), 2);
+        assert_eq!(reqs[0]["tool_choice"]["type"], "auto");
+        // Final synthesis step MUST keep `tools` defined AND disable tool invocation via `tool_choice: {"type": "none"}`!
+        assert!(reqs[1]["tools"].as_array().is_some_and(|a| a.len() == 1));
+        assert_eq!(reqs[1]["tool_choice"]["type"], "none");
+        // Assistant history message MUST NOT include empty whitespace-only text block!
+        let asst_blocks = reqs[1]["messages"][1]["content"].as_array().unwrap();
+        assert_eq!(asst_blocks.len(), 1);
+        assert_eq!(asst_blocks[0]["type"], "tool_use");
     }
 }

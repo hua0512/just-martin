@@ -9,29 +9,33 @@ use crate::core::seams::{
 use crate::core::types::{
     ActiveScope, ActorStance, ActorStanceTag, AnswerStatus, AttachmentKind, ChatTurn,
     DecisionAnswer, DecisionContext, DecisionMediaPart, DecisionQuestion, EventFrame,
-    FourZonePrompt, GateAction, InboundEventKind, LlmTier, OrdinalLevel, OutboundAction,
-    RoomTempoTag, StanceDelta, StanceReason, TempoDelta, TokenUsage, TrustTier,
+    FourZonePrompt, GateAction, InboundEvent, InboundEventKind, LlmTier, OrdinalLevel,
+    OutboundAction, RoomTempoTag, StanceDelta, StanceReason, TempoDelta, TokenUsage, TrustTier,
     UntrustedEventSummary,
 };
 use crate::decision::DecisionRouter;
 use crate::emotion::state_machine::{
-    compute_gate_modulation, decay_actor_stance, decay_room_tempo, format_affect_tail,
-    next_actor_stance, next_room_tempo,
+    compute_gate_modulation, decay_actor_stance_with_turns, decay_room_tempo_with_turns,
+    format_affect_tail, next_actor_stance_with_turns, next_room_tempo_with_turns,
 };
 use crate::harness::firewall::{
     ScopeFirewall, SingleActorLoopGuard, SlowBrainBudgetGuard, escape_xml_text,
     format_escaped_msg_tag,
 };
-use crate::memory::store::ScopedMemoryStore;
+use crate::memory::store::{MemoryError, ScopedMemoryStore};
 use crate::persona::PersonaRegistry;
 use crate::skills::SearchApiConfig;
-use crate::skills::web_read::extract_http_urls;
+use crate::skills::web_read::{MAX_IMAGE_BYTES, extract_http_urls, fetch_public_image_as_data_uri};
 use async_trait::async_trait;
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio_util::sync::CancellationToken;
+
+const MAX_DATA_URI_LEN: usize = 6 * 1024 * 1024; // ~4 MiB raw image base64-encoded
+const DEFAULT_GLOBAL_SLOW_CONCURRENCY: usize = 8;
 
 /// Configuration for one LLM tier (`VoiceFast`, `WorkerStrong`, or `Vision`).
 #[derive(Debug, Clone)]
@@ -47,8 +51,8 @@ pub struct LlmTierConfig {
 /// - Full-body Barge-in cancellation;
 /// - `cached_tokens` telemetry across OpenAI (`prompt_tokens_details.cached_tokens`),
 ///   DeepSeek (`prompt_cache_hit_tokens`), and Anthropic-proxy (`cache_read_input_tokens`) schemas;
-/// - Multimodal `image_url` blocks for `LlmTier::Vision`;
-/// - Multi-step function-calling `run_tool_loop` bounded by `max_steps` with XML tool-result sandboxing.
+/// - Multimodal `image_url` blocks for `LlmTier::Vision` (receives verified `data:image/...;base64,...`);
+/// - Multi-step function-calling `run_tool_loop` with tool-disabled final-step synthesis and strict `null` content.
 pub struct OpenAiCompatibleLlm {
     fast_client: reqwest::Client,
     strong_client: reqwest::Client,
@@ -199,7 +203,6 @@ impl LlmSeam for OpenAiCompatibleLlm {
         };
 
         if !input.media.is_empty() {
-            // Multimodal OpenAI content array on the final user message (for `LlmTier::Vision`)
             let mut parts: Vec<serde_json::Value> = Vec::new();
             let existing_user = if messages
                 .last()
@@ -248,7 +251,6 @@ impl LlmSeam for OpenAiCompatibleLlm {
             .bearer_auth(&tier_cfg.api_key)
             .json(&body);
 
-        // Wrap BOTH send() AND full response body json() inside cancel select so Barge-in cancels streaming/body wait!
         let parsed: ChatCompletionResp = tokio::select! {
             _ = input.cancel.cancelled() => return Err(SeamError::Cancelled),
             res = async {
@@ -311,15 +313,24 @@ impl LlmSeam for OpenAiCompatibleLlm {
             if input.cancel.is_cancelled() {
                 return Err(SeamError::Cancelled);
             }
+            let is_final_step = step + 1 == max_steps;
             let mut body = serde_json::json!({
                 "model": tier_cfg.model,
                 "temperature": tier_cfg.temperature,
                 "max_tokens": input.max_tokens,
                 "messages": messages,
             });
+            // Keep `tools` defined on the final step whenever prior steps invoked tools
+            // (strict OpenAI/vLLM servers require `tools` when `tool_calls`/`role: "tool"` exist),
+            // and force pure final synthesis via `tool_choice: "none"`.
             if !tools_json.is_empty() {
-                body["tools"] = serde_json::Value::Array(tools_json.clone());
-                body["tool_choice"] = serde_json::json!("auto");
+                if !is_final_step {
+                    body["tools"] = serde_json::Value::Array(tools_json.clone());
+                    body["tool_choice"] = serde_json::json!("auto");
+                } else if !tools_called.is_empty() {
+                    body["tools"] = serde_json::Value::Array(tools_json.clone());
+                    body["tool_choice"] = serde_json::json!("none");
+                }
             }
 
             let req = self
@@ -358,7 +369,7 @@ impl LlmSeam for OpenAiCompatibleLlm {
             }
 
             let calls = choice.message.tool_calls.unwrap_or_default();
-            if calls.is_empty() {
+            if is_final_step || calls.is_empty() {
                 return Ok(ToolLoopOutput {
                     text: last_text,
                     steps_used: step + 1,
@@ -367,7 +378,7 @@ impl LlmSeam for OpenAiCompatibleLlm {
                 });
             }
 
-            // Record assistant message containing the requested tool_calls
+            // Record assistant message preserving JSON `null` when `content` is `None` (strict OpenAI spec!)
             let raw_calls_json: Vec<serde_json::Value> = calls
                 .iter()
                 .map(|c| {
@@ -383,11 +394,10 @@ impl LlmSeam for OpenAiCompatibleLlm {
                 .collect();
             messages.push(serde_json::json!({
                 "role": "assistant",
-                "content": choice.message.content.unwrap_or_default(),
+                "content": choice.message.content,
                 "tool_calls": raw_calls_json,
             }));
 
-            // Execute each tool through System-0-sandboxed `ToolExecutor`
             for call in calls {
                 tools_called.push(call.function.name.clone());
                 let args: serde_json::Value =
@@ -488,11 +498,12 @@ impl LlmSeam for MockFastLlm {
     }
 }
 
-/// Owned RAII guard releasing `SlowBrainBudgetGuard`'s per-scope concurrency slot
-/// even across detached async tasks, early `?` returns, cancellations, or panics!
+/// Owned RAII guard releasing BOTH `SlowBrainBudgetGuard`'s per-scope concurrency slot
+/// AND the global `Semaphore` permit even across detached async tasks, early `?` returns, or panics!
 pub struct OwnedSlowSlotGuard {
     budget: Arc<Mutex<SlowBrainBudgetGuard>>,
     scope: ActiveScope,
+    _global_permit: Option<OwnedSemaphorePermit>,
 }
 
 impl Drop for OwnedSlowSlotGuard {
@@ -504,6 +515,21 @@ impl Drop for OwnedSlowSlotGuard {
     }
 }
 
+/// Post-delivery persistence plan committed ONLY AFTER `adapter.send(...)` succeeds,
+/// storing the real platform `message_id` into `events.event_id` so `is_reply_to_bot` works in production!
+#[derive(Debug, Clone)]
+pub struct OutboundPersistencePlan {
+    pub scope: ActiveScope,
+    pub channel_id: String,
+    pub reply_to_event_id: String,
+    pub primary_actor_id: String,
+    pub primary_tier: TrustTier,
+    pub text: String,
+    pub artifact_placeholder: Option<String>,
+    pub corrective_hint: Option<String>,
+    pub now_ts: i64,
+}
+
 /// Deferred slow-brain job returned when `defer_slow_worker = true`, enabling `AgentRuntime`
 /// to release the fast-chat `InFlightGuard` immediately and run `SlowWorker` in the background.
 pub struct PendingSlowTask {
@@ -511,8 +537,10 @@ pub struct PendingSlowTask {
     pub channel_id: String,
     pub primary_event_id: String,
     pub primary_actor_id: String,
+    pub primary_tier: TrustTier,
     pub now_ts: i64,
     pub persist_events: bool,
+    pub defer_outbound_persist: bool,
     pub updated_tempo_tag: RoomTempoTag,
     pub task_input: SlowTaskInput,
     pub zone1_prefix: String,
@@ -545,6 +573,7 @@ pub struct TurnOutcome {
     pub decision_latency_ms: u64,
     pub degraded_reason: Option<DegradedReason>,
     pub outbound: Option<OutboundAction>,
+    pub persistence_plan: Option<OutboundPersistencePlan>,
     pub salience: f64,
     pub token_usage: Option<TokenUsage>,
     pub pending_slow_task: Option<PendingSlowTask>,
@@ -572,6 +601,7 @@ pub struct SocialEngine {
     pub voiced_max_output_tokens: u32,
     loop_guard: Mutex<SingleActorLoopGuard>,
     slow_budget: Arc<Mutex<SlowBrainBudgetGuard>>,
+    global_slow_semaphore: Arc<Semaphore>,
     /// Per-scope `(reply_turn_count, pending_next_turn_corrective, last_ts)` for Depth-0 Zone 4 drift anchoring.
     persona_drift_state: Mutex<DriftStateMap>,
 }
@@ -602,6 +632,7 @@ impl SocialEngine {
             voiced_max_output_tokens: 320,
             loop_guard: Mutex::new(SingleActorLoopGuard::default()),
             slow_budget: Arc::new(Mutex::new(SlowBrainBudgetGuard::default())),
+            global_slow_semaphore: Arc::new(Semaphore::new(DEFAULT_GLOBAL_SLOW_CONCURRENCY)),
             persona_drift_state: Mutex::new(HashMap::new()),
         }
     }
@@ -650,8 +681,13 @@ impl SocialEngine {
         self
     }
 
-    /// Synchronous convenience entry point: executes slow-brain tasks inline before returning.
-    /// Used by Single-Turn Golden Snapshot evals, direct CLI tests, and unit tests.
+    pub fn with_global_slow_concurrency(mut self, max_concurrent: usize) -> Self {
+        self.global_slow_semaphore = Arc::new(Semaphore::new(max_concurrent.max(1)));
+        self
+    }
+
+    /// Synchronous convenience entry point: executes slow-brain tasks inline and commits persistence immediately.
+    /// Used by Single-Turn Golden Snapshot evals, direct CLI simulator, and unit tests.
     pub async fn handle_frame(
         &self,
         frame: &EventFrame,
@@ -659,73 +695,155 @@ impl SocialEngine {
         persist_events: bool,
         cancel: CancellationToken,
     ) -> Result<TurnOutcome, Box<dyn std::error::Error + Send + Sync>> {
-        self.handle_frame_dispatch(frame, as_of_seq, persist_events, false, cancel)
+        self.handle_frame_dispatch(frame, as_of_seq, persist_events, false, false, cancel)
             .await
     }
 
-    /// Runtime-aware entry point: when `defer_slow_worker = true`, returns `TurnOutcome.pending_slow_task`
-    /// so `AgentRuntime` can release the fast-chat `InFlightGuard` and run `execute_pending_slow_task`
-    /// asynchronously without stalling subsequent casual messages in the group.
+    /// Runtime-aware entry point:
+    /// - When `defer_slow_worker = true`, returns `TurnOutcome.pending_slow_task` so `AgentRuntime`
+    ///   can release the fast-chat `InFlightGuard` and run `execute_pending_slow_task` asynchronously.
+    /// - When `defer_outbound_persist = true`, returns `TurnOutcome.persistence_plan` WITHOUT writing
+    ///   `bot_reply` yet so `AgentRuntime` calls `commit_outbound_delivery` AFTER `adapter.send` succeeds
+    ///   with the real platform `message_id` (enabling `is_reply_to_bot` in production!).
     pub async fn handle_frame_dispatch(
         &self,
         frame: &EventFrame,
         as_of_seq: Option<i64>,
         persist_events: bool,
         defer_slow_worker: bool,
+        defer_outbound_persist: bool,
         cancel: CancellationToken,
     ) -> Result<TurnOutcome, Box<dyn std::error::Error + Send + Sync>> {
-        let now_ts = frame.closed_at;
+        let host_now = host_now_ms();
+        let now_ts = if frame.closed_at > 0 {
+            frame.closed_at
+        } else {
+            host_now
+        };
+        let rate_now_ts = if persist_events { host_now } else { now_ts };
 
-        // Stage 0.1: Persist inbound events, apply in-place Edits, or execute cascade Recalls inside spawn_blocking
+        // Stage 0.1: Persist inbound events, apply authorized Recalls & Edits inside spawn_blocking
         let mem = Arc::clone(&self.memory);
         let fw = self.firewall.clone();
         let frame_clone = frame.clone();
-        let msg_seqs: Vec<i64> = tokio::task::spawn_blocking(
-            move || -> Result<Vec<i64>, Box<dyn std::error::Error + Send + Sync>> {
+        struct Stage0Persist {
+            seqs: Vec<i64>,
+            edited: Vec<String>,
+            recalled: std::collections::HashSet<String>,
+        }
+        let stage0 = tokio::task::spawn_blocking(
+            move || -> Result<Stage0Persist, Box<dyn std::error::Error + Send + Sync>> {
                 let mut seqs = Vec::new();
+                let mut edited = Vec::new();
+                let mut recalled = std::collections::HashSet::new();
                 if persist_events {
                     for ev in &frame_clone.events {
-                        if ev.kind == InboundEventKind::Recall {
-                            if let Some(target) = ev.target_event_id.as_deref() {
-                                mem.tombstone_recall(&frame_clone.scope, target, ev.ts)?;
-                            }
-                            continue;
-                        }
-                        if ev.kind == InboundEventKind::Edit
-                            && let (Some(target), Some(new_text)) =
-                                (ev.target_event_id.as_deref(), ev.text.as_deref())
-                        {
-                            let _ = mem.apply_message_edit(
-                                &frame_clone.scope,
-                                target,
-                                &ev.actor_id,
-                                new_text,
-                            )?;
-                        }
                         let eff_tier = fw.resolve_effective_tier(
                             &ev.platform,
                             &ev.actor_id,
                             ev.trust_tier,
                             &ev.scope,
                         );
+                        if ev.kind == InboundEventKind::Recall {
+                            if let Some(target) = ev.target_event_id.as_deref() {
+                                let rec_ts = if ev.ts > 0 { ev.ts } else { host_now };
+                                match mem.tombstone_recall(
+                                    &frame_clone.scope,
+                                    target,
+                                    &ev.actor_id,
+                                    eff_tier,
+                                    rec_ts,
+                                ) {
+                                    Ok(_) => {
+                                        recalled.insert(target.to_string());
+                                    }
+                                    Err(MemoryError::PolicyViolation(msg)) => {
+                                        tracing::warn!(
+                                            scope = %frame_clone.scope,
+                                            actor = %ev.actor_id,
+                                            target = %target,
+                                            error = %msg,
+                                            "rejected unauthorized recall"
+                                        );
+                                    }
+                                    Err(e) => return Err(Box::new(e)),
+                                }
+                            }
+                            continue;
+                        }
+                        if ev.kind == InboundEventKind::Edit
+                            && let (Some(target), Some(new_text)) =
+                                (ev.target_event_id.as_deref(), ev.text.as_deref())
+                            && mem.apply_message_edit(
+                                &frame_clone.scope,
+                                target,
+                                &ev.actor_id,
+                                new_text,
+                            )?
+                        {
+                            edited.push(target.to_string());
+                        }
                         let mut normalized = ev.clone();
                         normalized.trust_tier = eff_tier;
+                        if normalized.ts <= 0 {
+                            normalized.ts = host_now;
+                        }
                         let s = mem.append_inbound_event(&normalized, 0.1)?;
                         if ev.kind == InboundEventKind::Message {
-                            seqs.push(s);
+                            if mem.is_event_recalled(&frame_clone.scope, &ev.event_id)? {
+                                recalled.insert(ev.event_id.clone());
+                            } else {
+                                seqs.push(s);
+                            }
                         }
                     }
                 }
-                Ok(seqs)
+                Ok(Stage0Persist {
+                    seqs,
+                    edited,
+                    recalled,
+                })
             },
         )
         .await??;
+        let Stage0Persist {
+            seqs: msg_seqs,
+            edited: edited_targets,
+            recalled: recalled_msg_ids,
+        } = stage0;
 
-        let msg_events: Vec<_> = frame
+        // Coalesce any in-frame `Edit` onto matching `Message` events in memory so Stage 1 / Stage 2
+        // NEVER evaluate stale pre-edit text! Drop any message already tombstoned by a racing Recall.
+        let mut msg_events: Vec<InboundEvent> = frame
             .events
             .iter()
-            .filter(|e| e.kind == InboundEventKind::Message)
+            .filter(|e| {
+                e.kind == InboundEventKind::Message && !recalled_msg_ids.contains(&e.event_id)
+            })
+            .cloned()
             .collect();
+        for ev in &frame.events {
+            if ev.kind == InboundEventKind::Edit
+                && let Some(target_id) = ev.target_event_id.as_deref()
+            {
+                if let Some(m) = msg_events
+                    .iter_mut()
+                    .find(|m| m.event_id == target_id && m.actor_id == ev.actor_id)
+                {
+                    m.text = ev.text.clone();
+                    m.mentions_bot = m.mentions_bot || ev.mentions_bot;
+                } else if ev.mentions_bot
+                    && (!persist_events || edited_targets.iter().any(|t| t == target_id))
+                {
+                    // Standalone post-debounce edit that added `@bot` -> promote as active edited turn
+                    let mut promoted = ev.clone();
+                    promoted.kind = InboundEventKind::Message;
+                    promoted.event_id = target_id.to_string();
+                    msg_events.push(promoted);
+                }
+            }
+        }
+
         if msg_events.is_empty() {
             return Ok(TurnOutcome {
                 gate_action: GateAction::Ignore,
@@ -733,6 +851,7 @@ impl SocialEngine {
                 decision_latency_ms: 0,
                 degraded_reason: None,
                 outbound: None,
+                persistence_plan: None,
                 salience: 0.1,
                 token_usage: None,
                 pending_slow_task: None,
@@ -744,7 +863,7 @@ impl SocialEngine {
             return Err(Box::new(SeamError::Cancelled));
         }
 
-        // Stage 0.3: Offload ALL local DB/disk reads (pre-fetch, reply_to_bot check, affect state, latest seq)
+        // Stage 0.3: Offload ALL local DB/disk reads (pre-fetch, reply_to_bot check, affect state + per-scope turn counts)
         let active_actor_ids: Vec<String> = msg_events.iter().map(|e| e.actor_id.clone()).collect();
         let query_text: String = msg_events
             .iter()
@@ -765,10 +884,12 @@ impl SocialEngine {
         let query_for_recall = query_text.clone();
         let mem2 = Arc::clone(&self.memory);
         let scope_mask = self.persona.load_scope_mask(&frame.scope);
+        let msg_last_seq_opt = msg_seqs.last().copied();
         let (
             injected,
             pre_recalled,
             raw_tempo,
+            tempo_elapsed_turns,
             raw_active_stances,
             recent_bot_replies,
             reply_to_bot_flags,
@@ -778,15 +899,28 @@ impl SocialEngine {
                 let injected = mem2.get_injected_context(&scope_c, as_of_seq, &active_actor_ids)?;
                 let pre_recalled = mem2.recall(&scope_c, &query_for_recall, as_of_seq, 3)?;
                 let tempo = mem2.load_room_tempo(&scope_c, now_ts)?;
-                let latest_seq = mem2.latest_scope_seq(&scope_c)?;
-                // Deduplicate active stances by `actor_id` (not mutable nickname!) preserving order
-                let mut stances: Vec<(String, String, ActorStance)> = Vec::new();
+                let latest_seq = match msg_last_seq_opt {
+                    Some(s) => s,
+                    None => mem2.latest_scope_seq_at(&scope_c, as_of_seq)?,
+                };
+                // Per-scope turn count isolates Group A's affect decay from Group B's traffic!
+                let tempo_turns =
+                    mem2.count_scope_messages_between(&scope_c, tempo.updated_seq, latest_seq)?;
+                // Deduplicate active stances by `actor_id` preserving raw undecayed state + per-scope turns
+                let mut stances: Vec<(String, String, ActorStance, i64)> = Vec::new();
                 let mut rtb_flags = Vec::with_capacity(ev_actor_pairs.len());
                 for (aid, aname, reply_id) in &ev_actor_pairs {
-                    if !stances.iter().any(|(existing_id, _, _)| existing_id == aid)
+                    if !stances
+                        .iter()
+                        .any(|(existing_id, _, _, _)| existing_id == aid)
                         && let Some(st) = mem2.load_actor_stance(&scope_c, aid)?
                     {
-                        stances.push((aid.clone(), aname.clone(), st));
+                        let st_turns = mem2.count_scope_messages_between(
+                            &scope_c,
+                            st.updated_seq,
+                            latest_seq,
+                        )?;
+                        stances.push((aid.clone(), aname.clone(), st, st_turns));
                     }
                     let is_bot_reply = match reply_id.as_deref() {
                         Some(rid) => mem2.is_reply_to_bot(&scope_c, rid)?,
@@ -795,11 +929,12 @@ impl SocialEngine {
                     rtb_flags.push(is_bot_reply);
                 }
                 let recent_replies =
-                    mem2.count_recent_bot_replies(&scope_c, now_ts - 3 * 60_000)?;
+                    mem2.count_recent_bot_replies(&scope_c, rate_now_ts - 3 * 60_000)?;
                 Ok((
                     injected,
                     pre_recalled,
                     tempo,
+                    tempo_turns,
                     stances,
                     recent_replies,
                     rtb_flags,
@@ -809,21 +944,17 @@ impl SocialEngine {
         )
         .await??;
 
-        let last_seq = msg_seqs
-            .last()
-            .copied()
-            .or(as_of_seq)
-            .unwrap_or(scope_latest_seq);
+        let last_seq = msg_last_seq_opt.unwrap_or(scope_latest_seq);
 
-        // Apply pure dual-clock lazy decay immediately on read so stale `RoomTempo` / `ActorStance`
-        // NEVER persist indefinitely across neutral follow-up messages!
+        // Apply pure read-time dual-clock lazy decay using PER-SCOPE turn counts (zero cross-scope bleed!)
+        // Keep `raw_active_stances` intact so `next_actor_stance_with_turns` NEVER double-decays!
         let is_group = frame.scope.is_group();
-        let tempo = decay_room_tempo(&raw_tempo, is_group, now_ts, last_seq);
+        let tempo = decay_room_tempo_with_turns(&raw_tempo, is_group, now_ts, tempo_elapsed_turns);
         let mut active_stances: Vec<(String, String, ActorStance)> = raw_active_stances
-            .into_iter()
-            .map(|(aid, aname, st)| {
-                let decayed = decay_actor_stance(&st, is_group, now_ts, last_seq);
-                (aid, aname, decayed)
+            .iter()
+            .map(|(aid, aname, raw_st, st_turns)| {
+                let decayed = decay_actor_stance_with_turns(raw_st, is_group, now_ts, *st_turns);
+                (aid.clone(), aname.clone(), decayed)
             })
             .collect();
 
@@ -844,8 +975,7 @@ impl SocialEngine {
             .max()
             .unwrap_or(TrustTier::Unknown);
 
-        // Select `primary_ev` by priority `(tier >= Member, addresses_bot, tier)` breaking ties by latest,
-        // so an UNKNOWN troll with `@martin` NEVER hijacks an Owner/Member frame or slow-brain delegation!
+        // Select `primary_ev` by priority `(tier >= Member, addresses_bot, tier)` breaking ties by latest
         let mut primary_idx = msg_events.len() - 1;
         let mut best_prio = (false, false, TrustTier::Bot);
         for (idx, ((ev, &rtb), &tier)) in msg_events
@@ -860,21 +990,29 @@ impl SocialEngine {
                 primary_idx = idx;
             }
         }
-        let primary_ev = msg_events[primary_idx];
+        let primary_ev = &msg_events[primary_idx];
         let primary_tier = effective_tiers[primary_idx];
         let mentions_bot = msg_events
             .iter()
             .zip(reply_to_bot_flags.iter())
             .any(|(e, &rtb)| e.mentions_bot || rtb);
 
-        // Observe speakers & check read-only loop cooldown on the resolved `primary_ev`
-        // (eval/dry-run mode `persist_events == false` stays strictly side-effect-free!)
+        // Check `is_cooled_down` on `primary_ev` BEFORE observing bystander speakers in the same frame!
         let cooled_down = if persist_events {
             let mut guard = self.loop_guard.lock().unwrap_or_else(|e| e.into_inner());
-            for ev in &msg_events {
-                guard.observe_speaker(&frame.scope, &ev.actor_id);
+            if guard.is_cooled_down(
+                &frame.scope,
+                &primary_ev.actor_id,
+                primary_tier,
+                rate_now_ts,
+            ) {
+                true
+            } else {
+                for (ev, &tier) in msg_events.iter().zip(effective_tiers.iter()) {
+                    guard.observe_speaker(&frame.scope, &ev.actor_id, tier, rate_now_ts);
+                }
+                false
             }
-            guard.is_cooled_down(&frame.scope, &primary_ev.actor_id, now_ts)
         } else {
             false
         };
@@ -885,51 +1023,56 @@ impl SocialEngine {
                 decision_latency_ms: 0,
                 degraded_reason: None,
                 outbound: None,
+                persistence_plan: None,
                 salience: 0.1,
                 token_usage: None,
                 pending_slow_task: None,
             });
         }
 
-        // Build `slow_goal` and `trusted_urls` STRICTLY from `effective_tier >= Member` events
-        // (blocks UNKNOWN users from smuggling malicious task instructions or URLs into a Member's debounce frame!)
+        // Build `slow_goal`, `trusted_urls`, and Vision `raw_media` STRICTLY from `effective_tier >= Member` events!
         let mut trusted_urls = Vec::new();
         let mut slow_goal_parts = Vec::new();
+        let mut raw_media = Vec::new();
         for (ev, &eff_tier) in msg_events.iter().zip(effective_tiers.iter()) {
-            if eff_tier >= TrustTier::Member
-                && let Some(txt) = ev.text.as_deref()
-            {
-                if !txt.trim().is_empty() {
-                    slow_goal_parts.push(txt);
+            if eff_tier >= TrustTier::Member {
+                if let Some(txt) = ev.text.as_deref() {
+                    if !txt.trim().is_empty() {
+                        slow_goal_parts.push(txt);
+                    }
+                    for u in extract_http_urls(txt, 2) {
+                        if trusted_urls.len() < 2 && !trusted_urls.contains(&u) {
+                            trusted_urls.push(u);
+                        }
+                    }
                 }
-                for u in extract_http_urls(txt, 2) {
-                    if trusted_urls.len() < 2 && !trusted_urls.contains(&u) {
-                        trusted_urls.push(u);
+                for a in &ev.attachments {
+                    if raw_media.len() >= 2 {
+                        break;
+                    }
+                    if matches!(a.kind, AttachmentKind::Image | AttachmentKind::Sticker)
+                        && let Some(data_or_url) = a.url.clone()
+                    {
+                        raw_media.push(DecisionMediaPart {
+                            phash: a.phash.clone().unwrap_or_default(),
+                            mime_type: a
+                                .mime_type
+                                .clone()
+                                .unwrap_or_else(|| "image/jpeg".to_string()),
+                            data_or_url,
+                        });
                     }
                 }
             }
         }
         let slow_goal = slow_goal_parts.join("\n");
 
-        // Collect <=512px image attachments for conditional `inspect_vision`
-        let media: Vec<DecisionMediaPart> = msg_events
-            .iter()
-            .flat_map(|e| e.attachments.iter())
-            .filter(|a| matches!(a.kind, AttachmentKind::Image | AttachmentKind::Sticker))
-            .filter_map(|a| {
-                Some(DecisionMediaPart {
-                    phash: a.phash.clone().unwrap_or_default(),
-                    mime_type: a
-                        .mime_type
-                        .clone()
-                        .unwrap_or_else(|| "image/jpeg".to_string()),
-                    data_or_url: a.url.clone().or_else(|| a.local_path.clone())?,
-                })
-            })
-            .take(2)
-            .collect();
+        // Resolve ALL image attachments in System 0 into verified `data:image/<mime>;base64,...` URIs
+        // BEFORE Stage 1 (`DecisionSeam`) AND Stage 2 (`LlmTier::Vision`) — 100% immune to DNS-rebinding & 302 SSRF!
+        let safe_media = self
+            .resolve_safe_vision_media(&raw_media, cancel.clone())
+            .await;
 
-        // Pre-compute baseline gate modulation using freshly decayed `tempo` and `active_stances`
         let stance_slice: Vec<_> = active_stances.iter().map(|(_, _, s)| s.clone()).collect();
         let pre_modulation = compute_gate_modulation(
             &tempo,
@@ -960,21 +1103,17 @@ impl SocialEngine {
             untrusted_events: msg_events
                 .iter()
                 .zip(reply_to_bot_flags.iter())
-                .map(|(e, &rtb)| UntrustedEventSummary {
+                .zip(effective_tiers.iter())
+                .map(|((e, &rtb), &eff_tier)| UntrustedEventSummary {
                     event_id: e.event_id.clone(),
                     actor_id: e.actor_id.clone(),
-                    trust_tier: self.firewall.resolve_effective_tier(
-                        &e.platform,
-                        &e.actor_id,
-                        e.trust_tier,
-                        &e.scope,
-                    ),
+                    trust_tier: eff_tier,
                     mentions_bot: e.mentions_bot,
                     reply_to_bot: rtb,
                     text: e.text.clone(),
                 })
                 .collect(),
-            media: media.clone(),
+            media: safe_media.clone(),
             candidate_draft: None,
         };
 
@@ -1029,8 +1168,7 @@ impl SocialEngine {
             },
         ];
 
-        // Dynamically include `inspect_vision` ONLY when the frame actually has image attachments
-        if !media.is_empty() {
+        if !safe_media.is_empty() {
             questions.push(DecisionQuestion::Predicate {
                 name: "inspect_vision".to_string(),
                 condition: "Does the attached image contain an error screenshot, document, or question requiring deep vision inspection?".to_string(),
@@ -1050,7 +1188,7 @@ impl SocialEngine {
                 context: dec_ctx,
                 questions,
                 logit_biases,
-                deadline: None, // Honor DecisionRouter's configured `liveDeadlineMs`
+                deadline: None,
                 cancel: cancel.clone(),
             })
             .await?;
@@ -1084,22 +1222,20 @@ impl SocialEngine {
                 calibrated_probabilities.get(choice).copied().unwrap_or(0.0),
                 *entropy,
             ),
-            // Fail-closed on Refused / Degraded / missing gate_action
             _ => (GateAction::Ignore, 0.0, 1.0),
         };
         if final_modulation.bypass_suppression && gate_action == GateAction::Ignore {
             gate_action = GateAction::ReplyFast;
         }
 
-        // Resolve per-provider slow-gate thresholds for the provider that actually served Stage 1
         let (slow_min_prob, slow_max_entropy) = self
             .provider_slow_gate_thresholds
             .get(&dec_out.provider_used)
             .copied()
             .unwrap_or((self.slow_gate_min_prob, self.slow_gate_max_entropy));
 
-        // System 0 Hard Gate before ANY slow-brain delegation (TrustTier + Prob + Entropy + Non-Empty Goal + Dual-Layer Budget)
-        // Owned RAII `OwnedSlowSlotGuard` guarantees `release()` ALWAYS runs even across detached async tasks or errors!
+        // System 0 Hard Gate before ANY slow-brain delegation:
+        // TrustTier >= Member + Prob/Entropy + Non-Empty Goal + Per-Scope/Actor Budget + Global Semaphore!
         let mut slow_slot_guard: Option<OwnedSlowSlotGuard> = None;
         if matches!(
             gate_action,
@@ -1108,41 +1244,57 @@ impl SocialEngine {
             let confidence_ok = gate_prob >= slow_min_prob
                 && gate_entropy < slow_max_entropy
                 && !slow_goal.trim().is_empty();
-            let budget_ok = if confidence_ok {
+            let acquired = if confidence_ok {
                 if persist_events {
-                    let mut bg = self.slow_budget.lock().unwrap_or_else(|e| e.into_inner());
-                    bg.try_acquire(&frame.scope, &primary_ev.actor_id, primary_tier, now_ts)
-                        .is_ok()
+                    if let Ok(global_permit) =
+                        Arc::clone(&self.global_slow_semaphore).try_acquire_owned()
+                    {
+                        let mut bg = self.slow_budget.lock().unwrap_or_else(|e| e.into_inner());
+                        if bg
+                            .try_acquire(
+                                &frame.scope,
+                                &primary_ev.actor_id,
+                                primary_tier,
+                                rate_now_ts,
+                            )
+                            .is_ok()
+                        {
+                            slow_slot_guard = Some(OwnedSlowSlotGuard {
+                                budget: Arc::clone(&self.slow_budget),
+                                scope: frame.scope.clone(),
+                                _global_permit: Some(global_permit),
+                            });
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
                 } else {
-                    // Eval / dry-run stays strictly side-effect-free!
                     let bg = self.slow_budget.lock().unwrap_or_else(|e| e.into_inner());
-                    bg.can_acquire(&frame.scope, &primary_ev.actor_id, primary_tier, now_ts)
-                        .is_ok()
+                    bg.can_acquire(
+                        &frame.scope,
+                        &primary_ev.actor_id,
+                        primary_tier,
+                        rate_now_ts,
+                    )
+                    .is_ok()
                 }
             } else {
                 false
             };
-            if budget_ok {
-                if persist_events {
-                    slow_slot_guard = Some(OwnedSlowSlotGuard {
-                        budget: Arc::clone(&self.slow_budget),
-                        scope: frame.scope.clone(),
-                    });
-                }
-            } else {
-                // Gracefully degrade to VoiceFast rather than burning expensive slow-brain budget
+            if !acquired {
                 gate_action = GateAction::ReplyFast;
             }
         }
 
-        // Multimodal Vision gate: inspect `inspect_vision` answer against provider threshold
-        // (and validate every media URL through Anti-SSRF before ever handing it to `LlmTier::Vision`!).
         let vision_threshold = self
             .provider_vision_thresholds
             .get(&dec_out.provider_used)
             .copied()
             .unwrap_or(0.78);
-        let inspect_vision_triggered = !media.is_empty()
+        let inspect_vision_triggered = !safe_media.is_empty()
             && matches!(
                 dec_out.answers.get("inspect_vision"),
                 Some(DecisionAnswer::Predicate {
@@ -1161,8 +1313,7 @@ impl SocialEngine {
             _ => 0.1,
         };
 
-        // Advance deterministic RoomTempo + ActorStance ONLY from `AnswerStatus::Ok` answers!
-        // Note: `tempo` and `active_stances` already reflect read-time lazy decay.
+        // Advance deterministic RoomTempo + ActorStance using UNDECAYED raw state + exact per-scope turns!
         let mut updated_tempo = tempo.clone();
         let tempo_choice = match dec_out.answers.get("tempo_delta") {
             Some(DecisionAnswer::Choice {
@@ -1173,7 +1324,7 @@ impl SocialEngine {
             _ => RoomTempoTag::Neutral,
         };
         if tempo_choice != RoomTempoTag::Neutral {
-            updated_tempo = next_room_tempo(
+            updated_tempo = next_room_tempo_with_turns(
                 &raw_tempo,
                 &TempoDelta {
                     tag: tempo_choice,
@@ -1183,6 +1334,7 @@ impl SocialEngine {
                 is_group,
                 now_ts,
                 last_seq,
+                tempo_elapsed_turns,
             );
         }
 
@@ -1196,18 +1348,21 @@ impl SocialEngine {
         };
         let mut new_stance_opt = None;
         if stance_choice != ActorStanceTag::Neutral {
-            // Lookup & update strictly by immutable `actor_id` and pass `primary_tier` (NEVER highest_tier!)
-            let existing_idx = active_stances
+            // Pass UNDECAYED `raw_st` + `st_turns` to prevent double decay!
+            let raw_idx = raw_active_stances
                 .iter()
-                .position(|(aid, _, _)| aid == &primary_ev.actor_id);
-            let prev_st = existing_idx.map(|idx| &active_stances[idx].2);
+                .position(|(aid, _, _, _)| aid == &primary_ev.actor_id);
+            let (prev_raw_st, prev_st_turns) = match raw_idx {
+                Some(idx) => (Some(&raw_active_stances[idx].2), raw_active_stances[idx].3),
+                None => (None, 0),
+            };
             let reason = match stance_choice {
                 ActorStanceTag::Somber => StanceReason::Grief,
                 ActorStanceTag::Annoyed | ActorStanceTag::Guarded => StanceReason::Conflict,
                 _ => StanceReason::Banter,
             };
-            let new_st = next_actor_stance(
-                prev_st,
+            let new_st = next_actor_stance_with_turns(
+                prev_raw_st,
                 &StanceDelta {
                     tag: stance_choice,
                     step: 1,
@@ -1217,10 +1372,14 @@ impl SocialEngine {
                 is_group,
                 now_ts,
                 last_seq,
+                prev_st_turns,
                 &primary_ev.event_id,
                 primary_ev.text.as_deref().unwrap_or(""),
             );
-            if let Some(idx) = existing_idx {
+            if let Some(idx) = active_stances
+                .iter()
+                .position(|(aid, _, _)| aid == &primary_ev.actor_id)
+            {
                 active_stances[idx] = (
                     primary_ev.actor_id.clone(),
                     primary_ev.actor_name.clone(),
@@ -1284,6 +1443,7 @@ impl SocialEngine {
                     decision_latency_ms: dec_out.latency_ms,
                     degraded_reason: dec_out.degraded_reason,
                     outbound: None,
+                    persistence_plan: None,
                     salience,
                     token_usage: None,
                     pending_slow_task: None,
@@ -1309,6 +1469,7 @@ impl SocialEngine {
                         target_event_id: primary_ev.event_id.clone(),
                         emoji: "👀".to_string(),
                     }),
+                    persistence_plan: None,
                     salience,
                     token_usage: None,
                     pending_slow_task: None,
@@ -1340,7 +1501,7 @@ impl SocialEngine {
                         .iter()
                         .zip(effective_tiers.iter())
                         .map(|(ev, &tier)| {
-                            let mut norm = (*ev).clone();
+                            let mut norm = ev.clone();
                             norm.trust_tier = tier;
                             format_escaped_msg_tag(&norm)
                         })
@@ -1352,7 +1513,6 @@ impl SocialEngine {
                     }
                 };
 
-                // Escape ALL dynamic untrusted interpolations in Zone 4 to block XML boundary breakout!
                 let mut tail_parts =
                     vec![format!("[粗粒度时间: {}]", coarse_15m_timestamp(now_ts))];
                 let stance_display: Vec<(String, ActorStance)> = active_stances
@@ -1409,8 +1569,6 @@ impl SocialEngine {
                     tail_parts.push(format!("[按需召回]\n{}", lines.join("\n")));
                 }
 
-                // Depth-0 Zone 4 Tail A-Anchor: peek (do NOT consume yet!) so Barge-in cancellation never loses
-                // a pending `[CORRECTIVE]`, and `!persist_events` evals remain 100% side-effect-free.
                 let (turn_num, pending_corr) = if persist_events {
                     let st = self
                         .persona_drift_state
@@ -1438,8 +1596,10 @@ impl SocialEngine {
                         channel_id: frame.channel_id.clone(),
                         primary_event_id: primary_ev.event_id.clone(),
                         primary_actor_id: primary_ev.actor_id.clone(),
+                        primary_tier,
                         now_ts,
                         persist_events,
+                        defer_outbound_persist,
                         updated_tempo_tag: updated_tempo.tag,
                         task_input: SlowTaskInput {
                             task_id: format!("task-{}", uuid::Uuid::new_v4()),
@@ -1472,6 +1632,7 @@ impl SocialEngine {
                             decision_latency_ms: dec_out.latency_ms,
                             degraded_reason: dec_out.degraded_reason,
                             outbound: None,
+                            persistence_plan: None,
                             salience,
                             token_usage: None,
                             pending_slow_task: Some(pending),
@@ -1480,7 +1641,7 @@ impl SocialEngine {
                     return self.execute_pending_slow_task(pending, cancel).await;
                 }
 
-                // Fast / Vision single-call System 2 path (strictly <= 1 System 2 call per turn!)
+                // Fast / Vision single-call System 2 path (with automatic text-only Fast fallback if Vision errors!)
                 let mem4 = Arc::clone(&self.memory);
                 let scope_c = frame.scope.clone();
                 let mut transcript_turns = tokio::task::spawn_blocking(move || {
@@ -1489,47 +1650,69 @@ impl SocialEngine {
                 .await??;
                 append_unpersisted_block(&mut transcript_turns, unpersisted_frame_block.as_deref());
 
-                // Filter multimodal attachments through Anti-SSRF before passing to `LlmTier::Vision`
-                let safe_vision_media = if inspect_vision_triggered {
-                    self.filter_safe_vision_media(&media).await
-                } else {
-                    Vec::new()
-                };
-                let (gen_tier, gen_max_tokens) = if !safe_vision_media.is_empty() {
-                    (LlmTier::Vision, self.voiced_max_output_tokens)
-                } else {
-                    (LlmTier::Fast, self.fast_max_output_tokens)
-                };
-
                 let prompt = FourZonePrompt {
                     static_prefix: zone1_prefix,
                     low_freq_memory_block,
                     transcript_turns,
                     transient_tail: tail_parts.join("\n\n"),
                 };
-                let out = self
-                    .llm
-                    .generate_text(GenerateTextInput {
-                        tier: gen_tier,
-                        prompt,
-                        max_tokens: gen_max_tokens,
-                        media: safe_vision_media,
-                        cancel: cancel.clone(),
-                    })
-                    .await?;
+                let out = if inspect_vision_triggered && !safe_media.is_empty() {
+                    match self
+                        .llm
+                        .generate_text(GenerateTextInput {
+                            tier: LlmTier::Vision,
+                            prompt: prompt.clone(),
+                            max_tokens: self.voiced_max_output_tokens,
+                            media: safe_media,
+                            cancel: cancel.clone(),
+                        })
+                        .await
+                    {
+                        Ok(o) => o,
+                        Err(SeamError::Llm(err)) => {
+                            tracing::warn!(
+                                scope = %frame.scope,
+                                error = %err,
+                                "LlmTier::Vision rejected multimodal payload; falling back to text-only LlmTier::Fast"
+                            );
+                            self.llm
+                                .generate_text(GenerateTextInput {
+                                    tier: LlmTier::Fast,
+                                    prompt,
+                                    max_tokens: self.fast_max_output_tokens,
+                                    media: Vec::new(),
+                                    cancel: cancel.clone(),
+                                })
+                                .await?
+                        }
+                        Err(e) => return Err(Box::new(e)),
+                    }
+                } else {
+                    self.llm
+                        .generate_text(GenerateTextInput {
+                            tier: LlmTier::Fast,
+                            prompt,
+                            max_tokens: self.fast_max_output_tokens,
+                            media: Vec::new(),
+                            cancel: cancel.clone(),
+                        })
+                        .await?
+                };
 
                 if cancel.is_cancelled() {
                     return Err(Box::new(SeamError::Cancelled));
                 }
 
-                let outbound = self
-                    .finalize_and_persist_outbound(
+                let (outbound, persistence_plan) = self
+                    .prepare_outbound(
                         &frame.scope,
                         &frame.channel_id,
                         &primary_ev.event_id,
                         &primary_ev.actor_id,
+                        primary_tier,
                         now_ts,
                         persist_events,
+                        defer_outbound_persist,
                         updated_tempo.tag,
                         &out.text,
                         false,
@@ -1552,6 +1735,7 @@ impl SocialEngine {
                     decision_latency_ms: dec_out.latency_ms,
                     degraded_reason: dec_out.degraded_reason,
                     outbound,
+                    persistence_plan,
                     salience,
                     token_usage: Some(out.usage),
                     pending_slow_task: None,
@@ -1567,6 +1751,16 @@ impl SocialEngine {
         mut pending: PendingSlowTask,
         cancel: CancellationToken,
     ) -> Result<TurnOutcome, Box<dyn std::error::Error + Send + Sync>> {
+        // Guard against recall TOCTOU before starting SlowWorker
+        if pending.persist_events {
+            let mem_chk = Arc::clone(&self.memory);
+            let sc = pending.scope.clone();
+            let ev_id = pending.primary_event_id.clone();
+            if tokio::task::spawn_blocking(move || mem_chk.is_event_recalled(&sc, &ev_id)).await?? {
+                return Err(Box::new(SeamError::Cancelled));
+            }
+        }
+
         let (raw_output_text, preserve_markdown, artifact_placeholder, total_usage) = match self
             .slow_worker
             .execute(pending.task_input.clone(), cancel.clone())
@@ -1578,7 +1772,6 @@ impl SocialEngine {
                 usage,
             } => (content, true, Some(compact_summary), usage),
             SlowTaskOutput::FoldedTask { folded, usage } => {
-                // Reload FRESH Zone 3 turns AFTER slow worker finishes so VoiceFast sees new group messages!
                 let mem4 = Arc::clone(&self.memory);
                 let scope_c = pending.scope.clone();
                 let as_of = pending.as_of_seq;
@@ -1591,7 +1784,6 @@ impl SocialEngine {
                     pending.unpersisted_frame_block.as_deref(),
                 );
 
-                // VoiceFast voices the folded conclusion while preserving exact_anchors verbatim
                 let mut anchor_note =
                     format!("[慢脑核实结论]\n{}", escape_xml_text(&folded.conclusion));
                 if !folded.exact_anchors.is_empty() {
@@ -1635,14 +1827,26 @@ impl SocialEngine {
             return Err(Box::new(SeamError::Cancelled));
         }
 
-        let outbound = self
-            .finalize_and_persist_outbound(
+        // Re-check recall state right before producing outbound reply
+        if pending.persist_events {
+            let mem_chk = Arc::clone(&self.memory);
+            let sc = pending.scope.clone();
+            let ev_id = pending.primary_event_id.clone();
+            if tokio::task::spawn_blocking(move || mem_chk.is_event_recalled(&sc, &ev_id)).await?? {
+                return Err(Box::new(SeamError::Cancelled));
+            }
+        }
+
+        let (outbound, persistence_plan) = self
+            .prepare_outbound(
                 &pending.scope,
                 &pending.channel_id,
                 &pending.primary_event_id,
                 &pending.primary_actor_id,
+                pending.primary_tier,
                 pending.now_ts,
                 pending.persist_events,
+                pending.defer_outbound_persist,
                 pending.updated_tempo_tag,
                 &raw_output_text,
                 preserve_markdown,
@@ -1665,60 +1869,79 @@ impl SocialEngine {
             decision_latency_ms: pending.decision_latency_ms,
             degraded_reason: pending.degraded_reason,
             outbound,
+            persistence_plan,
             salience: pending.salience,
             token_usage: Some(total_usage),
             pending_slow_task: None,
         })
     }
 
-    async fn filter_safe_vision_media(
+    /// Commits a delivered outbound reply into SQLite + `SingleActorLoopGuard` + `persona_drift_state`
+    /// using the real platform `message_id` returned by `AdapterSeam::send` (fixing `is_reply_to_bot` in production!).
+    pub async fn commit_outbound_delivery(
         &self,
-        media: &[DecisionMediaPart],
-    ) -> Vec<DecisionMediaPart> {
-        let mut safe = Vec::new();
-        for item in media {
-            let trimmed = item.data_or_url.trim();
-            if trimmed.starts_with("data:image/") && trimmed.contains(";base64,") {
-                safe.push(item.clone());
-            } else if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
-                if self.firewall.assert_url_safe(trimmed).await.is_ok() {
-                    safe.push(item.clone());
-                } else {
-                    tracing::warn!(url = %trimmed, "blocked unsafe image URL from Vision tier via Anti-SSRF");
-                }
-            }
-        }
-        safe
-    }
+        plan: &OutboundPersistencePlan,
+        platform_message_id: Option<&str>,
+    ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
+        let mem = Arc::clone(&self.memory);
+        let scope_c = plan.scope.clone();
+        let ch_c = plan.channel_id.clone();
+        let reply_id = plan.reply_to_event_id.clone();
+        let sent_id = platform_message_id.map(str::to_string);
+        let text_c = plan.text.clone();
+        let placeholder_opt = plan.artifact_placeholder.clone();
+        let reply_ts = host_now_ms();
 
-    #[allow(clippy::too_many_arguments)]
-    async fn finalize_and_persist_outbound(
-        &self,
-        scope: &ActiveScope,
-        channel_id: &str,
-        primary_event_id: &str,
-        primary_actor_id: &str,
-        now_ts: i64,
-        persist_events: bool,
-        tempo_tag: RoomTempoTag,
-        raw_output_text: &str,
-        preserve_markdown: bool,
-        artifact_placeholder: Option<String>,
-    ) -> Result<Option<OutboundAction>, Box<dyn std::error::Error + Send + Sync>> {
-        let audit = self.persona.sanitize_and_audit_outbound(
-            raw_output_text,
-            scope,
-            tempo_tag,
-            &self.forbidden_canaries,
-            preserve_markdown,
-        );
-        if persist_events {
+        let committed: bool = tokio::task::spawn_blocking(
+            move || -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
+                // Final recall TOCTOU guard
+                if mem.is_event_recalled(&scope_c, &reply_id)? {
+                    return Ok(false);
+                }
+                if let Some(summary) = placeholder_opt {
+                    mem.append_bot_artifact_placeholder_with_id(
+                        &scope_c,
+                        &ch_c,
+                        Some(&reply_id),
+                        sent_id.as_deref(),
+                        &summary,
+                        reply_ts,
+                    )?;
+                } else {
+                    mem.append_bot_reply_with_id(
+                        &scope_c,
+                        &ch_c,
+                        Some(&reply_id),
+                        sent_id.as_deref(),
+                        &text_c,
+                        reply_ts,
+                    )?;
+                }
+                Ok(true)
+            },
+        )
+        .await??;
+
+        if !committed {
+            return Ok(false);
+        }
+
+        let rate_now = host_now_ms();
+        {
+            let mut guard = self.loop_guard.lock().unwrap_or_else(|e| e.into_inner());
+            guard.record_bot_reply_to(
+                &plan.scope,
+                &plan.primary_actor_id,
+                plan.primary_tier,
+                rate_now,
+            );
+        }
+        {
             let mut st = self
                 .persona_drift_state
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            let scope_key = scope.to_key();
-            // Evict oldest 25% entries instead of wiping all active scopes at once
+            let scope_key = plan.scope.to_key();
             if st.len() >= MAX_DRIFT_STATE_ENTRIES && !st.contains_key(&scope_key) {
                 let mut by_ts: Vec<(String, i64)> =
                     st.iter().map(|(k, (_, _, ts))| (k.clone(), *ts)).collect();
@@ -1727,64 +1950,145 @@ impl SocialEngine {
                     st.remove(&old_k);
                 }
             }
-            let entry = st.entry(scope_key).or_insert((0, None, now_ts));
+            let entry = st.entry(scope_key).or_insert((0, None, plan.now_ts));
             entry.0 = entry.0.saturating_add(1);
-            entry.1 = audit.drift.to_corrective_hint();
-            entry.2 = now_ts;
+            entry.1 = plan.corrective_hint.clone();
+            entry.2 = plan.now_ts;
         }
-        let outbound = if let Some(text) = audit.text {
-            // Record actual Bot reply in SingleActorLoopGuard ONLY when Bot actually speaks (and persist_events)!
-            if persist_events {
-                let mut guard = self.loop_guard.lock().unwrap_or_else(|e| e.into_inner());
-                guard.record_bot_reply_to(scope, primary_actor_id, now_ts);
-            }
-            if persist_events {
-                let mem5 = Arc::clone(&self.memory);
-                let scope_c = scope.clone();
-                let ch_c = channel_id.to_string();
-                let reply_id = primary_event_id.to_string();
-                let text_c = text.clone();
-                let placeholder_opt = artifact_placeholder.clone();
-                let reply_ts = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_millis() as i64;
-                tokio::task::spawn_blocking(
-                    move || -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-                        if let Some(summary) = placeholder_opt {
-                            mem5.append_bot_artifact_placeholder(
-                                &scope_c,
-                                &ch_c,
-                                Some(&reply_id),
-                                &summary,
-                                reply_ts,
-                            )?;
-                        } else {
-                            mem5.append_bot_reply(
-                                &scope_c,
-                                &ch_c,
-                                Some(&reply_id),
-                                &text_c,
-                                reply_ts,
-                            )?;
-                        }
-                        Ok(())
-                    },
-                )
-                .await??;
-            }
-            Some(OutboundAction::Text {
-                scope: scope.clone(),
-                channel_id: channel_id.to_string(),
-                text,
-                reply_to_event_id: Some(primary_event_id.to_string()),
-                typing_delay_ms: Some(400),
-            })
-        } else {
-            None
-        };
-        Ok(outbound)
+        Ok(true)
     }
+
+    /// Resolves all Vision image attachments IN SYSTEM 0 into verified `data:image/<mime>;base64,...` URIs:
+    /// - Existing `data:image/...;base64,...` URIs within size cap pass immediately.
+    /// - `http(s)://` URLs are downloaded in System 0 through `fetch_public_image_as_data_uri`
+    ///   (IP-pinned, redirect-disabled, no-proxy, `image/*` Content-Type verified, `<= 4 MiB` cap)
+    ///   so raw untrusted URLs NEVER reach Stage 1 Decision providers or self-hosted VLM endpoints!
+    async fn resolve_safe_vision_media(
+        &self,
+        media: &[DecisionMediaPart],
+        cancel: CancellationToken,
+    ) -> Vec<DecisionMediaPart> {
+        let mut safe = Vec::new();
+        for item in media {
+            let trimmed = item.data_or_url.trim();
+            if is_valid_image_data_uri(trimmed) {
+                safe.push(item.clone());
+            } else if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+                match fetch_public_image_as_data_uri(
+                    &self.firewall,
+                    trimmed,
+                    MAX_IMAGE_BYTES,
+                    Duration::from_secs(5),
+                    cancel.clone(),
+                )
+                .await
+                {
+                    Ok((mime, data_uri)) => {
+                        safe.push(DecisionMediaPart {
+                            phash: item.phash.clone(),
+                            mime_type: mime,
+                            data_or_url: data_uri,
+                        });
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            url = %trimmed,
+                            error = %e,
+                            "dropped unsafe or unreadable image URL before Vision tier"
+                        );
+                    }
+                }
+            }
+        }
+        safe
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn prepare_outbound(
+        &self,
+        scope: &ActiveScope,
+        channel_id: &str,
+        primary_event_id: &str,
+        primary_actor_id: &str,
+        primary_tier: TrustTier,
+        now_ts: i64,
+        persist_events: bool,
+        defer_outbound_persist: bool,
+        tempo_tag: RoomTempoTag,
+        raw_output_text: &str,
+        preserve_markdown: bool,
+        artifact_placeholder: Option<String>,
+    ) -> Result<
+        (Option<OutboundAction>, Option<OutboundPersistencePlan>),
+        Box<dyn std::error::Error + Send + Sync>,
+    > {
+        let audit = self.persona.sanitize_and_audit_outbound(
+            raw_output_text,
+            scope,
+            tempo_tag,
+            &self.forbidden_canaries,
+            preserve_markdown,
+        );
+        let corrective_hint = audit.drift.to_corrective_hint();
+
+        let Some(text) = audit.text else {
+            return Ok((None, None));
+        };
+
+        let plan = OutboundPersistencePlan {
+            scope: scope.clone(),
+            channel_id: channel_id.to_string(),
+            reply_to_event_id: primary_event_id.to_string(),
+            primary_actor_id: primary_actor_id.to_string(),
+            primary_tier,
+            text: text.clone(),
+            artifact_placeholder,
+            corrective_hint,
+            now_ts,
+        };
+
+        let outbound = OutboundAction::Text {
+            scope: scope.clone(),
+            channel_id: channel_id.to_string(),
+            text,
+            reply_to_event_id: Some(primary_event_id.to_string()),
+            typing_delay_ms: Some(400),
+        };
+
+        if persist_events && !defer_outbound_persist {
+            let _ = self.commit_outbound_delivery(&plan, None).await?;
+            Ok((Some(outbound), None))
+        } else if persist_events {
+            Ok((Some(outbound), Some(plan)))
+        } else {
+            Ok((Some(outbound), None))
+        }
+    }
+}
+
+fn is_valid_image_data_uri(s: &str) -> bool {
+    if s.len() > MAX_DATA_URI_LEN {
+        return false;
+    }
+    let Some((header, b64)) = s.split_once(',') else {
+        return false;
+    };
+    !b64.is_empty()
+        && matches!(
+            header,
+            "data:image/jpeg;base64"
+                | "data:image/jpg;base64"
+                | "data:image/png;base64"
+                | "data:image/webp;base64"
+                | "data:image/gif;base64"
+        )
+}
+
+fn host_now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as i64
 }
 
 fn append_unpersisted_block(turns: &mut Vec<ChatTurn>, block: Option<&str>) {
@@ -1869,7 +2173,7 @@ mod tests {
     use super::*;
     use crate::core::seams::{DecisionEvalOutput, DecisionSeam};
     use crate::core::types::{
-        AffectLevel, AttachmentRef, DecisionCapabilities, InboundEvent, Locality, TempoState,
+        AffectLevel, AttachmentRef, DecisionCapabilities, Locality, TempoState,
     };
     use std::sync::atomic::{AtomicBool, Ordering};
     use tempfile::tempdir;
@@ -1974,7 +2278,6 @@ mod tests {
             }],
         };
 
-        // First call fails inside SlowWorker -> OwnedSlowSlotGuard MUST release the scope lock!
         let err1 = engine
             .handle_frame(
                 &make_frame("e1", 1_000),
@@ -1985,7 +2288,6 @@ mod tests {
             .await;
         assert!(err1.is_err());
 
-        // Verify scope slot is free by re-acquiring directly from slow_budget
         let mut bg = engine.slow_budget.lock().unwrap();
         assert!(
             bg.try_acquire(&group, "u2", TrustTier::Member, 2_000)
@@ -2015,8 +2317,14 @@ mod tests {
             &self,
             input: DecisionEvalInput,
         ) -> Result<DecisionEvalOutput, SeamError> {
-            // Also verify lazy decay cleared stale somber tempo in trusted_meta!
             assert_eq!(input.context.trusted_meta["room_tempo"], "neutral(0)");
+            // Stage 1 must ONLY ever see verified `data:image/...` URIs, NEVER raw `http://127.0.0.1`!
+            assert_eq!(input.context.media.len(), 1);
+            assert!(
+                input.context.media[0]
+                    .data_or_url
+                    .starts_with("data:image/png;base64,")
+            );
             let mut probs = HashMap::new();
             probs.insert("REPLY_FAST".into(), 0.92);
             probs.insert("IGNORE".into(), 0.08);
@@ -2049,12 +2357,14 @@ mod tests {
         }
     }
 
-    struct VisionCapturingLlm {
+    struct VisionFallbackLlm {
         saw_vision: Arc<AtomicBool>,
+        saw_fast_fallback: Arc<AtomicBool>,
+        fail_vision: bool,
     }
 
     #[async_trait]
-    impl LlmSeam for VisionCapturingLlm {
+    impl LlmSeam for VisionFallbackLlm {
         async fn generate_text(
             &self,
             input: GenerateTextInput,
@@ -2062,6 +2372,12 @@ mod tests {
             assert!(!input.prompt.transient_tail.contains("somber"));
             if input.tier == LlmTier::Vision && !input.media.is_empty() {
                 self.saw_vision.store(true, Ordering::SeqCst);
+                if self.fail_vision {
+                    return Err(SeamError::Llm("HTTP 400 vision unsupported".into()));
+                }
+            }
+            if input.tier == LlmTier::Fast && self.fail_vision {
+                self.saw_fast_fallback.store(true, Ordering::SeqCst);
             }
             Ok(GenerateTextOutput {
                 text: "图里是空指针报错，检查第12行。".into(),
@@ -2075,13 +2391,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn handle_frame_decays_stale_affect_on_read_and_routes_inspect_vision_to_vision_tier() {
+    async fn handle_frame_decays_stale_affect_routes_safe_vision_and_falls_back_on_text_only_llm() {
         let dir = tempdir().unwrap();
         let store = Arc::new(
             ScopedMemoryStore::open_in_memory(dir.path(), ScopeFirewall::default()).unwrap(),
         );
         let group = ActiveScope::group("qq", "9002").unwrap();
-        // Seed a 2-hour-old Somber(2) room tempo -> MUST decay to Neutral(0) on read!
         store
             .save_room_tempo(
                 &group,
@@ -2095,6 +2410,7 @@ mod tests {
             .unwrap();
 
         let saw_vision = Arc::new(AtomicBool::new(false));
+        let saw_fallback = Arc::new(AtomicBool::new(false));
         let engine = SocialEngine::new(
             ScopeFirewall::default(),
             store,
@@ -2102,8 +2418,10 @@ mod tests {
                 vec![Arc::new(VisionTriggerDecision)],
                 Duration::from_millis(500),
             )),
-            Arc::new(VisionCapturingLlm {
+            Arc::new(VisionFallbackLlm {
                 saw_vision: Arc::clone(&saw_vision),
+                saw_fast_fallback: Arc::clone(&saw_fallback),
+                fail_vision: true,
             }),
             "persona".into(),
         );
@@ -2139,7 +2457,6 @@ mod tests {
                         mime_type: Some("image/png".into()),
                         caption: None,
                     },
-                    // Unsafe local SSRF image URL must be filtered out before reaching Vision LLM!
                     AttachmentRef {
                         kind: AttachmentKind::Image,
                         local_path: None,
@@ -2156,11 +2473,93 @@ mod tests {
             .handle_frame(&frame, None, true, CancellationToken::new())
             .await
             .unwrap();
+        assert!(saw_vision.load(Ordering::SeqCst));
         assert!(
-            saw_vision.load(Ordering::SeqCst),
-            "inspect_vision must route to LlmTier::Vision with safe media"
+            saw_fallback.load(Ordering::SeqCst),
+            "Vision HTTP 400 on text-only backend must gracefully fall back to LlmTier::Fast!"
         );
         assert_eq!(out.token_usage.as_ref().unwrap().cached_tokens, 75);
+    }
+
+    #[tokio::test]
+    async fn cross_scope_traffic_never_erases_group_a_somber_affect() {
+        let dir = tempdir().unwrap();
+        let store = Arc::new(
+            ScopedMemoryStore::open_in_memory(dir.path(), ScopeFirewall::default()).unwrap(),
+        );
+        let group_a = ActiveScope::group("qq", "groupA").unwrap();
+        let group_b = ActiveScope::group("qq", "groupB").unwrap();
+
+        let seq_a = store
+            .append_inbound_event(
+                &InboundEvent {
+                    event_id: "a1".into(),
+                    seq: None,
+                    ts: 10_000,
+                    platform: "qq".into(),
+                    scope: group_a.clone(),
+                    channel_id: "groupA".into(),
+                    actor_id: "u1".into(),
+                    actor_name: "老王".into(),
+                    trust_tier: TrustTier::Member,
+                    kind: InboundEventKind::Message,
+                    text: Some("难过".into()),
+                    reply_to_event_id: None,
+                    target_event_id: None,
+                    mentions_bot: false,
+                    attachments: vec![],
+                },
+                0.9,
+            )
+            .unwrap();
+        store
+            .save_room_tempo(
+                &group_a,
+                &TempoState {
+                    tag: RoomTempoTag::Somber,
+                    level: AffectLevel::TWO,
+                    updated_ts: 10_000,
+                    updated_seq: seq_a,
+                },
+            )
+            .unwrap();
+
+        // Group B receives 60 messages within 1 minute -> global seq jumps by +60!
+        for i in 0..60 {
+            store
+                .append_inbound_event(
+                    &InboundEvent {
+                        event_id: format!("b-{i}"),
+                        seq: None,
+                        ts: 10_000 + i * 500,
+                        platform: "qq".into(),
+                        scope: group_b.clone(),
+                        channel_id: "groupB".into(),
+                        actor_id: "u2".into(),
+                        actor_name: "路人".into(),
+                        trust_tier: TrustTier::Member,
+                        kind: InboundEventKind::Message,
+                        text: Some("刷屏".into()),
+                        reply_to_event_id: None,
+                        target_event_id: None,
+                        mentions_bot: false,
+                        attachments: vec![],
+                    },
+                    0.1,
+                )
+                .unwrap();
+        }
+
+        // Per-scope turn count in Group A is STILL 0 -> Somber(2) must remain untouched!
+        let latest_a = store.latest_scope_seq(&group_a).unwrap();
+        let turns_a = store
+            .count_scope_messages_between(&group_a, seq_a, latest_a)
+            .unwrap();
+        assert_eq!(turns_a, 0);
+        let raw_a = store.load_room_tempo(&group_a, 45_000).unwrap();
+        let decayed_a = decay_room_tempo_with_turns(&raw_a, true, 45_000, turns_a);
+        assert_eq!(decayed_a.tag, RoomTempoTag::Somber);
+        assert_eq!(decayed_a.level, AffectLevel::TWO);
     }
 
     #[test]
@@ -2194,5 +2593,146 @@ mod tests {
             coarse_15m_timestamp(1_795_445_099_000),
             "2026-11-23 14:30 UTC"
         );
+    }
+
+    #[tokio::test]
+    async fn openai_tool_loop_keeps_tools_with_tool_choice_none_and_null_content_on_final_step() {
+        use crate::core::seams::{ToolExecutor, ToolSpec};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        struct EchoTool;
+        #[async_trait]
+        impl ToolExecutor for EchoTool {
+            fn definitions(&self, _tier: TrustTier) -> Vec<ToolSpec> {
+                vec![ToolSpec {
+                    name: "echo".into(),
+                    description: "echo".into(),
+                    parameters_schema: serde_json::json!({"type": "object"}),
+                }]
+            }
+            async fn execute(
+                &self,
+                _tool_name: &str,
+                _arguments: serde_json::Value,
+                _ctx: &ToolCallContext,
+                _cancel: CancellationToken,
+            ) -> Result<String, String> {
+                Ok("openai-tool-ok".into())
+            }
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
+        let captured_srv = Arc::clone(&captured);
+
+        let srv = tokio::spawn(async move {
+            for step in 0..2 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let mut content_len: Option<usize> = None;
+                let mut header_end: Option<usize> = None;
+                loop {
+                    let n = sock.read(&mut tmp).await.unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                    if header_end.is_none()
+                        && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        header_end = Some(pos + 4);
+                        let hdr = String::from_utf8_lossy(&buf[..pos]);
+                        for line in hdr.lines() {
+                            if let Some(v) =
+                                line.to_ascii_lowercase().strip_prefix("content-length:")
+                            {
+                                content_len = v.trim().parse().ok();
+                            }
+                        }
+                    }
+                    if let (Some(he), Some(cl)) = (header_end, content_len)
+                        && buf.len() >= he + cl
+                    {
+                        break;
+                    }
+                }
+                let body_bytes = &buf[header_end.unwrap_or(buf.len())..];
+                let req_json: serde_json::Value =
+                    serde_json::from_slice(body_bytes).unwrap_or(serde_json::json!({}));
+                captured_srv.lock().unwrap().push(req_json);
+
+                let resp_body = if step == 0 {
+                    serde_json::json!({
+                        "choices": [{
+                            "message": {
+                                "role": "assistant",
+                                "content": null,
+                                "tool_calls": [{
+                                    "id": "call_1",
+                                    "type": "function",
+                                    "function": { "name": "echo", "arguments": "{}" }
+                                }]
+                            }
+                        }],
+                        "usage": { "prompt_tokens": 50, "completion_tokens": 10 }
+                    })
+                    .to_string()
+                } else {
+                    serde_json::json!({
+                        "choices": [{
+                            "message": { "role": "assistant", "content": "openai-final-answer" }
+                        }],
+                        "usage": { "prompt_tokens": 90, "completion_tokens": 15 }
+                    })
+                    .to_string()
+                };
+                let http_resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    resp_body.len(),
+                    resp_body
+                );
+                sock.write_all(http_resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        let llm = OpenAiCompatibleLlm::new(
+            format!("http://{addr}/v1/chat/completions"),
+            "test-key".into(),
+            "gpt-4o".into(),
+            0.3,
+        );
+        let out = llm
+            .run_tool_loop(ToolLoopInput {
+                system_prompt: "SYS".into(),
+                goal: "run echo".into(),
+                active_scope: ActiveScope::group("qq", "1").unwrap(),
+                channel_id: "1".into(),
+                trigger_event_id: "e1".into(),
+                requester_id: "u1".into(),
+                effective_tier: TrustTier::Member,
+                executor: Arc::new(EchoTool),
+                max_steps: 2,
+                max_tokens: 200,
+                cancel: CancellationToken::new(),
+            })
+            .await
+            .unwrap();
+        srv.await.unwrap();
+
+        assert_eq!(out.text, "openai-final-answer");
+        assert_eq!(out.steps_used, 2);
+        assert_eq!(out.tools_called, vec!["echo".to_string()]);
+
+        let reqs = captured.lock().unwrap();
+        assert_eq!(reqs.len(), 2);
+        assert_eq!(reqs[0]["tool_choice"], "auto");
+        // Final synthesis step MUST keep `tools` defined AND set `tool_choice: "none"`!
+        assert!(reqs[1]["tools"].as_array().is_some_and(|a| a.len() == 1));
+        assert_eq!(reqs[1]["tool_choice"], "none");
+        // Assistant message with `tool_calls` MUST preserve JSON `null` content!
+        assert!(reqs[1]["messages"][2]["content"].is_null());
     }
 }

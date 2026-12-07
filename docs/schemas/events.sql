@@ -17,7 +17,7 @@ PRAGMA foreign_keys = ON;
 -- ============================================================================
 CREATE TABLE IF NOT EXISTS events (
   seq            INTEGER PRIMARY KEY AUTOINCREMENT,
-  event_id       TEXT NOT NULL UNIQUE,
+  event_id       TEXT NOT NULL,
   ts             INTEGER NOT NULL,                 -- Unix epoch ms
   platform       TEXT NOT NULL,                    -- 'local-sim' | 'qq' | 'telegram' | 'discord'
   scope          TEXT NOT NULL CHECK (
@@ -35,7 +35,19 @@ CREATE TABLE IF NOT EXISTS events (
   text_segmented TEXT,                             -- Pre-segmented via jieba-rs for CJK FTS5
   payload_json   TEXT NOT NULL DEFAULT '{}',       -- Structured metadata, attachments, DecisionSeam outputs
   salience       REAL NOT NULL DEFAULT 0.1,        -- Orthogonal salience: 0.1 | 0.5 | 0.9 | 1.0 (explicit remember)
-  recalled_at    INTEGER                           -- Non-NULL when tombstoned by recall
+  recalled_at    INTEGER,                          -- Non-NULL when tombstoned by recall
+  UNIQUE(scope, event_id)
+);
+
+-- Pre-insert recall tombstones so a Recall arriving ahead of Stage 0.1 `append_inbound_event`
+-- still tombstones the racing message atomically without losing recall authorization checks.
+CREATE TABLE IF NOT EXISTS recall_tombstones (
+  scope          TEXT NOT NULL,
+  event_id       TEXT NOT NULL,
+  requester_id   TEXT NOT NULL,
+  requester_tier TEXT NOT NULL CHECK (requester_tier IN ('OWNER','TRUSTED','MEMBER','UNKNOWN','BOT')),
+  recalled_at    INTEGER NOT NULL,
+  PRIMARY KEY (scope, event_id, requester_id)
 );
 
 CREATE INDEX IF NOT EXISTS idx_events_scope_seq      ON events(scope, seq);
@@ -176,6 +188,7 @@ CREATE TABLE IF NOT EXISTS actor_stance (
 CREATE TABLE IF NOT EXISTS worker_tasks (
   task_id          TEXT PRIMARY KEY,
   scope            TEXT NOT NULL CHECK (scope LIKE 'group/%/%' OR scope LIKE 'private/%/%'),
+  channel_id       TEXT NOT NULL DEFAULT '',
   trigger_event_id TEXT NOT NULL,
   requester_id     TEXT NOT NULL,
   effective_tier   TEXT NOT NULL CHECK (effective_tier IN ('OWNER','TRUSTED','MEMBER','UNKNOWN','BOT')),

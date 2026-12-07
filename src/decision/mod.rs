@@ -8,6 +8,7 @@ use crate::core::types::{
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -332,6 +333,7 @@ impl DecisionSeam for System0RulesProvider {
 
 /// OpenAI Decisions API (`POST /v1/decisions`, powered by `gpt-6-luna`).
 pub struct OpenAiDecisionsProvider {
+    profile_id: String,
     client: reqwest::Client,
     endpoint: String,
     api_key: String,
@@ -356,6 +358,7 @@ impl OpenAiDecisionsProvider {
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
         Self {
+            profile_id: "decision-openai-luna".to_string(),
             client,
             endpoint,
             api_key,
@@ -371,6 +374,11 @@ impl OpenAiDecisionsProvider {
                 locality: Locality::Cloud,
             },
         }
+    }
+
+    pub fn with_profile_id(mut self, id: impl Into<String>) -> Self {
+        self.profile_id = id.into();
+        self
     }
 
     pub fn with_calibration(mut self, calibration: HashMap<String, CalibrationEntry>) -> Self {
@@ -394,7 +402,7 @@ struct OpenAiDecisionResponse {
 #[async_trait]
 impl DecisionSeam for OpenAiDecisionsProvider {
     fn provider_id(&self) -> &str {
-        "decision-openai-luna"
+        &self.profile_id
     }
 
     fn capabilities(&self) -> &DecisionCapabilities {
@@ -562,6 +570,7 @@ impl DecisionSeam for OpenAiDecisionsProvider {
 
 /// TypeSafe AI Jev API Adapter (maps provider-neutral `predicate` -> Jev `noul`).
 pub struct JevApiProvider {
+    profile_id: String,
     client: reqwest::Client,
     endpoint: String,
     api_key: String,
@@ -579,6 +588,7 @@ impl JevApiProvider {
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
         Self {
+            profile_id: "decision-jev".to_string(),
             client,
             endpoint,
             api_key,
@@ -595,6 +605,11 @@ impl JevApiProvider {
         }
     }
 
+    pub fn with_profile_id(mut self, id: impl Into<String>) -> Self {
+        self.profile_id = id.into();
+        self
+    }
+
     pub fn with_calibration(mut self, calibration: HashMap<String, CalibrationEntry>) -> Self {
         self.calibration = calibration;
         self
@@ -604,7 +619,7 @@ impl JevApiProvider {
 #[async_trait]
 impl DecisionSeam for JevApiProvider {
     fn provider_id(&self) -> &str {
-        "decision-jev"
+        &self.profile_id
     }
 
     fn capabilities(&self) -> &DecisionCapabilities {
@@ -769,11 +784,13 @@ impl DecisionSeam for JevApiProvider {
 /// option IDs (`1..9, A..Z`), with explicit `disable_thinking` (auto-fallback on HTTP 400),
 /// `request_temperature = 1.0`, linear-sum-first `logit_temperature` scaling, and `max_unassigned_mass` guard.
 pub struct LlmAsJevProvider {
+    profile_id: String,
     client: reqwest::Client,
     endpoint: String,
     api_key: String,
     model: String,
     disable_thinking: bool,
+    thinking_kwargs_unsupported: Arc<AtomicBool>,
     request_temperature: f64,
     logit_temperature: f64,
     top_logprobs: u8,
@@ -804,11 +821,13 @@ impl LlmAsJevProvider {
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
         Self {
+            profile_id: "decision-local-logprobs".to_string(),
             client,
             endpoint,
             api_key,
             model,
             disable_thinking,
+            thinking_kwargs_unsupported: Arc::new(AtomicBool::new(false)),
             request_temperature: request_temperature.max(0.1), // Never 0.0 to avoid degenerate logprobs
             logit_temperature: logit_temperature.max(0.1),
             top_logprobs: top_logprobs.clamp(4, 20),
@@ -824,6 +843,11 @@ impl LlmAsJevProvider {
                 locality: Locality::LocalRpc,
             },
         }
+    }
+
+    pub fn with_profile_id(mut self, id: impl Into<String>) -> Self {
+        self.profile_id = id.into();
+        self
     }
 
     pub fn with_calibration(mut self, calibration: HashMap<String, CalibrationEntry>) -> Self {
@@ -893,7 +917,7 @@ pub fn extract_logprobs_distribution(
 #[async_trait]
 impl DecisionSeam for LlmAsJevProvider {
     fn provider_id(&self) -> &str {
-        "decision-local-logprobs"
+        &self.profile_id
     }
 
     fn capabilities(&self) -> &DecisionCapabilities {
@@ -944,6 +968,7 @@ impl DecisionSeam for LlmAsJevProvider {
             let api_key = self.api_key.clone();
             let model = self.model.clone();
             let disable_thinking = self.disable_thinking;
+            let kwargs_unsupported = Arc::clone(&self.thinking_kwargs_unsupported);
             let request_temperature = self.request_temperature;
             let logit_temperature = self.logit_temperature;
             let top_logprobs = self.top_logprobs;
@@ -1017,8 +1042,10 @@ impl DecisionSeam for LlmAsJevProvider {
                             { "role": "user", "content": format!("{ctx}\n\n{prompt_q}") }
                         ]
                     });
+                    let send_thinking_kwargs =
+                        disable_thinking && !kwargs_unsupported.load(Ordering::Relaxed);
                     let mut body = base_body.clone();
-                    if disable_thinking {
+                    if send_thinking_kwargs {
                         body["chat_template_kwargs"] =
                             serde_json::json!({ "enable_thinking": false });
                     }
@@ -1032,7 +1059,9 @@ impl DecisionSeam for LlmAsJevProvider {
                             }
                             let mut resp = req.send().await.map_err(|e| SeamError::Decision(e.to_string()))?;
                             // Auto-retry once without vendor-specific `chat_template_kwargs` on strict OpenAI HTTP 400
-                            if resp.status() == reqwest::StatusCode::BAD_REQUEST && disable_thinking {
+                            // and cache the capability bit to avoid doubling RPC traffic on every subsequent turn!
+                            if resp.status() == reqwest::StatusCode::BAD_REQUEST && send_thinking_kwargs {
+                                kwargs_unsupported.store(true, Ordering::Relaxed);
                                 let mut retry = client.post(&endpoint).json(&base_body);
                                 if !api_key.is_empty() {
                                     retry = retry.bearer_auth(&api_key);
@@ -1128,8 +1157,22 @@ impl DecisionSeam for LlmAsJevProvider {
         while let Some(joined) = join_set.join_next().await {
             match joined {
                 Ok((name, _q, Ok(ans))) => {
+                    // Fast-abort remaining auxiliary tasks if critical `gate_action` is Degraded/Refused
+                    // so `DecisionRouter` retains deadline budget for the next fallback provider!
+                    let gate_unhealthy = name == "gate_action"
+                        && matches!(
+                            ans,
+                            DecisionAnswer::Choice {
+                                status: AnswerStatus::Degraded | AnswerStatus::Refused,
+                                ..
+                            }
+                        );
                     ok_count += 1;
                     answers.insert(name, ans);
+                    if gate_unhealthy {
+                        join_set.abort_all();
+                        break;
+                    }
                 }
                 Ok((_name, _q, Err(SeamError::Cancelled))) => {
                     join_set.abort_all();

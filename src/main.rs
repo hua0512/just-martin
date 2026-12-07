@@ -105,6 +105,7 @@ fn build_decision_router(cfg: Option<&ModelQuirksConfig>) -> Arc<DecisionRouter>
                         .unwrap_or_else(|| "gpt-6-luna".to_string());
                     chain.push(Arc::new(
                         OpenAiDecisionsProvider::new(endpoint, api_key, model, pa, pb)
+                            .with_profile_id(id.clone())
                             .with_calibration(per_key_cal),
                     ));
                 }
@@ -117,6 +118,7 @@ fn build_decision_router(cfg: Option<&ModelQuirksConfig>) -> Arc<DecisionRouter>
                         .unwrap_or_else(|| "https://api.typesafe.ai/v1/decide".to_string());
                     chain.push(Arc::new(
                         JevApiProvider::new(endpoint, api_key, pa, pb)
+                            .with_profile_id(id.clone())
                             .with_calibration(per_key_cal),
                     ));
                 }
@@ -146,6 +148,7 @@ fn build_decision_router(cfg: Option<&ModelQuirksConfig>) -> Arc<DecisionRouter>
                             pa,
                             pb,
                         )
+                        .with_profile_id(id.clone())
                         .with_calibration(per_key_cal),
                     ));
                 }

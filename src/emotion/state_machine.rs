@@ -60,18 +60,18 @@ pub fn decay_level(
 }
 
 /// Pure read-time projection applying dual-clock lazy decay to `TempoState`
-/// so stale atmosphere automatically cools down even when subsequent messages are neutral.
-pub fn decay_room_tempo(
+/// using an explicit per-scope `elapsed_turns` count (avoiding cross-scope global `seq` contamination).
+pub fn decay_room_tempo_with_turns(
     prev: &TempoState,
     is_group: bool,
     now_ts: i64,
-    now_seq: i64,
+    elapsed_turns: i64,
 ) -> TempoState {
     let cur_lv = decay_level(
         prev.level,
         is_group,
         now_ts - prev.updated_ts,
-        now_seq - prev.updated_seq,
+        elapsed_turns,
     );
     let cur_tag = if cur_lv.value() == 0 {
         RoomTempoTag::Neutral
@@ -86,19 +86,30 @@ pub fn decay_room_tempo(
     }
 }
 
-/// Pure read-time projection applying dual-clock lazy decay to `ActorStance`
-/// so expired stances automatically cool back to `Neutral(0)` on read without background timers.
-pub fn decay_actor_stance(
-    prev: &ActorStance,
+/// Pure read-time projection applying dual-clock lazy decay to `TempoState`
+/// so stale atmosphere automatically cools down even when subsequent messages are neutral.
+pub fn decay_room_tempo(
+    prev: &TempoState,
     is_group: bool,
     now_ts: i64,
     now_seq: i64,
+) -> TempoState {
+    decay_room_tempo_with_turns(prev, is_group, now_ts, now_seq - prev.updated_seq)
+}
+
+/// Pure read-time projection applying dual-clock lazy decay to `ActorStance`
+/// using an explicit per-scope `elapsed_turns` count.
+pub fn decay_actor_stance_with_turns(
+    prev: &ActorStance,
+    is_group: bool,
+    now_ts: i64,
+    elapsed_turns: i64,
 ) -> ActorStance {
     let cur_lv = decay_level(
         prev.level,
         is_group,
         now_ts - prev.updated_ts,
-        now_seq - prev.updated_seq,
+        elapsed_turns,
     );
     let mut decayed = prev.clone();
     decayed.level = cur_lv;
@@ -108,20 +119,33 @@ pub fn decay_actor_stance(
     decayed
 }
 
-/// 2. Room atmosphere transition (strips `annoyed`, ignores UNKNOWN/BOT, dampens flips).
-pub fn next_room_tempo(
+/// Pure read-time projection applying dual-clock lazy decay to `ActorStance`
+/// so expired stances automatically cool back to `Neutral(0)` on read without background timers.
+pub fn decay_actor_stance(
+    prev: &ActorStance,
+    is_group: bool,
+    now_ts: i64,
+    now_seq: i64,
+) -> ActorStance {
+    decay_actor_stance_with_turns(prev, is_group, now_ts, now_seq - prev.updated_seq)
+}
+
+/// 2. Room atmosphere transition (strips `annoyed`, ignores UNKNOWN/BOT, dampens flips)
+///    using an explicit per-scope `elapsed_turns` count.
+pub fn next_room_tempo_with_turns(
     prev: &TempoState,
     signal: &TempoDelta,
     tier: TrustTier,
     is_group: bool,
     now_ts: i64,
     now_seq: i64,
+    elapsed_turns: i64,
 ) -> TempoState {
     let cur_lv = decay_level(
         prev.level,
         is_group,
         now_ts - prev.updated_ts,
-        now_seq - prev.updated_seq,
+        elapsed_turns,
     );
     let cur_tag = if cur_lv.value() == 0 {
         RoomTempoTag::Neutral
@@ -133,8 +157,8 @@ pub fn next_room_tempo(
         return TempoState {
             tag: cur_tag,
             level: cur_lv,
-            updated_ts: now_ts,
-            updated_seq: now_seq,
+            updated_ts: prev.updated_ts,
+            updated_seq: prev.updated_seq,
         };
     }
 
@@ -165,27 +189,41 @@ pub fn next_room_tempo(
     }
 }
 
-/// 3. Directed per-actor stance transition (hysteresis + UNKNOWN cap + 0-token <=24-char snippet).
+/// 2. Room atmosphere transition (convenience wrapper using `now_seq - prev.updated_seq`).
+pub fn next_room_tempo(
+    prev: &TempoState,
+    signal: &TempoDelta,
+    tier: TrustTier,
+    is_group: bool,
+    now_ts: i64,
+    now_seq: i64,
+) -> TempoState {
+    next_room_tempo_with_turns(
+        prev,
+        signal,
+        tier,
+        is_group,
+        now_ts,
+        now_seq,
+        now_seq - prev.updated_seq,
+    )
+}
+
+/// 3. Directed per-actor stance transition using an explicit per-scope `elapsed_turns` count.
 #[allow(clippy::too_many_arguments)]
-pub fn next_actor_stance(
+pub fn next_actor_stance_with_turns(
     prev: Option<&ActorStance>,
     signal: &StanceDelta,
     tier: TrustTier,
     is_group: bool,
     now_ts: i64,
     now_seq: i64,
+    elapsed_turns: i64,
     event_id: &str,
     raw_text: &str,
 ) -> ActorStance {
     let cur_lv = prev
-        .map(|p| {
-            decay_level(
-                p.level,
-                is_group,
-                now_ts - p.updated_ts,
-                now_seq - p.updated_seq,
-            )
-        })
+        .map(|p| decay_level(p.level, is_group, now_ts - p.updated_ts, elapsed_turns))
         .unwrap_or(AffectLevel::ZERO);
     let cur_tag = if cur_lv.value() == 0 {
         ActorStanceTag::Neutral
@@ -245,6 +283,32 @@ pub fn next_actor_stance(
         updated_ts: now_ts,
         updated_seq: now_seq,
     }
+}
+
+/// 3. Directed per-actor stance transition (convenience wrapper using `now_seq - prev.updated_seq`).
+#[allow(clippy::too_many_arguments)]
+pub fn next_actor_stance(
+    prev: Option<&ActorStance>,
+    signal: &StanceDelta,
+    tier: TrustTier,
+    is_group: bool,
+    now_ts: i64,
+    now_seq: i64,
+    event_id: &str,
+    raw_text: &str,
+) -> ActorStance {
+    let elapsed_turns = prev.map(|p| now_seq - p.updated_seq).unwrap_or(0);
+    next_actor_stance_with_turns(
+        prev,
+        signal,
+        tier,
+        is_group,
+        now_ts,
+        now_seq,
+        elapsed_turns,
+        event_id,
+        raw_text,
+    )
 }
 
 /// 4. Log-Odds gate modulation (best non-hostile speaker edge + speaking fatigue penalty).

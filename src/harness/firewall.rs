@@ -310,10 +310,11 @@ pub fn format_escaped_msg_tag(ev: &InboundEvent) -> String {
     )
 }
 
-/// Breaks unlabeled Bot-to-Bot infinite loops without penalizing ignored self-talk:
-/// - `observe_speaker`: resets streak when a different speaker intervenes;
-/// - `is_cooled_down`: checks backoff before replying;
-/// - `record_bot_reply_to`: ONLY increments streak when the Bot ACTUALLY sends a reply!
+/// Breaks unlabeled Bot-to-Bot infinite loops in BOTH groups and non-Owner DMs without penalizing ignored self-talk:
+/// - `observe_speaker`: resets streak when a different speaker intervenes, while preserving active cooldowns
+///   against low-trust/bystander chatter (`now_ts < entry.2` is preserved unless a `>= Member` human speaks in a separate turn).
+/// - `is_cooled_down`: checks backoff before replying (exempts `Owner` in private DMs).
+/// - `record_bot_reply_to`: ONLY increments streak when the Bot ACTUALLY delivers a reply!
 #[derive(Debug, Default)]
 pub struct SingleActorLoopGuard {
     state: HashMap<String, (String, u32, i64)>, // scope -> (last_replied_actor, consecutive_replies, cooldown_until_ts)
@@ -322,21 +323,34 @@ pub struct SingleActorLoopGuard {
 const MAX_GUARD_ENTRIES: usize = 4_096;
 
 impl SingleActorLoopGuard {
-    pub fn observe_speaker(&mut self, scope: &ActiveScope, actor_id: &str) {
-        if !scope.is_group() {
-            return;
-        }
+    pub fn observe_speaker(
+        &mut self,
+        scope: &ActiveScope,
+        actor_id: &str,
+        speaker_tier: TrustTier,
+        now_ts: i64,
+    ) {
         if let Some(entry) = self.state.get_mut(&scope.to_key())
             && entry.0 != actor_id
         {
+            // Never let an active cooldown be wiped by an Unknown/Bot bystander!
+            if now_ts < entry.2 && speaker_tier < TrustTier::Member {
+                return;
+            }
             entry.0 = actor_id.to_string();
             entry.1 = 0;
             entry.2 = 0;
         }
     }
 
-    pub fn is_cooled_down(&self, scope: &ActiveScope, actor_id: &str, now_ts: i64) -> bool {
-        if !scope.is_group() {
+    pub fn is_cooled_down(
+        &self,
+        scope: &ActiveScope,
+        actor_id: &str,
+        actor_tier: TrustTier,
+        now_ts: i64,
+    ) -> bool {
+        if scope.is_private() && actor_tier == TrustTier::Owner {
             return false;
         }
         self.state
@@ -344,8 +358,14 @@ impl SingleActorLoopGuard {
             .is_some_and(|(last, _, until)| last == actor_id && now_ts < *until)
     }
 
-    pub fn record_bot_reply_to(&mut self, scope: &ActiveScope, actor_id: &str, now_ts: i64) {
-        if !scope.is_group() {
+    pub fn record_bot_reply_to(
+        &mut self,
+        scope: &ActiveScope,
+        actor_id: &str,
+        actor_tier: TrustTier,
+        now_ts: i64,
+    ) {
+        if scope.is_private() && actor_tier == TrustTier::Owner {
             return;
         }
         let scope_key = scope.to_key();
@@ -641,22 +661,41 @@ mod tests {
     fn single_actor_loop_guard_ignores_self_talk_and_blocks_actual_bot_pingpong() {
         let mut guard = SingleActorLoopGuard::default();
         let group = ActiveScope::group("qq", "999").unwrap();
+        let dm_stranger = ActiveScope::private("qq", "stranger").unwrap();
+        let dm_owner = ActiveScope::private("qq", "owner").unwrap();
 
         // User sends 5 ignored messages -> NEVER cooled down!
         for _ in 0..5 {
-            guard.observe_speaker(&group, "alice");
-            assert!(!guard.is_cooled_down(&group, "alice", 1_000));
+            guard.observe_speaker(&group, "alice", TrustTier::Member, 1_000);
+            assert!(!guard.is_cooled_down(&group, "alice", TrustTier::Member, 1_000));
         }
 
         // Actual 4 consecutive Bot replies to bot_b trigger backoff
         for i in 0..4 {
-            guard.record_bot_reply_to(&group, "bot_b", 2_000 + i * 1_000);
+            guard.record_bot_reply_to(&group, "bot_b", TrustTier::Bot, 2_000 + i * 1_000);
         }
-        assert!(guard.is_cooled_down(&group, "bot_b", 6_000));
+        assert!(guard.is_cooled_down(&group, "bot_b", TrustTier::Bot, 6_000));
 
-        // Intervening third party resets streak
-        guard.observe_speaker(&group, "human_c");
-        assert!(!guard.is_cooled_down(&group, "bot_b", 7_000));
+        // Unknown bystander MUST NOT wipe active bot_b cooldown!
+        guard.observe_speaker(&group, "troll_alt", TrustTier::Unknown, 6_500);
+        assert!(guard.is_cooled_down(&group, "bot_b", TrustTier::Bot, 6_600));
+
+        // Intervening Member human resets streak
+        guard.observe_speaker(&group, "human_c", TrustTier::Member, 7_000);
+        assert!(!guard.is_cooled_down(&group, "bot_b", TrustTier::Bot, 7_000));
+
+        // Non-Owner DM userbot ping-pong ALSO triggers backoff; Owner DM is exempt!
+        for i in 0..4 {
+            guard.record_bot_reply_to(
+                &dm_stranger,
+                "stranger",
+                TrustTier::Unknown,
+                2_000 + i * 1_000,
+            );
+            guard.record_bot_reply_to(&dm_owner, "owner", TrustTier::Owner, 2_000 + i * 1_000);
+        }
+        assert!(guard.is_cooled_down(&dm_stranger, "stranger", TrustTier::Unknown, 6_000));
+        assert!(!guard.is_cooled_down(&dm_owner, "owner", TrustTier::Owner, 6_000));
     }
 
     #[test]

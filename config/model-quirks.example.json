@@ -74,7 +74,7 @@
     },
     "agent-strong": {
       "kind": "anthropic-compatible",
-      "model": "claude-sonnet-5-5",
+      "model": "claude-sonnet-4-5",
       "supportsPrefixCaching": true,
       "minPrefixCacheTokens": 1024,
       "cacheControlBreakpoints": ["zone1", "zone2", "zone3"],

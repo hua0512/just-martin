@@ -67,6 +67,7 @@ impl DreamingRunner {
         };
 
         let mut scopes_updated = Vec::new();
+        let mut swept_group_scopes: HashSet<String> = HashSet::new();
         let mut cas_conflicts = Vec::new();
         let mut archived_members = 0_usize;
         let mut parse_failures = 0_usize;
@@ -74,8 +75,9 @@ impl DreamingRunner {
         let mut global_from_seq = i64::MAX;
         let mut global_to_seq = 0_i64;
 
-        for scope in scopes {
+        for scope in &scopes {
             let mut scope_was_updated = false;
+            let mut people_swept = false;
             // Bounded multi-page catchup (up to 4 pages = 48 high-salience anchors per scope per run)
             for _page in 0..MAX_PAGES_PER_SCOPE {
                 if cancel.is_cancelled() {
@@ -239,102 +241,36 @@ impl DreamingRunner {
                 let write_res = tokio::task::spawn_blocking(
                     move || -> Result<(bool, Vec<String>, usize), MemoryError> {
                         let mut conflicts = Vec::new();
-                        let mut any_written = false;
                         let mut archived = 0_usize;
                         let target_mem_scope = scope_w.as_memory_scope();
 
-                        // Whole-scope CAS preflight check BEFORE writing any file (uses ExpectAbsent when file was absent!)
-                        let mut preflight_targets = Vec::new();
-                        if patch
+                        // Prepare ALL candidate file contents first, then validate & commit atomically in ONE batch
+                        // (eliminates partial multi-file writes if `lore.md` or `people.md` fails guardrails!).
+                        let filtered_index = patch
                             .index_md
                             .as_deref()
-                            .is_some_and(|s| !s.trim().is_empty())
-                        {
-                            preflight_targets.push((
-                                WikiFilename::Index,
-                                CasExpectation::from_read_sha(index_sha.as_deref()),
-                            ));
-                        }
-                        if patch
+                            .filter(|s| !s.trim().is_empty())
+                            .map(strip_override_directive_lines)
+                            .filter(|s| !s.trim().is_empty());
+
+                        let filtered_sec = patch
                             .lore_or_timeline_md
                             .as_deref()
-                            .is_some_and(|s| !s.trim().is_empty())
-                        {
-                            preflight_targets.push((
-                                secondary_file,
-                                CasExpectation::from_read_sha(sec_sha.as_deref()),
-                            ));
-                        }
-                        if scope_w.is_group()
-                            && (!patch.people_patches.is_empty() || people_sha.is_some())
-                        {
-                            preflight_targets.push((
-                                WikiFilename::People,
-                                CasExpectation::from_read_sha(people_sha.as_deref()),
-                            ));
-                        }
-                        let pre_conflicts = mem_w
-                            .preflight_check_wiki_shas(&target_mem_scope, &preflight_targets)?;
-                        if !pre_conflicts.is_empty() {
-                            let _ = mem_w.sync_disk_wiki(&target_mem_scope);
-                            return Ok((false, pre_conflicts, 0));
-                        }
+                            .filter(|s| !s.trim().is_empty())
+                            .map(strip_override_directive_lines)
+                            .filter(|s| !s.trim().is_empty());
 
-                        if let Some(new_index) = patch.index_md.as_deref()
-                            && !new_index.trim().is_empty()
-                        {
-                            let filtered_index = strip_override_directive_lines(new_index);
-                            if !filtered_index.trim().is_empty() {
-                                match mem_w.atomic_write_wiki_with_cas(
-                                    &target_mem_scope,
-                                    TrustTier::Trusted,
-                                    &target_mem_scope,
-                                    WikiFilename::Index,
-                                    CasExpectation::from_read_sha(index_sha.as_deref()),
-                                    &filtered_index,
-                                    false,
-                                ) {
-                                    Ok(_) => any_written = true,
-                                    Err(MemoryError::CasConflict { path, .. }) => {
-                                        conflicts.push(path)
-                                    }
-                                    Err(e) => return Err(e),
-                                }
-                            }
-                        }
-
-                        if let Some(new_sec) = patch.lore_or_timeline_md.as_deref()
-                            && !new_sec.trim().is_empty()
-                        {
-                            let filtered_sec = strip_override_directive_lines(new_sec);
-                            if !filtered_sec.trim().is_empty() {
-                                match mem_w.atomic_write_wiki_with_cas(
-                                    &target_mem_scope,
-                                    TrustTier::Trusted,
-                                    &target_mem_scope,
-                                    secondary_file,
-                                    CasExpectation::from_read_sha(sec_sha.as_deref()),
-                                    &filtered_sec,
-                                    false,
-                                ) {
-                                    Ok(_) => any_written = true,
-                                    Err(MemoryError::CasConflict { path, .. }) => {
-                                        conflicts.push(path)
-                                    }
-                                    Err(e) => return Err(e),
-                                }
-                            }
-                        }
-
+                        let mut full_people_md_opt: Option<String> = None;
                         if scope_w.is_group()
                             && (!patch.people_patches.is_empty() || !existing_people_map.is_empty())
                         {
                             let mut merged: BTreeMap<String, String> =
                                 existing_people_map.into_iter().collect();
-                            let mut people_changed = !patch.people_patches.is_empty();
-                            // Apply O(k) patches with System-0-owned `## @<actor_id>` headers (blocks nickname spoofing!)
-                            // and strip any persona-override lines so a single troll message can NEVER poison-pill cursor advancement!
-                            for (actor_id, lines) in &patch.people_patches {
+                            let mut people_changed = false;
+                            // Apply O(k) patches with System-0-owned `## @<actor_id>` headers,
+                            // stripping any LLM-emitted leading `@` prefix and setting `people_changed` ONLY on actual mutation!
+                            for (raw_actor_id, lines) in &patch.people_patches {
+                                let actor_id = raw_actor_id.trim().trim_start_matches('@');
                                 if !is_safe_actor_id(actor_id) {
                                     continue;
                                 }
@@ -350,13 +286,16 @@ impl DreamingRunner {
                                     })
                                     .collect();
                                 let rebuilt = format!("## @{actor_id}\n{}", clean_lines.join("\n"));
-                                // Preserve existing human pins byte-for-byte & never allow newly forged pins
                                 let with_pins = preserve_inline_pins(existing_block, &rebuilt);
-                                merged.insert(actor_id.clone(), with_pins);
+                                if merged.get(actor_id).map(String::as_str)
+                                    != Some(with_pins.as_str())
+                                {
+                                    merged.insert(actor_id.to_string(), with_pins);
+                                    people_changed = true;
+                                }
                             }
 
-                            // 90-day inactive card archival runs even when `people_patches` is empty,
-                            // based on ANY message activity (not just salience >= 0.5!)
+                            // 90-day inactive card archival based on ANY message activity
                             let cutoff = now - NINETY_DAYS_MS;
                             let mut to_remove = Vec::new();
                             for (aid, body) in &merged {
@@ -377,31 +316,59 @@ impl DreamingRunner {
                             }
 
                             if people_changed {
-                                let full_people_md = format!(
+                                full_people_md_opt = Some(format!(
                                     "# Group People Cards (`people.md`)\n\n{}\n",
                                     merged.into_values().collect::<Vec<_>>().join("\n\n")
-                                );
-                                match mem_w.atomic_write_wiki_with_cas(
-                                    &target_mem_scope,
-                                    TrustTier::Trusted,
-                                    &target_mem_scope,
-                                    WikiFilename::People,
-                                    CasExpectation::from_read_sha(people_sha.as_deref()),
-                                    &full_people_md,
-                                    false,
-                                ) {
-                                    Ok(_) => any_written = true,
-                                    Err(MemoryError::CasConflict { path, .. }) => {
-                                        conflicts.push(path)
-                                    }
-                                    Err(e) => return Err(e),
+                                ));
+                            }
+                        }
+
+                        let mut batch: Vec<(WikiFilename, CasExpectation<'_>, &str)> = Vec::new();
+                        if let Some(ref idx_body) = filtered_index {
+                            batch.push((
+                                WikiFilename::Index,
+                                CasExpectation::from_read_sha(index_sha.as_deref()),
+                                idx_body.as_str(),
+                            ));
+                        }
+                        if let Some(ref sec_body) = filtered_sec {
+                            batch.push((
+                                secondary_file,
+                                CasExpectation::from_read_sha(sec_sha.as_deref()),
+                                sec_body.as_str(),
+                            ));
+                        }
+                        if let Some(ref people_body) = full_people_md_opt {
+                            batch.push((
+                                WikiFilename::People,
+                                CasExpectation::from_read_sha(people_sha.as_deref()),
+                                people_body.as_str(),
+                            ));
+                        }
+
+                        let mut any_written = false;
+                        if !batch.is_empty() {
+                            match mem_w.atomic_write_wiki_batch_with_cas(
+                                &target_mem_scope,
+                                TrustTier::Trusted,
+                                &target_mem_scope,
+                                &batch,
+                                false,
+                            ) {
+                                Ok(written) => {
+                                    any_written = !written.is_empty();
                                 }
+                                Err(MemoryError::CasConflict { path, .. }) => {
+                                    conflicts.push(path);
+                                }
+                                Err(e) => return Err(e),
                             }
                         }
 
                         if conflicts.is_empty() {
                             mem_w.advance_dream_cursor(&scope_w, next_cursor_seq, now)?;
                         } else {
+                            archived = 0;
                             let _ = mem_w.sync_disk_wiki(&target_mem_scope);
                         }
                         Ok((any_written, conflicts, archived))
@@ -416,6 +383,9 @@ impl DreamingRunner {
                         cas_conflicts.extend(conflicts);
                         if any_written {
                             scope_was_updated = true;
+                        }
+                        if !had_conflict && scope.is_group() {
+                            people_swept = true;
                         }
                         // Stop paging this scope if conflict occurred or this was the final partial page
                         if had_conflict
@@ -432,8 +402,89 @@ impl DreamingRunner {
                     }
                 }
             }
+            if people_swept {
+                swept_group_scopes.insert(scope.to_key());
+            }
             if scope_was_updated {
-                scopes_updated.push(scope);
+                scopes_updated.push(scope.clone());
+            }
+        }
+
+        // Zero-LLM 90-day inactive card archival sweep across quiet/low-salience groups with `people.md`
+        if !cancel.is_cancelled() {
+            let mem_sweep = Arc::clone(&self.memory);
+            let filter_groups: Option<Vec<ActiveScope>> =
+                scopes_filter.map(|list| list.iter().filter(|s| s.is_group()).cloned().collect());
+            let now_sweep = now_ms();
+            let sweep_res = tokio::task::spawn_blocking(
+                move || -> Result<(Vec<ActiveScope>, Vec<String>, usize), MemoryError> {
+                    let mut updated = Vec::new();
+                    let mut conflicts = Vec::new();
+                    let mut total_archived = 0_usize;
+                    let cutoff = now_sweep - NINETY_DAYS_MS;
+                    let candidates = match filter_groups {
+                        Some(list) => list,
+                        None => mem_sweep.list_group_scopes_with_people_wiki()?,
+                    };
+                    for g_scope in candidates {
+                        if swept_group_scopes.contains(&g_scope.to_key()) {
+                            continue;
+                        }
+                        let target_mem = g_scope.as_memory_scope();
+                        let (people_md, people_sha) =
+                            mem_sweep.read_disk_wiki_with_sha(&target_mem, WikiFilename::People)?;
+                        if people_md.trim().is_empty() {
+                            continue;
+                        }
+                        let mut merged: BTreeMap<String, String> =
+                            parse_people_sections(&people_md).into_iter().collect();
+                        let mut to_remove = Vec::new();
+                        for (aid, body) in &merged {
+                            if body.contains("<!-- pin -->") {
+                                continue;
+                            }
+                            if let Ok(Some(last_ts)) =
+                                mem_sweep.last_actor_activity_ts(&g_scope, aid)
+                                && last_ts < cutoff
+                            {
+                                to_remove.push(aid.clone());
+                            }
+                        }
+                        if to_remove.is_empty() {
+                            continue;
+                        }
+                        for aid in &to_remove {
+                            merged.remove(aid);
+                        }
+                        let rebuilt = format!(
+                            "# Group People Cards (`people.md`)\n\n{}\n",
+                            merged.into_values().collect::<Vec<_>>().join("\n\n")
+                        );
+                        match mem_sweep.atomic_write_wiki_with_cas(
+                            &target_mem,
+                            TrustTier::Trusted,
+                            &target_mem,
+                            WikiFilename::People,
+                            CasExpectation::from_read_sha(people_sha.as_deref()),
+                            &rebuilt,
+                            false,
+                        ) {
+                            Ok(_) => {
+                                total_archived += to_remove.len();
+                                updated.push(g_scope);
+                            }
+                            Err(MemoryError::CasConflict { path, .. }) => conflicts.push(path),
+                            Err(_) => {}
+                        }
+                    }
+                    Ok((updated, conflicts, total_archived))
+                },
+            )
+            .await?;
+            if let Ok((sweep_updated, sweep_conflicts, sweep_archived)) = sweep_res {
+                archived_members += sweep_archived;
+                cas_conflicts.extend(sweep_conflicts);
+                scopes_updated.extend(sweep_updated);
             }
         }
 
@@ -862,5 +913,167 @@ mod tests {
                 )
                 .is_ok()
         );
+    }
+
+    struct PartialFailBatchLlm {
+        valid_seq: i64,
+    }
+
+    #[async_trait]
+    impl LlmSeam for PartialFailBatchLlm {
+        async fn generate_text(
+            &self,
+            _input: GenerateTextInput,
+        ) -> Result<GenerateTextOutput, SeamError> {
+            // `index_md` is valid, `people_patches` uses `@u_active` (must strip `@`),
+            // and `lore_or_timeline_md` cites a nonexistent ev:999999 -> ENTIRE batch must abort with 0 disk mutations!
+            let json = serde_json::json!({
+                "index_md": format!("# Index\n- 合法事实 [fact | ev:{}]\n", self.valid_seq),
+                "lore_or_timeline_md": "# Lore\n- 伪造引用 [fact | ev:999999]\n",
+                "people_patches": {
+                    "@u_active": ["- 称呼: 阿强"]
+                }
+            })
+            .to_string();
+            Ok(GenerateTextOutput {
+                text: json,
+                usage: TokenUsage::default(),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn dreaming_batch_aborts_atomically_strips_at_prefix_and_archives_quiet_groups() {
+        let dir = tempdir().unwrap();
+        let store = Arc::new(
+            ScopedMemoryStore::open_in_memory(dir.path(), ScopeFirewall::default()).unwrap(),
+        );
+        let active_group = ActiveScope::group("qq", "701").unwrap();
+        let quiet_group = ActiveScope::group("qq", "702").unwrap();
+
+        // Seed active_group with valid high-salience event; LLM's lore_md fails guardrail -> INDEX.md MUST NOT be written!
+        let seq1 = store
+            .append_inbound_event(
+                &InboundEvent {
+                    event_id: "b-1".into(),
+                    seq: None,
+                    ts: now_ms(),
+                    platform: "qq".into(),
+                    scope: active_group.clone(),
+                    channel_id: "701".into(),
+                    actor_id: "u_active".into(),
+                    actor_name: "阿强".into(),
+                    trust_tier: TrustTier::Member,
+                    kind: InboundEventKind::Message,
+                    text: Some("记住我喜欢 Rust".into()),
+                    reply_to_event_id: None,
+                    target_event_id: None,
+                    mentions_bot: true,
+                    attachments: vec![],
+                },
+                1.0,
+            )
+            .unwrap();
+
+        // Seed quiet_group with NO undreamed high-salience events, only an old low-salience message > 90 days ago + people.md
+        let old_ts = now_ms() - (NINETY_DAYS_MS + 86_400_000);
+        store
+            .append_inbound_event(
+                &InboundEvent {
+                    event_id: "q-old".into(),
+                    seq: None,
+                    ts: old_ts,
+                    platform: "qq".into(),
+                    scope: quiet_group.clone(),
+                    channel_id: "702".into(),
+                    actor_id: "u_ghost".into(),
+                    actor_name: "老潜水员".into(),
+                    trust_tier: TrustTier::Member,
+                    kind: InboundEventKind::Message,
+                    text: Some("路过冒泡".into()),
+                    reply_to_event_id: None,
+                    target_event_id: None,
+                    mentions_bot: false,
+                    attachments: vec![],
+                },
+                0.1,
+            )
+            .unwrap();
+        let quiet_dir = dir.path().join("groups").join("qq").join("702");
+        fs::create_dir_all(&quiet_dir).unwrap();
+        fs::write(
+            quiet_dir.join("people.md"),
+            "# Group People Cards\n\n## @u_ghost\n- 称呼: 老潜水员\n\n## @u_pinned\n<!-- pin -->\n- 永不归档\n<!-- /pin -->\n",
+        )
+        .unwrap();
+
+        let runner = DreamingRunner::new(
+            Arc::clone(&store),
+            Arc::new(PartialFailBatchLlm { valid_seq: seq1 }),
+        );
+        let outcome = runner
+            .run_once(None, CancellationToken::new())
+            .await
+            .unwrap();
+
+        // 1. Atomic multi-file rollback: active_group's INDEX.md must NOT exist on disk!
+        let active_idx = dir
+            .path()
+            .join("groups")
+            .join("qq")
+            .join("701")
+            .join("INDEX.md");
+        assert!(
+            !active_idx.exists(),
+            "INDEX.md must NOT be written when lore.md fails validation in the same batch!"
+        );
+        assert_eq!(outcome.scope_errors.len(), 1);
+
+        // 2. Zero-LLM quiet-group archival sweep archived u_ghost while keeping pinned u_pinned!
+        assert_eq!(outcome.archived_members, 1);
+        let quiet_people = fs::read_to_string(quiet_dir.join("people.md")).unwrap();
+        assert!(!quiet_people.contains("## @u_ghost"));
+        assert!(quiet_people.contains("## @u_pinned"));
+
+        // 3. Leading `@` in people_patches keys is stripped (no duplicate `## @@u_active`)
+        struct AtPrefixLlm;
+        #[async_trait]
+        impl LlmSeam for AtPrefixLlm {
+            async fn generate_text(
+                &self,
+                _input: GenerateTextInput,
+            ) -> Result<GenerateTextOutput, SeamError> {
+                Ok(GenerateTextOutput {
+                    text: serde_json::json!({
+                        "index_md": null,
+                        "lore_or_timeline_md": null,
+                        "people_patches": {
+                            "@u_active": ["- 称呼: 阿强"]
+                        }
+                    })
+                    .to_string(),
+                    usage: TokenUsage::default(),
+                })
+            }
+        }
+        let runner2 = DreamingRunner::new(Arc::clone(&store), Arc::new(AtPrefixLlm));
+        let out2 = runner2
+            .run_once(
+                Some(std::slice::from_ref(&active_group)),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert!(out2.scope_errors.is_empty());
+        let active_people = fs::read_to_string(
+            dir.path()
+                .join("groups")
+                .join("qq")
+                .join("701")
+                .join("people.md"),
+        )
+        .unwrap();
+        assert!(active_people.contains("## @u_active"));
+        assert!(!active_people.contains("## @@u_active"));
     }
 }

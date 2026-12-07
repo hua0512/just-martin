@@ -1,11 +1,11 @@
-use crate::core::seams::{GenerateTextInput, LlmSeam, SeamError, ToolExecutor, ToolLoopInput};
+use crate::core::seams::{GenerateTextInput, LlmSeam, SeamError, ToolLoopInput};
 use crate::core::types::{
     ActiveScope, ChatTurn, FoldedTaskResult, FourZonePrompt, LlmTier, TokenUsage, TrustTier,
 };
 use crate::harness::firewall::{ScopeFirewall, escape_xml_text};
 use crate::memory::store::ScopedMemoryStore;
 use crate::skills::web_read::fetch_public_url_sandboxed;
-use crate::skills::{SandboxedToolExecutor, SearchApiConfig};
+use crate::skills::{SandboxedToolExecutor, SearchApiConfig, goal_has_reminder_intent};
 use serde::Deserialize;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -112,10 +112,14 @@ impl SlowWorker {
         let mem_init = Arc::clone(&self.memory);
         let req_init = req.clone();
         let skills_c = skills_json.clone();
-        tokio::task::spawn_blocking(move || {
+        let already_recalled: bool = tokio::task::spawn_blocking(move || {
+            if mem_init.is_event_recalled(&req_init.scope, &req_init.trigger_event_id)? {
+                return Ok(true);
+            }
             mem_init.insert_worker_task(
                 &req_init.task_id,
                 &req_init.scope,
+                &req_init.channel_id,
                 &req_init.trigger_event_id,
                 &req_init.requester_id,
                 req_init.effective_tier,
@@ -124,9 +128,13 @@ impl SlowWorker {
                 "RUNNING",
                 None,
                 now,
-            )
+            )?;
+            Ok::<_, crate::memory::store::MemoryError>(false)
         })
         .await??;
+        if already_recalled {
+            return Err(Box::new(SeamError::Cancelled));
+        }
 
         // 2. Optionally pre-fetch up to 2 public URLs through Anti-SSRF pinned client
         let mut fetched_docs = Vec::new();
@@ -190,8 +198,11 @@ impl SlowWorker {
             )
         };
 
-        // 3. Prefer multi-step sandboxed `run_tool_loop`; fall back gracefully to single-shot `generate_text`
-        //    only when the provider explicitly does not implement tool calling.
+        // 3. Prefer multi-step sandboxed `run_tool_loop` (with per-task reminder gating & 1-reminder cap);
+        //    fall back gracefully to single-shot `generate_text` only when the provider does not implement tool calling.
+        let scoped_executor = self
+            .tool_executor
+            .scoped_for_task(goal_has_reminder_intent(&req.goal));
         let tool_loop_res = self
             .llm
             .run_tool_loop(ToolLoopInput {
@@ -204,7 +215,7 @@ impl SlowWorker {
                 goal: worker_context.clone(),
                 max_steps: self.max_tool_steps,
                 max_tokens,
-                executor: Arc::clone(&self.tool_executor) as Arc<dyn ToolExecutor>,
+                executor: scoped_executor,
                 cancel: cancel.clone(),
             })
             .await;

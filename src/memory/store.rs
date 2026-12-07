@@ -87,6 +87,163 @@ pub struct ScopedMemoryStore {
     mtime_cache: Mutex<HashMap<PathBuf, SystemTime>>,
 }
 
+#[derive(Debug, Clone)]
+pub struct DueReminder {
+    pub task_id: String,
+    pub scope: ActiveScope,
+    pub channel_id: String,
+    pub requester_id: String,
+    pub effective_tier: crate::core::types::TrustTier,
+    pub goal: String,
+}
+
+fn ensure_schema_migrations(conn: &mut Connection) -> Result<(), MemoryError> {
+    // 1. Add `worker_tasks.channel_id` if upgrading from V0/V0.5
+    {
+        let mut stmt = conn.prepare("PRAGMA table_info(worker_tasks)")?;
+        let cols: Vec<String> = stmt
+            .query_map([], |r| r.get(1))?
+            .collect::<Result<Vec<_>, _>>()?;
+        if !cols.iter().any(|c| c == "channel_id") {
+            conn.execute(
+                "ALTER TABLE worker_tasks ADD COLUMN channel_id TEXT NOT NULL DEFAULT ''",
+                [],
+            )?;
+        }
+    }
+
+    // 2. Ensure `recall_tombstones` table exists on upgraded DBs
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS recall_tombstones (
+           scope          TEXT NOT NULL,
+           event_id       TEXT NOT NULL,
+           requester_id   TEXT NOT NULL,
+           requester_tier TEXT NOT NULL CHECK (requester_tier IN ('OWNER','TRUSTED','MEMBER','UNKNOWN','BOT')),
+           recalled_at    INTEGER NOT NULL,
+           PRIMARY KEY (scope, event_id, requester_id)
+         );",
+    )?;
+
+    // 3. Migrate legacy global `UNIQUE(event_id)` on `events` -> per-scope `UNIQUE(scope, event_id)`
+    //    so Telegram/platform per-chat sequential `message_id`s never collide across scopes!
+    let mut has_legacy_global_unique = false;
+    {
+        let mut idx_stmt = conn.prepare("PRAGMA index_list(events)")?;
+        let unique_indexes: Vec<String> = idx_stmt
+            .query_map([], |r| Ok((r.get::<_, String>(1)?, r.get::<_, i64>(2)?)))?
+            .filter_map(Result::ok)
+            .filter(|(_, is_unique)| *is_unique == 1)
+            .map(|(name, _)| name)
+            .collect();
+        for idx_name in unique_indexes {
+            let escaped = idx_name.replace('"', "\"\"");
+            let mut info_stmt = conn.prepare(&format!("PRAGMA index_info(\"{escaped}\")"))?;
+            let cols: Vec<String> = info_stmt
+                .query_map([], |r| r.get(2))?
+                .collect::<Result<Vec<_>, _>>()?;
+            if cols.len() == 1 && cols[0] == "event_id" {
+                has_legacy_global_unique = true;
+                break;
+            }
+        }
+    }
+
+    if has_legacy_global_unique {
+        let tx = conn.transaction()?;
+        tx.execute_batch(
+            "DROP TRIGGER IF EXISTS trg_events_ai;
+             DROP TRIGGER IF EXISTS trg_events_bu;
+             DROP TRIGGER IF EXISTS trg_events_au;
+             DROP TRIGGER IF EXISTS trg_events_bd;
+             DROP TABLE IF EXISTS events_fts;
+             ALTER TABLE events RENAME TO _events_v0_legacy;
+             CREATE TABLE events (
+               seq            INTEGER PRIMARY KEY AUTOINCREMENT,
+               event_id       TEXT NOT NULL,
+               ts             INTEGER NOT NULL,
+               platform       TEXT NOT NULL,
+               scope          TEXT NOT NULL CHECK (
+                                scope = 'self'
+                                OR scope LIKE 'group/%/%'
+                                OR scope LIKE 'private/%/%'
+                              ),
+               channel_id     TEXT NOT NULL,
+               actor_id       TEXT NOT NULL,
+               actor_name     TEXT,
+               trust_tier     TEXT NOT NULL CHECK (trust_tier IN ('OWNER','TRUSTED','MEMBER','UNKNOWN','BOT')),
+               event_type     TEXT NOT NULL,
+               reply_to_id    TEXT,
+               text_content   TEXT,
+               text_segmented TEXT,
+               payload_json   TEXT NOT NULL DEFAULT '{}',
+               salience       REAL NOT NULL DEFAULT 0.1,
+               recalled_at    INTEGER,
+               UNIQUE(scope, event_id)
+             );
+             INSERT INTO events (seq, event_id, ts, platform, scope, channel_id, actor_id, actor_name, trust_tier, event_type, reply_to_id, text_content, text_segmented, payload_json, salience, recalled_at)
+             SELECT seq, event_id, ts, platform, scope, channel_id, actor_id, actor_name, trust_tier, event_type, reply_to_id, text_content, text_segmented, payload_json, salience, recalled_at
+             FROM _events_v0_legacy;
+             DROP TABLE _events_v0_legacy;
+             CREATE INDEX IF NOT EXISTS idx_events_scope_seq      ON events(scope, seq);
+             CREATE INDEX IF NOT EXISTS idx_events_scope_ts       ON events(scope, ts);
+             CREATE INDEX IF NOT EXISTS idx_events_scope_salience ON events(scope, salience, seq) WHERE recalled_at IS NULL;
+             CREATE INDEX IF NOT EXISTS idx_events_actor_ts       ON events(actor_id, ts);
+             CREATE VIRTUAL TABLE events_fts USING fts5(
+               text_segmented,
+               scope UNINDEXED,
+               content='events',
+               content_rowid='seq',
+               tokenize='unicode61'
+             );
+             INSERT INTO events_fts(rowid, text_segmented, scope)
+             SELECT seq, text_segmented, scope
+             FROM events
+             WHERE event_type = 'message'
+               AND recalled_at IS NULL
+               AND text_segmented IS NOT NULL
+               AND text_segmented != '';
+             CREATE TRIGGER trg_events_ai AFTER INSERT ON events
+             WHEN NEW.event_type = 'message'
+               AND NEW.recalled_at IS NULL
+               AND NEW.text_segmented IS NOT NULL
+               AND NEW.text_segmented != ''
+             BEGIN
+               INSERT INTO events_fts(rowid, text_segmented, scope)
+               VALUES (NEW.seq, NEW.text_segmented, NEW.scope);
+             END;
+             CREATE TRIGGER trg_events_bu BEFORE UPDATE OF text_segmented, recalled_at ON events
+             WHEN OLD.event_type = 'message'
+               AND OLD.recalled_at IS NULL
+               AND OLD.text_segmented IS NOT NULL
+               AND OLD.text_segmented != ''
+             BEGIN
+               INSERT INTO events_fts(events_fts, rowid, text_segmented, scope)
+               VALUES ('delete', OLD.seq, OLD.text_segmented, OLD.scope);
+             END;
+             CREATE TRIGGER trg_events_au AFTER UPDATE OF text_segmented, recalled_at ON events
+             WHEN NEW.event_type = 'message'
+               AND NEW.recalled_at IS NULL
+               AND NEW.text_segmented IS NOT NULL
+               AND NEW.text_segmented != ''
+             BEGIN
+               INSERT INTO events_fts(rowid, text_segmented, scope)
+               VALUES (NEW.seq, NEW.text_segmented, NEW.scope);
+             END;
+             CREATE TRIGGER trg_events_bd BEFORE DELETE ON events
+             WHEN OLD.event_type = 'message'
+               AND OLD.recalled_at IS NULL
+               AND OLD.text_segmented IS NOT NULL
+               AND OLD.text_segmented != ''
+             BEGIN
+               INSERT INTO events_fts(events_fts, rowid, text_segmented, scope)
+               VALUES ('delete', OLD.seq, OLD.text_segmented, OLD.scope);
+             END;",
+        )?;
+        tx.commit()?;
+    }
+    Ok(())
+}
+
 impl ScopedMemoryStore {
     pub fn open(
         db_path: impl AsRef<Path>,
@@ -99,8 +256,9 @@ impl ScopedMemoryStore {
             fs::create_dir_all(parent)?;
         }
         fs::create_dir_all(wiki_root.as_ref())?;
-        let conn = Connection::open(db_path)?;
+        let mut conn = Connection::open(db_path)?;
         conn.execute_batch(SCHEMA_SQL)?;
+        ensure_schema_migrations(&mut conn)?;
         let store = Self {
             disk_io_lock: Mutex::new(()),
             conn: Mutex::new(conn),
@@ -118,8 +276,9 @@ impl ScopedMemoryStore {
         firewall: ScopeFirewall,
     ) -> Result<Self, MemoryError> {
         fs::create_dir_all(wiki_root.as_ref())?;
-        let conn = Connection::open_in_memory()?;
+        let mut conn = Connection::open_in_memory()?;
         conn.execute_batch(SCHEMA_SQL)?;
+        ensure_schema_migrations(&mut conn)?;
         let store = Self {
             disk_io_lock: Mutex::new(()),
             conn: Mutex::new(conn),
@@ -142,51 +301,117 @@ impl ScopedMemoryStore {
             .join(" ")
     }
 
-    /// Idempotent insert: duplicate `event_id` redeliveries safely return the existing `seq`.
+    /// Idempotent insert: duplicate `(scope, event_id)` redeliveries safely return the existing `seq`.
+    /// - Redacts inline `data:` URIs from `payload_json` so multi-MiB Vision base64 never bloats SQLite.
+    /// - Atomically applies any authorized pre-insert `recall_tombstones` row in the same transaction so
+    ///   a racing Recall arriving before Stage 0.1 never leaves live plaintext or FTS5 entries behind.
     pub fn append_inbound_event(
         &self,
         event: &InboundEvent,
         salience: f64,
     ) -> Result<i64, MemoryError> {
         let text_seg = event.text.as_deref().map(|t| self.segment_text(t));
+        // Strip inline base64 `data:` URIs before writing `payload_json` to SQLite;
+        // the in-memory `InboundEvent` retains the full `data:` URI for Stage 1 / Stage 2 Vision.
+        let sanitized_attachments: Vec<crate::core::types::AttachmentRef> = event
+            .attachments
+            .iter()
+            .map(|att| {
+                let mut cloned = att.clone();
+                if cloned
+                    .url
+                    .as_deref()
+                    .is_some_and(|u| u.trim_start().to_ascii_lowercase().starts_with("data:"))
+                {
+                    cloned.url = Some("[inline_data_uri_redacted]".to_string());
+                }
+                cloned
+            })
+            .collect();
         let payload = serde_json::json!({
             "mentions_bot": event.mentions_bot,
             "target_event_id": event.target_event_id,
-            "attachments": event.attachments,
+            "attachments": sanitized_attachments,
         })
         .to_string();
 
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        let changed = conn.execute(
-            "INSERT OR IGNORE INTO events (event_id, ts, platform, scope, channel_id, actor_id, actor_name, trust_tier, event_type, reply_to_id, text_content, text_segmented, payload_json, salience)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+        let scope_key = event.scope.to_key();
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = conn.transaction()?;
+
+        let pre_recalled_at: Option<i64> =
+            if event.kind == crate::core::types::InboundEventKind::Message {
+                tx.query_row(
+                    "SELECT MIN(recalled_at) FROM recall_tombstones
+                     WHERE scope = ?1 AND event_id = ?2
+                       AND (requester_id = ?3 OR requester_tier IN ('OWNER', 'TRUSTED'))",
+                    params![scope_key, event.event_id, event.actor_id],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .flatten()
+            } else {
+                None
+            };
+
+        let (stored_text, stored_seg, stored_payload, recalled_at) =
+            if let Some(rec_ts) = pre_recalled_at {
+                (None, None, "{}".to_string(), Some(rec_ts))
+            } else {
+                (event.text.as_deref(), text_seg.as_deref(), payload, None)
+            };
+
+        let changed = tx.execute(
+            "INSERT OR IGNORE INTO events (event_id, ts, platform, scope, channel_id, actor_id, actor_name, trust_tier, event_type, reply_to_id, text_content, text_segmented, payload_json, salience, recalled_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
             params![
                 event.event_id,
                 event.ts,
                 event.platform,
-                event.scope.to_key(),
+                scope_key,
                 event.channel_id,
                 event.actor_id,
                 event.actor_name,
                 event.trust_tier.as_str(),
                 event.kind.as_str(),
                 event.reply_to_event_id,
-                event.text,
-                text_seg,
-                payload,
+                stored_text,
+                stored_seg,
+                stored_payload,
                 salience,
+                recalled_at,
             ],
         )?;
-        if changed > 0 {
-            Ok(conn.last_insert_rowid())
+        let seq = if changed > 0 {
+            let new_seq = tx.last_insert_rowid();
+            if event.kind == crate::core::types::InboundEventKind::Message {
+                if let Some(rec_ts) = pre_recalled_at {
+                    tx.execute(
+                        "UPDATE worker_tasks
+                         SET goal = '[REDACTED_BY_RECALL]',
+                             folded_result = '[REDACTED_BY_RECALL]',
+                             status = CASE WHEN status IN ('QUEUED', 'SCHEDULED', 'RUNNING') THEN 'CANCELLED' ELSE status END,
+                             finished_at = COALESCE(finished_at, ?1)
+                         WHERE scope = ?2 AND trigger_event_id = ?3",
+                        params![rec_ts, scope_key, event.event_id],
+                    )?;
+                }
+                // Consume any matching pre-recall tombstones now that the message row exists in `events`
+                tx.execute(
+                    "DELETE FROM recall_tombstones WHERE scope = ?1 AND event_id = ?2",
+                    params![scope_key, event.event_id],
+                )?;
+            }
+            new_seq
         } else {
-            let existing: i64 = conn.query_row(
-                "SELECT seq FROM events WHERE event_id = ?1",
-                params![event.event_id],
+            tx.query_row(
+                "SELECT seq FROM events WHERE scope = ?1 AND event_id = ?2",
+                params![scope_key, event.event_id],
                 |r| r.get(0),
-            )?;
-            Ok(existing)
-        }
+            )?
+        };
+        tx.commit()?;
+        Ok(seq)
     }
 
     pub fn append_bot_reply(
@@ -197,12 +422,52 @@ impl ScopedMemoryStore {
         text: &str,
         ts: i64,
     ) -> Result<i64, MemoryError> {
+        self.append_bot_reply_with_id(scope, channel_id, reply_to_id, None, text, ts)
+    }
+
+    /// Persists a delivered bot reply using the real platform `sent_event_id` (falling back to a
+    /// synthetic UUID only when the adapter does not return an ID), so quote-replies accurately match `is_reply_to_bot`.
+    pub fn append_bot_reply_with_id(
+        &self,
+        scope: &ActiveScope,
+        channel_id: &str,
+        reply_to_id: Option<&str>,
+        sent_event_id: Option<&str>,
+        text: &str,
+        ts: i64,
+    ) -> Result<i64, MemoryError> {
         self.append_internal_event(
             scope,
             channel_id,
             "bot_reply",
             "OWNER",
             reply_to_id,
+            sent_event_id,
+            text,
+            ts,
+        )
+    }
+
+    /// Persists a delivered scheduled reminder with the requester's tier capped at `TRUSTED`
+    /// (NEVER `'OWNER'`, preventing indirect prompt injection via scheduled reminders from gaining Owner trust).
+    #[allow(clippy::too_many_arguments)]
+    pub fn append_reminder_reply(
+        &self,
+        scope: &ActiveScope,
+        channel_id: &str,
+        requester_tier: crate::core::types::TrustTier,
+        sent_event_id: Option<&str>,
+        text: &str,
+        ts: i64,
+    ) -> Result<i64, MemoryError> {
+        let capped = requester_tier.min(crate::core::types::TrustTier::Trusted);
+        self.append_internal_event(
+            scope,
+            channel_id,
+            "bot_reply",
+            capped.as_str(),
+            None,
+            sent_event_id,
             text,
             ts,
         )
@@ -218,6 +483,25 @@ impl ScopedMemoryStore {
         compact_summary: &str,
         ts: i64,
     ) -> Result<i64, MemoryError> {
+        self.append_bot_artifact_placeholder_with_id(
+            scope,
+            channel_id,
+            reply_to_id,
+            None,
+            compact_summary,
+            ts,
+        )
+    }
+
+    pub fn append_bot_artifact_placeholder_with_id(
+        &self,
+        scope: &ActiveScope,
+        channel_id: &str,
+        reply_to_id: Option<&str>,
+        sent_event_id: Option<&str>,
+        compact_summary: &str,
+        ts: i64,
+    ) -> Result<i64, MemoryError> {
         let placeholder = format!("[bot_artifact: {compact_summary}]");
         self.append_internal_event(
             scope,
@@ -225,13 +509,15 @@ impl ScopedMemoryStore {
             "bot_reply",
             "OWNER",
             reply_to_id,
+            sent_event_id,
             &placeholder,
             ts,
         )
     }
 
     /// Persists folded slow-worker conclusion with the requester's `effective_tier` (capped at `TRUSTED`,
-    /// NEVER `'OWNER'`) so indirect web-doc prompt injection cannot gain Owner trust in `events`.
+    /// NEVER `'OWNER'`). Atomically verifies `reply_to_id` is NOT recalled inside the same SQLite transaction
+    /// as the `INSERT` (eliminates recall TOCTOU race completely!).
     pub fn append_worker_fold(
         &self,
         scope: &ActiveScope,
@@ -242,15 +528,40 @@ impl ScopedMemoryStore {
         ts: i64,
     ) -> Result<i64, MemoryError> {
         let capped = requester_tier.min(crate::core::types::TrustTier::Trusted);
-        self.append_internal_event(
-            scope,
-            channel_id,
-            "worker_fold",
-            capped.as_str(),
-            reply_to_id,
-            folded_summary,
-            ts,
-        )
+        let event_id = format!("worker_fold-{}", uuid::Uuid::new_v4());
+        let scope_key = scope.to_key();
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = conn.transaction()?;
+        if let Some(trig) = reply_to_id {
+            let recalled: Option<i64> = tx
+                .query_row(
+                    "SELECT recalled_at FROM events WHERE scope = ?1 AND event_id = ?2",
+                    params![scope_key, trig],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .flatten();
+            if recalled.is_some() {
+                return Ok(0);
+            }
+        }
+        tx.execute(
+            "INSERT INTO events (event_id, ts, platform, scope, channel_id, actor_id, actor_name, trust_tier, event_type, reply_to_id, text_content, text_segmented, payload_json, salience)
+             VALUES (?1, ?2, ?3, ?4, ?5, 'just-martin', 'Martin', ?6, 'worker_fold', ?7, ?8, NULL, '{}', 0.1)",
+            params![
+                event_id,
+                ts,
+                scope.platform(),
+                scope_key,
+                channel_id,
+                capped.as_str(),
+                reply_to_id,
+                folded_summary,
+            ],
+        )?;
+        let seq = tx.last_insert_rowid();
+        tx.commit()?;
+        Ok(seq)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -261,19 +572,24 @@ impl ScopedMemoryStore {
         event_type: &str,
         trust_tier: &str,
         reply_to_id: Option<&str>,
+        explicit_event_id: Option<&str>,
         text: &str,
         ts: i64,
     ) -> Result<i64, MemoryError> {
-        let event_id = format!("{event_type}-{}", uuid::Uuid::new_v4());
+        let event_id = explicit_event_id
+            .filter(|id| !id.trim().is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("{event_type}-{}", uuid::Uuid::new_v4()));
+        let scope_key = scope.to_key();
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        conn.execute(
-            "INSERT INTO events (event_id, ts, platform, scope, channel_id, actor_id, actor_name, trust_tier, event_type, reply_to_id, text_content, text_segmented, payload_json, salience)
+        let changed = conn.execute(
+            "INSERT OR IGNORE INTO events (event_id, ts, platform, scope, channel_id, actor_id, actor_name, trust_tier, event_type, reply_to_id, text_content, text_segmented, payload_json, salience)
              VALUES (?1, ?2, ?3, ?4, ?5, 'just-martin', 'Martin', ?6, ?7, ?8, ?9, NULL, '{}', 0.1)",
             params![
                 event_id,
                 ts,
                 scope.platform(),
-                scope.to_key(),
+                scope_key,
                 channel_id,
                 trust_tier,
                 event_type,
@@ -281,7 +597,34 @@ impl ScopedMemoryStore {
                 text,
             ],
         )?;
-        Ok(conn.last_insert_rowid())
+        if changed > 0 {
+            Ok(conn.last_insert_rowid())
+        } else {
+            let existing: i64 = conn.query_row(
+                "SELECT seq FROM events WHERE scope = ?1 AND event_id = ?2",
+                params![scope_key, event_id],
+                |r| r.get(0),
+            )?;
+            Ok(existing)
+        }
+    }
+
+    /// Checks whether `event_id` in `scope` has been tombstoned by a Recall.
+    pub fn is_event_recalled(
+        &self,
+        scope: &ActiveScope,
+        event_id: &str,
+    ) -> Result<bool, MemoryError> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let recalled: Option<i64> = conn
+            .query_row(
+                "SELECT recalled_at FROM events WHERE scope = ?1 AND event_id = ?2",
+                params![scope.to_key(), event_id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
+        Ok(recalled.is_some())
     }
 
     pub fn update_event_salience(&self, seq: i64, salience: f64) -> Result<(), MemoryError> {
@@ -293,19 +636,52 @@ impl ScopedMemoryStore {
         Ok(())
     }
 
-    /// Returns the latest `seq` observed in `scope` (or `0` if empty), used for dual-clock lazy decay.
+    /// Returns the latest `seq` observed in `scope` (or `0` if empty).
     pub fn latest_scope_seq(&self, scope: &ActiveScope) -> Result<i64, MemoryError> {
+        self.latest_scope_seq_at(scope, None)
+    }
+
+    /// Returns `MAX(seq)` in `scope` bounded by optional `as_of_seq` (never fabricates turns past scope's real max seq).
+    pub fn latest_scope_seq_at(
+        &self,
+        scope: &ActiveScope,
+        as_of_seq: Option<i64>,
+    ) -> Result<i64, MemoryError> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let cap = as_of_seq.unwrap_or(i64::MAX);
         let seq: i64 = conn.query_row(
-            "SELECT COALESCE(MAX(seq), 0) FROM events WHERE scope = ?1",
-            params![scope.to_key()],
+            "SELECT COALESCE(MAX(seq), 0) FROM events WHERE scope = ?1 AND seq <= ?2",
+            params![scope.to_key(), cap],
             |r| r.get(0),
         )?;
         Ok(seq)
     }
 
+    /// Counts per-scope `'message'` turns strictly between `(after_seq, up_to_seq]` so cross-scope traffic
+    /// in Group B NEVER accelerates affect decay in Group A!
+    pub fn count_scope_messages_between(
+        &self,
+        scope: &ActiveScope,
+        after_seq: i64,
+        up_to_seq: i64,
+    ) -> Result<i64, MemoryError> {
+        if up_to_seq <= after_seq {
+            return Ok(0);
+        }
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let cnt: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM events
+             WHERE scope = ?1 AND event_type = 'message' AND seq > ?2 AND seq <= ?3",
+            params![scope.to_key(), after_seq, up_to_seq],
+            |r| r.get(0),
+        )?;
+        Ok(cnt.max(0))
+    }
+
     /// Applies an in-place message edit to an existing non-recalled `'message'` event owned by `editor_actor_id`.
-    /// Fires `trg_events_bu` + `trg_events_au` so `events_fts` stays synchronized, and NEVER resurrects recalled messages.
+    /// - Fires `trg_events_bu` + `trg_events_au` so `events_fts` stays synchronized.
+    /// - Clears stale `actor_stance` snippets and Wiki lines citing `ev:<seq>` (under `disk_io_lock -> conn`).
+    /// - NEVER resurrects recalled messages.
     pub fn apply_message_edit(
         &self,
         scope: &ActiveScope,
@@ -313,25 +689,46 @@ impl ScopedMemoryStore {
         editor_actor_id: &str,
         new_text: &str,
     ) -> Result<bool, MemoryError> {
+        let _io_guard = self.disk_io_lock.lock().unwrap_or_else(|e| e.into_inner());
         let text_seg = self.segment_text(new_text);
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        let changed = conn.execute(
-            "UPDATE events
-             SET text_content = ?1, text_segmented = ?2
-             WHERE scope = ?3
-               AND event_id = ?4
-               AND event_type = 'message'
-               AND actor_id = ?5
-               AND recalled_at IS NULL",
-            params![
-                new_text,
-                text_seg,
-                scope.to_key(),
-                target_event_id,
-                editor_actor_id,
-            ],
-        )?;
-        Ok(changed > 0)
+        let scope_key = scope.to_key();
+        let edited_seq: Option<i64> = {
+            let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+            let target_seq: Option<i64> = conn
+                .query_row(
+                    "SELECT seq FROM events
+                     WHERE scope = ?1
+                       AND event_id = ?2
+                       AND event_type = 'message'
+                       AND actor_id = ?3
+                       AND recalled_at IS NULL",
+                    params![scope_key, target_event_id, editor_actor_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(seq) = target_seq {
+                conn.execute(
+                    "UPDATE events SET text_content = ?1, text_segmented = ?2 WHERE seq = ?3",
+                    params![new_text, text_seg, seq],
+                )?;
+                // Invalidate stale stance snippet derived from pre-edit text
+                conn.execute(
+                    "DELETE FROM actor_stance WHERE scope = ?1 AND event_id = ?2",
+                    params![scope_key, target_event_id],
+                )?;
+                Some(seq)
+            } else {
+                None
+            }
+        };
+
+        if let Some(seq) = edited_seq {
+            // Scrub any stale Wiki lines citing the pre-edit `ev:<seq>` so edited claims don't linger
+            self.scrub_wiki_ev_refs_locked(scope, seq, now_epoch_ms(), "human", false)?;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
     }
 
     /// Accurately checks whether `reply_to_event_id` actually belongs to `just-martin`
@@ -352,107 +749,184 @@ impl ScopedMemoryStore {
         Ok(actor.as_deref() == Some("just-martin"))
     }
 
-    /// Two-stage Cascade Recall Tombstone (serialized under `disk_io_lock` to prevent Dreaming TOCTOU!):
-    /// 1. Wipes `events.text_content`/`text_segmented` + sets `recalled_at` (fires BEFORE UPDATE FTS delete).
-    /// 2. Precisely parses `ev:<seq1,seq2>` via `extract_ev_refs` (with word-boundary check!)
-    ///    and atomically updates `wiki_blobs` / `wiki_snapshots` / `wiki_chunks` inside a SQLite transaction.
+    /// Authorized Two-stage Cascade Recall Tombstone (serialized under `disk_io_lock` to prevent Dreaming TOCTOU!):
+    /// 1. Restricts target to `event_type IN ('message', 'bot_reply')` and enforces actor ownership OR `Trusted+` authority.
+    /// 2. Wipes `events.text_content`/`text_segmented` + sets `recalled_at`, deletes `actor_stance`, wipes `worker_fold`,
+    ///    and redacts + **CANCELS** active `QUEUED`/`SCHEDULED`/`RUNNING` `worker_tasks` (never firing `[REDACTED_BY_RECALL]`).
+    /// 3. Scrubs current disk `.md` files AND redacts ALL historical `wiki_blobs` snapshots citing `ev:<seq>`.
     pub fn tombstone_recall(
         &self,
         scope: &ActiveScope,
         target_event_id: &str,
+        requester_actor_id: &str,
+        requester_effective_tier: crate::core::types::TrustTier,
         now_ts: i64,
     ) -> Result<Option<i64>, MemoryError> {
         let _io_guard = self.disk_io_lock.lock().unwrap_or_else(|e| e.into_inner());
         let scope_key = scope.to_key();
         let target_seq: Option<i64> = {
             let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-            let seq: Option<i64> = conn
+            let row: Option<(i64, String)> = conn
                 .query_row(
-                    "SELECT seq FROM events WHERE scope = ?1 AND event_id = ?2",
+                    "SELECT seq, actor_id FROM events
+                     WHERE scope = ?1 AND event_id = ?2 AND event_type IN ('message', 'bot_reply')",
                     params![scope_key, target_event_id],
-                    |row| row.get(0),
+                    |r| Ok((r.get(0)?, r.get(1)?)),
                 )
                 .optional()?;
-            if let Some(s) = seq {
+            if let Some((s, owner_actor)) = row {
+                let authorized = owner_actor == requester_actor_id
+                    || requester_effective_tier >= crate::core::types::TrustTier::Trusted;
+                if !authorized {
+                    return Err(MemoryError::PolicyViolation(format!(
+                        "actor `{requester_actor_id}` ({requester_effective_tier:?}) is not authorized to recall `{target_event_id}`"
+                    )));
+                }
                 conn.execute(
-                    "UPDATE events SET text_content = NULL, text_segmented = NULL, recalled_at = ?1 WHERE seq = ?2",
+                    "UPDATE events
+                     SET text_content = NULL, text_segmented = NULL, payload_json = '{}', recalled_at = ?1
+                     WHERE seq = ?2",
                     params![now_ts, s],
                 )?;
+                // Scrub derived fragments referencing `target_event_id` AND cancel any QUEUED/SCHEDULED/RUNNING worker_tasks!
+                conn.execute(
+                    "DELETE FROM actor_stance WHERE scope = ?1 AND event_id = ?2",
+                    params![scope_key, target_event_id],
+                )?;
+                conn.execute(
+                    "UPDATE events
+                     SET text_content = NULL, text_segmented = NULL, payload_json = '{}', recalled_at = ?1
+                     WHERE scope = ?2 AND event_type = 'worker_fold' AND reply_to_id = ?3",
+                    params![now_ts, scope_key, target_event_id],
+                )?;
+                conn.execute(
+                    "UPDATE worker_tasks
+                     SET goal = '[REDACTED_BY_RECALL]',
+                         folded_result = '[REDACTED_BY_RECALL]',
+                         status = CASE WHEN status IN ('QUEUED', 'SCHEDULED', 'RUNNING') THEN 'CANCELLED' ELSE status END,
+                         finished_at = COALESCE(finished_at, ?1)
+                     WHERE scope = ?2 AND trigger_event_id = ?3",
+                    params![now_ts, scope_key, target_event_id],
+                )?;
+                conn.execute(
+                    "DELETE FROM recall_tombstones WHERE scope = ?1 AND event_id = ?2",
+                    params![scope_key, target_event_id],
+                )?;
+                Some(s)
+            } else {
+                // Target message has not been committed to `events` yet (racing Recall ahead of Stage 0.1):
+                // persist a pre-insert tombstone checked atomically inside `append_inbound_event`!
+                conn.execute(
+                    "INSERT INTO recall_tombstones (scope, event_id, requester_id, requester_tier, recalled_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5)
+                     ON CONFLICT(scope, event_id, requester_id) DO UPDATE
+                       SET requester_tier = excluded.requester_tier,
+                           recalled_at = MIN(recalled_at, excluded.recalled_at)",
+                    params![
+                        scope_key,
+                        target_event_id,
+                        requester_actor_id,
+                        requester_effective_tier.as_str(),
+                        now_ts,
+                    ],
+                )?;
+                if requester_effective_tier >= crate::core::types::TrustTier::Trusted {
+                    conn.execute(
+                        "UPDATE worker_tasks
+                         SET goal = '[REDACTED_BY_RECALL]',
+                             folded_result = '[REDACTED_BY_RECALL]',
+                             status = CASE WHEN status IN ('QUEUED', 'SCHEDULED', 'RUNNING') THEN 'CANCELLED' ELSE status END,
+                             finished_at = COALESCE(finished_at, ?1)
+                         WHERE scope = ?2 AND trigger_event_id = ?3",
+                        params![now_ts, scope_key, target_event_id],
+                    )?;
+                } else {
+                    conn.execute(
+                        "UPDATE worker_tasks
+                         SET goal = '[REDACTED_BY_RECALL]',
+                             folded_result = '[REDACTED_BY_RECALL]',
+                             status = CASE WHEN status IN ('QUEUED', 'SCHEDULED', 'RUNNING') THEN 'CANCELLED' ELSE status END,
+                             finished_at = COALESCE(finished_at, ?1)
+                         WHERE scope = ?2 AND trigger_event_id = ?3 AND requester_id = ?4",
+                        params![now_ts, scope_key, target_event_id, requester_actor_id],
+                    )?;
+                }
+                None
             }
-            // Scrub any derived verbatim fragments referencing `target_event_id` (actor_stance snippet, worker_fold, worker_tasks)
-            conn.execute(
-                "DELETE FROM actor_stance WHERE scope = ?1 AND event_id = ?2",
-                params![scope_key, target_event_id],
-            )?;
-            conn.execute(
-                "UPDATE events SET text_content = NULL, text_segmented = NULL, recalled_at = ?1
-                 WHERE scope = ?2 AND event_type = 'worker_fold' AND reply_to_id = ?3",
-                params![now_ts, scope_key, target_event_id],
-            )?;
-            conn.execute(
-                "UPDATE worker_tasks SET goal = '[REDACTED_BY_RECALL]', folded_result = '[REDACTED_BY_RECALL]'
-                 WHERE scope = ?1 AND trigger_event_id = ?2",
-                params![scope_key, target_event_id],
-            )?;
-            seq
         };
 
         if let Some(seq) = target_seq {
-            let scope_dir = self.scope_dir(&scope.as_memory_scope());
-            if scope_dir.exists() {
-                for fname in [
-                    WikiFilename::Index,
-                    WikiFilename::Lore,
-                    WikiFilename::Timeline,
-                    WikiFilename::People,
-                ] {
-                    let path = scope_dir.join(fname.as_str());
-                    if !path.exists() {
+            self.scrub_wiki_ev_refs_locked(scope, seq, now_ts, "recall_scrub", true)?;
+        }
+        Ok(target_seq)
+    }
+
+    /// Helper invoked while holding `self.disk_io_lock`: removes lines citing `ev:<seq>` from disk Wiki files,
+    /// updates snapshots/chunks, and optionally redacts all historical `wiki_blobs` citing `ev:<seq>`.
+    fn scrub_wiki_ev_refs_locked(
+        &self,
+        scope: &ActiveScope,
+        seq: i64,
+        now_ts: i64,
+        snapshot_author: &str,
+        redact_historical_blobs: bool,
+    ) -> Result<(), MemoryError> {
+        let scope_key = scope.to_key();
+        let scope_dir = self.scope_dir(&scope.as_memory_scope());
+        if scope_dir.exists() {
+            for fname in [
+                WikiFilename::Index,
+                WikiFilename::Lore,
+                WikiFilename::Timeline,
+                WikiFilename::People,
+            ] {
+                let path = scope_dir.join(fname.as_str());
+                if !path.exists() {
+                    continue;
+                }
+                let content = fs::read_to_string(&path)?;
+                let mut touched = false;
+                let mut kept_lines = Vec::new();
+                for line in content.lines() {
+                    let refs = extract_ev_refs(line);
+                    if refs.contains(&seq) {
+                        touched = true;
                         continue;
                     }
-                    let content = fs::read_to_string(&path)?;
-                    let mut touched = false;
-                    let mut kept_lines = Vec::new();
-                    for line in content.lines() {
-                        let refs = extract_ev_refs(line);
-                        if refs.contains(&seq) {
-                            touched = true;
-                            // Drop line if it cites this recalled event
-                            continue;
-                        }
-                        kept_lines.push(line);
-                    }
-                    if touched {
-                        let cleaned = format!("{}\n", kept_lines.join("\n"));
-                        let old_sha = sha256_hex(&content);
-                        atomic_write_windows_safe(&path, &cleaned)?;
-                        self.invalidate_mtime_cache(&path);
-                        let new_sha = sha256_hex(&cleaned);
+                    kept_lines.push(line);
+                }
+                if touched {
+                    let cleaned = format!("{}\n", kept_lines.join("\n"));
+                    let old_sha = sha256_hex(&content);
+                    atomic_write_windows_safe(&path, &cleaned)?;
+                    self.invalidate_mtime_cache(&path);
+                    let new_sha = sha256_hex(&cleaned);
 
-                        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-                        let tx = conn.transaction()?;
+                    let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+                    let tx = conn.transaction()?;
+                    if redact_historical_blobs {
                         tx.execute(
                             "UPDATE wiki_blobs SET content = '[REDACTED_BY_RECALL]', redacted_at = ?1 WHERE sha256 = ?2",
                             params![now_ts, old_sha],
                         )?;
-                        let snap_seq = latest_scope_seq(&tx, &scope.as_memory_scope())?;
-                        self.record_snapshot_and_chunks_in_tx(
-                            &tx,
-                            &scope.as_memory_scope(),
-                            fname,
-                            snap_seq,
-                            &new_sha,
-                            &cleaned,
-                            "recall_scrub",
-                            now_ts,
-                        )?;
-                        tx.commit()?;
                     }
+                    let snap_seq = latest_scope_seq(&tx, &scope.as_memory_scope())?;
+                    self.record_snapshot_and_chunks_in_tx(
+                        &tx,
+                        &scope.as_memory_scope(),
+                        fname,
+                        snap_seq,
+                        &new_sha,
+                        &cleaned,
+                        snapshot_author,
+                        now_ts,
+                    )?;
+                    tx.commit()?;
                 }
             }
+        }
 
-            // Redact ALL historical `wiki_blobs` snapshots in this scope that also cite `ev:<seq>`
-            // (eliminates time-travel recall leakage even when a newer Dreaming edit superseded the file!).
+        if redact_historical_blobs {
             let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
             let tx = conn.transaction()?;
             let candidate_blobs: Vec<(String, String)> = {
@@ -475,7 +949,7 @@ impl ScopedMemoryStore {
             }
             tx.commit()?;
         }
-        Ok(target_seq)
+        Ok(())
     }
 
     /// Lightweight `mtime`-cached sync detecting manual disk edits and rebuilding derived `wiki_chunks_fts`.
@@ -576,12 +1050,80 @@ impl ScopedMemoryStore {
         Ok(conflicts)
     }
 
-    /// Atomic CAS write for Dreaming (serialized under `disk_io_lock` to eliminate recall TOCTOU!):
-    /// - Supports explicit `CasExpectation` (`ExpectAbsent` prevents clobbering newly created human files).
-    /// - Enforces zero-trust `<!-- pin -->` reassembly AND strips any forged non-human pins.
-    /// - Enforces `INDEX.md` length cap (`<= 2400` chars) AFTER pin reassembly.
-    /// - Enforces `ev:<seq>` provenance & trust_tier guardrails (`event_type = 'message'`, `>= Member`)
-    ///   on all newly added/modified `[fact ...]` lines without breaking pre-existing human-authored lines.
+    /// Multi-file atomic Dreaming commit under a single `disk_io_lock`:
+    /// Preflight-validates ALL candidate files (IFC, CAS, pin reassembly, INDEX length, `[fact]`/`ev:<seq>` provenance,
+    /// persona-override quarantine) BEFORE touching any file on disk so a failure in `lore.md` or `people.md`
+    /// NEVER leaves `INDEX.md` partially mutated!
+    pub fn atomic_write_wiki_batch_with_cas(
+        &self,
+        source_scope: &MemoryScope,
+        actor_tier: crate::core::types::TrustTier,
+        target_scope: &MemoryScope,
+        writes: &[(WikiFilename, CasExpectation<'_>, &str)],
+        explicit_owner_public_update: bool,
+    ) -> Result<Vec<(WikiFilename, String)>, MemoryError> {
+        self.firewall.assert_write_allowed(
+            source_scope,
+            actor_tier,
+            target_scope,
+            explicit_owner_public_update,
+        )?;
+        if writes.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let _io_guard = self.disk_io_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = self.scope_dir(target_scope);
+        let mut prepared: Vec<(WikiFilename, PathBuf, String)> = Vec::with_capacity(writes.len());
+
+        // Phase 1: Validate EVERY file completely before any disk write!
+        for &(filename, expected_base, new_body) in writes {
+            let path = dir.join(filename.as_str());
+            let existing = if path.exists() {
+                Some(fs::read_to_string(&path)?)
+            } else {
+                None
+            };
+            let final_content = self.validate_prepared_wiki_content(
+                target_scope,
+                filename,
+                &path,
+                existing.as_deref(),
+                expected_base,
+                new_body,
+                explicit_owner_public_update,
+            )?;
+            prepared.push((filename, path, final_content));
+        }
+
+        // Phase 2: All guardrails passed -> atomically write disk files and commit snapshots/chunks in ONE transaction
+        fs::create_dir_all(&dir)?;
+        let mut written_shas = Vec::with_capacity(prepared.len());
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = conn.transaction()?;
+        let snap_seq = latest_scope_seq(&tx, target_scope)?;
+        let now_ts = now_epoch_ms();
+        for (filename, path, final_content) in prepared {
+            atomic_write_windows_safe(&path, &final_content)?;
+            self.invalidate_mtime_cache(&path);
+            let new_sha = sha256_hex(&final_content);
+            self.record_snapshot_and_chunks_in_tx(
+                &tx,
+                target_scope,
+                filename,
+                snap_seq,
+                &new_sha,
+                &final_content,
+                "dreaming",
+                now_ts,
+            )?;
+            written_shas.push((filename, new_sha));
+        }
+        tx.commit()?;
+        Ok(written_shas)
+    }
+
+    /// Atomic single-file CAS write for Dreaming (delegates to `atomic_write_wiki_batch_with_cas`).
     #[allow(clippy::too_many_arguments)]
     pub fn atomic_write_wiki_with_cas(
         &self,
@@ -593,28 +1135,31 @@ impl ScopedMemoryStore {
         new_body: &str,
         explicit_owner_public_update: bool,
     ) -> Result<String, MemoryError> {
-        self.firewall.assert_write_allowed(
+        let mut res = self.atomic_write_wiki_batch_with_cas(
             source_scope,
             actor_tier,
             target_scope,
+            &[(filename, expected_base, new_body)],
             explicit_owner_public_update,
         )?;
+        Ok(res.pop().map(|(_, sha)| sha).unwrap_or_default())
+    }
 
-        let _io_guard = self.disk_io_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let dir = self.scope_dir(target_scope);
-        fs::create_dir_all(&dir)?;
-        let path = dir.join(filename.as_str());
-
-        let existing = if path.exists() {
-            Some(fs::read_to_string(&path)?)
-        } else {
-            None
-        };
-
+    #[allow(clippy::too_many_arguments)]
+    fn validate_prepared_wiki_content(
+        &self,
+        target_scope: &MemoryScope,
+        filename: WikiFilename,
+        path: &Path,
+        existing: Option<&str>,
+        expected_base: CasExpectation<'_>,
+        new_body: &str,
+        explicit_owner_public_update: bool,
+    ) -> Result<String, MemoryError> {
         match expected_base {
             CasExpectation::Unchecked => {}
             CasExpectation::ExpectAbsent => {
-                if let Some(ref cur) = existing {
+                if let Some(cur) = existing {
                     return Err(MemoryError::CasConflict {
                         path: path.display().to_string(),
                         expected: "<absent>".to_string(),
@@ -623,7 +1168,7 @@ impl ScopedMemoryStore {
                 }
             }
             CasExpectation::ExpectSha(expected) => {
-                let actual = existing.as_deref().map(sha256_hex).unwrap_or_default();
+                let actual = existing.map(sha256_hex).unwrap_or_default();
                 if actual != expected {
                     return Err(MemoryError::CasConflict {
                         path: path.display().to_string(),
@@ -635,7 +1180,7 @@ impl ScopedMemoryStore {
         }
 
         // Preserve existing human pins byte-for-byte AND strip any newly forged `<!-- pin -->` blocks!
-        let final_content = match existing.as_deref() {
+        let final_content = match existing {
             Some(old) => preserve_pin_blocks(old, new_body),
             None => preserve_pin_blocks("", new_body),
         };
@@ -652,14 +1197,12 @@ impl ScopedMemoryStore {
         }
 
         let existing_lines: std::collections::HashSet<&str> = existing
-            .as_deref()
             .map(|old| old.lines().map(str::trim).collect())
             .unwrap_or_default();
 
         if let MemoryScope::Active(active) = target_scope {
             let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
             // 1. Verify EVERY cited ev:<seq> exists in this scope as a non-recalled `'message'`
-            //    (blocks citing `bot_reply` with OWNER tier to launder hallucinations!)
             for seq in extract_ev_refs(&final_content) {
                 let exists: Option<i64> = conn
                     .query_row(
@@ -672,10 +1215,7 @@ impl ScopedMemoryStore {
                     return Err(MemoryError::InvalidEvidenceRef(seq, active.to_key()));
                 }
             }
-            // 2. Enforce that EVERY newly added/modified line:
-            //    (a) is NOT a MINJA / MemoryGraft persona-override imperative directive;
-            //    (b) if tagged `[fact`, carries >= 1 valid `ev:<seq>` from `event_type = 'message'` with `trust_tier >= MEMBER`.
-            //    Pre-existing verbatim human-authored lines (including inside `<!-- pin -->`) are exempt!
+            // 2. Enforce persona-override quarantine and `[fact]` provenance on every new/modified line
             for line in final_content.lines() {
                 if existing_lines.contains(line.trim()) {
                     continue;
@@ -716,26 +1256,7 @@ impl ScopedMemoryStore {
                 }
             }
         }
-
-        atomic_write_windows_safe(&path, &final_content)?;
-        self.invalidate_mtime_cache(&path);
-        let new_sha = sha256_hex(&final_content);
-
-        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        let tx = conn.transaction()?;
-        let snap_seq = latest_scope_seq(&tx, target_scope)?;
-        self.record_snapshot_and_chunks_in_tx(
-            &tx,
-            target_scope,
-            filename,
-            snap_seq,
-            &new_sha,
-            &final_content,
-            "dreaming",
-            now_epoch_ms(),
-        )?;
-        tx.commit()?;
-        Ok(new_sha)
+        Ok(final_content)
     }
 
     pub fn get_injected_context(
@@ -1377,6 +1898,44 @@ impl ScopedMemoryStore {
         Ok(())
     }
 
+    /// Lists all group scopes that have a `people.md` file on disk (ignoring `_template`),
+    /// enabling zero-LLM 90-day inactive card archival sweeps even on quiet groups.
+    pub fn list_group_scopes_with_people_wiki(&self) -> Result<Vec<ActiveScope>, MemoryError> {
+        let mut out = Vec::new();
+        let groups_dir = self.wiki_root.join("groups");
+        if !groups_dir.is_dir() {
+            return Ok(out);
+        }
+        for plat_entry in fs::read_dir(&groups_dir)?.flatten() {
+            let plat_path = plat_entry.path();
+            if !plat_path.is_dir() {
+                continue;
+            }
+            let Some(platform) = plat_path.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if platform.starts_with('_') {
+                continue;
+            }
+            for id_entry in fs::read_dir(&plat_path)?.flatten() {
+                let id_path = id_entry.path();
+                if !id_path.is_dir() || !id_path.join("people.md").exists() {
+                    continue;
+                }
+                let Some(gid) = id_path.file_name().and_then(|s| s.to_str()) else {
+                    continue;
+                };
+                if gid.starts_with('_') {
+                    continue;
+                }
+                if let Ok(scope) = ActiveScope::group(platform, gid) {
+                    out.push(scope);
+                }
+            }
+        }
+        Ok(out)
+    }
+
     // ========================================================================
     // Slow-Brain Worker Tasks & Intraday Scheduled Reminders
     // ========================================================================
@@ -1386,6 +1945,7 @@ impl ScopedMemoryStore {
         &self,
         task_id: &str,
         scope: &ActiveScope,
+        channel_id: &str,
         trigger_event_id: &str,
         requester_id: &str,
         effective_tier: crate::core::types::TrustTier,
@@ -1396,12 +1956,25 @@ impl ScopedMemoryStore {
         created_at: i64,
     ) -> Result<(), MemoryError> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let is_recalled: Option<Option<i64>> = conn
+            .query_row(
+                "SELECT recalled_at FROM events WHERE scope = ?1 AND event_id = ?2",
+                params![scope.to_key(), trigger_event_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if is_recalled.flatten().is_some() {
+            return Err(MemoryError::PolicyViolation(
+                "trigger event was recalled".to_string(),
+            ));
+        }
         conn.execute(
-            "INSERT INTO worker_tasks (task_id, scope, trigger_event_id, requester_id, effective_tier, goal, skills_loaded, status, run_at, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            "INSERT INTO worker_tasks (task_id, scope, channel_id, trigger_event_id, requester_id, effective_tier, goal, skills_loaded, status, run_at, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             params![
                 task_id,
                 scope.to_key(),
+                channel_id,
                 trigger_event_id,
                 requester_id,
                 effective_tier.as_str(),
@@ -1415,6 +1988,77 @@ impl ScopedMemoryStore {
         Ok(())
     }
 
+    /// Atomically checks per-scope AND per-actor reminder caps inside a single SQLite transaction
+    /// before inserting a `'SCHEDULED'` reminder (eliminates TOCTOU quota-race DoS).
+    #[allow(clippy::too_many_arguments)]
+    pub fn schedule_reminder_atomic(
+        &self,
+        task_id: &str,
+        scope: &ActiveScope,
+        channel_id: &str,
+        trigger_event_id: &str,
+        requester_id: &str,
+        effective_tier: crate::core::types::TrustTier,
+        goal: &str,
+        run_at: i64,
+        created_at: i64,
+        max_per_scope: usize,
+        max_per_actor: usize,
+    ) -> Result<(), MemoryError> {
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = conn.transaction()?;
+        let scope_key = scope.to_key();
+        let is_recalled: Option<Option<i64>> = tx
+            .query_row(
+                "SELECT recalled_at FROM events WHERE scope = ?1 AND event_id = ?2",
+                params![scope_key, trigger_event_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if is_recalled.flatten().is_some() {
+            return Err(MemoryError::PolicyViolation(
+                "trigger event was recalled".to_string(),
+            ));
+        }
+        let scope_cnt: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM worker_tasks WHERE scope = ?1 AND status = 'SCHEDULED'",
+            params![scope_key],
+            |r| r.get(0),
+        )?;
+        if scope_cnt.max(0) as usize >= max_per_scope {
+            return Err(MemoryError::PolicyViolation(
+                "per-scope scheduled reminder cap reached".to_string(),
+            ));
+        }
+        let actor_cnt: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM worker_tasks WHERE scope = ?1 AND requester_id = ?2 AND status = 'SCHEDULED'",
+            params![scope_key, requester_id],
+            |r| r.get(0),
+        )?;
+        if actor_cnt.max(0) as usize >= max_per_actor {
+            return Err(MemoryError::PolicyViolation(
+                "per-actor scheduled reminder cap reached".to_string(),
+            ));
+        }
+        tx.execute(
+            "INSERT INTO worker_tasks (task_id, scope, channel_id, trigger_event_id, requester_id, effective_tier, goal, skills_loaded, status, run_at, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, '[\"schedule_reminder\"]', 'SCHEDULED', ?8, ?9)",
+            params![
+                task_id,
+                scope_key,
+                channel_id,
+                trigger_event_id,
+                requester_id,
+                effective_tier.as_str(),
+                goal,
+                run_at,
+                created_at,
+            ],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn finish_worker_task(
         &self,
         task_id: &str,
@@ -1424,35 +2068,74 @@ impl ScopedMemoryStore {
     ) -> Result<(), MemoryError> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         conn.execute(
-            "UPDATE worker_tasks SET status = ?1, folded_result = ?2, finished_at = ?3 WHERE task_id = ?4",
+            "UPDATE worker_tasks SET status = ?1, folded_result = ?2, finished_at = ?3
+             WHERE task_id = ?4 AND status != 'CANCELLED'",
             params![status, folded_result, finished_at, task_id],
         )?;
         Ok(())
     }
 
-    pub fn claim_due_reminders(
+    pub fn claim_due_reminders(&self, now_ts: i64) -> Result<Vec<DueReminder>, MemoryError> {
+        self.claim_due_reminders_for_platform(now_ts, None)
+    }
+
+    pub fn claim_due_reminders_for_platform(
         &self,
         now_ts: i64,
-    ) -> Result<Vec<(String, ActiveScope, String)>, MemoryError> {
+        platform: Option<&str>,
+    ) -> Result<Vec<DueReminder>, MemoryError> {
         let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let tx = conn.transaction()?;
-        let rows: Vec<(String, String, String)> = {
+        let rows: Vec<(String, String, String, String, String, String)> = {
             let mut stmt = tx.prepare(
-                "SELECT task_id, scope, goal FROM worker_tasks
+                "SELECT task_id, scope, channel_id, requester_id, effective_tier, goal FROM worker_tasks
                  WHERE status = 'SCHEDULED' AND run_at IS NOT NULL AND run_at <= ?1
+                   AND goal != '[REDACTED_BY_RECALL]'
+                   AND (?2 IS NULL OR scope LIKE 'group/' || ?2 || '/%' OR scope LIKE 'private/' || ?2 || '/%')
                  ORDER BY run_at ASC LIMIT 10",
             )?;
-            stmt.query_map(params![now_ts], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
-                .collect::<Result<Vec<_>, _>>()?
+            stmt.query_map(params![now_ts, platform], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?
         };
         let mut out = Vec::new();
-        for (task_id, scope_str, goal) in rows {
+        for (task_id, scope_str, channel_id, requester_id, tier_str, goal) in rows {
+            if out.len() >= 10 {
+                break;
+            }
             if let Ok(scope) = ActiveScope::try_from(scope_str) {
+                if let Some(expected_plat) = platform
+                    && scope.platform() != expected_plat
+                {
+                    continue;
+                }
+                let effective_tier = match tier_str.as_str() {
+                    "OWNER" => crate::core::types::TrustTier::Owner,
+                    "TRUSTED" => crate::core::types::TrustTier::Trusted,
+                    "MEMBER" => crate::core::types::TrustTier::Member,
+                    "BOT" => crate::core::types::TrustTier::Bot,
+                    _ => crate::core::types::TrustTier::Unknown,
+                };
                 tx.execute(
                     "UPDATE worker_tasks SET status = 'RUNNING' WHERE task_id = ?1",
                     params![task_id],
                 )?;
-                out.push((task_id, scope, goal));
+                out.push(DueReminder {
+                    task_id,
+                    scope,
+                    channel_id,
+                    requester_id,
+                    effective_tier,
+                    goal,
+                });
             } else {
                 tx.execute(
                     "UPDATE worker_tasks SET status = 'FAILED', finished_at = ?1 WHERE task_id = ?2",
@@ -1464,15 +2147,23 @@ impl ScopedMemoryStore {
         Ok(out)
     }
 
-    /// Startup crash recovery: transitions orphaned `'RUNNING'` worker tasks to `'FAILED'`
-    /// so interrupted jobs never remain permanently stuck.
+    /// Startup crash recovery:
+    /// - Re-queues interrupted scheduled reminders (`status = 'RUNNING' AND run_at IS NOT NULL`) back to `'SCHEDULED'`
+    ///   so graceful/ungraceful restarts never lose claimed reminders.
+    /// - Marks interrupted non-reminder slow tasks (`run_at IS NULL`) as `'FAILED'`.
     pub fn recover_stuck_worker_tasks(&self, now_ts: i64) -> Result<usize, MemoryError> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        let count = conn.execute(
-            "UPDATE worker_tasks SET status = 'FAILED', finished_at = ?1 WHERE status = 'RUNNING'",
+        let requeued = conn.execute(
+            "UPDATE worker_tasks SET status = 'SCHEDULED'
+             WHERE status = 'RUNNING' AND run_at IS NOT NULL",
+            [],
+        )?;
+        let failed = conn.execute(
+            "UPDATE worker_tasks SET status = 'FAILED', finished_at = ?1
+             WHERE status = 'RUNNING' AND run_at IS NULL",
             params![now_ts],
         )?;
-        Ok(count)
+        Ok(requeued + failed)
     }
 
     /// Counts currently scheduled reminders in `scope` to enforce anti-spam caps.
@@ -1822,12 +2513,7 @@ pub fn extract_ev_refs(md: &str) -> Vec<i64> {
 
 fn build_safe_fts_or_query(segmented: &str) -> String {
     let terms: Vec<String> = segmented
-        .split_whitespace()
-        .map(|w| {
-            w.chars()
-                .filter(|c| c.is_alphanumeric() || *c == '_')
-                .collect::<String>()
-        })
+        .split(|c: char| !(c.is_alphanumeric() || c == '_'))
         .filter(|w| !w.is_empty())
         .take(10)
         .map(|w| format!("\"{w}\""))
@@ -1935,19 +2621,47 @@ mod tests {
             .insert_worker_task(
                 "wt-ev1",
                 &group,
+                "1001",
                 "ev-1",
                 "u1",
                 TrustTier::Member,
                 "敏感原始目标",
                 "[]",
-                "FOLDED",
-                None,
+                "SCHEDULED",
+                Some(9_000),
                 1_002,
             )
             .unwrap();
 
-        // Recalling ev-1 (seq=1) MUST scrub `ev:5,1`, actor_stance, worker_fold, worker_tasks AND NOT touch `ev:10`!
-        store.tombstone_recall(&group, "ev-1", 5_000).unwrap();
+        // Unauthorized recall by another Unknown user MUST be rejected!
+        assert!(
+            store
+                .tombstone_recall(&group, "ev-1", "troll", TrustTier::Unknown, 4_500)
+                .is_err()
+        );
+
+        // Authorized recall by author u1 scrubs `ev:5,1`, actor_stance, worker_fold, AND CANCELS scheduled worker_task!
+        store
+            .tombstone_recall(&group, "ev-1", "u1", TrustTier::Member, 5_000)
+            .unwrap();
+        assert!(
+            store.claim_due_reminders(20_000).unwrap().is_empty(),
+            "recalled scheduled reminder must be CANCELLED and never fire [REDACTED_BY_RECALL]!"
+        );
+        // Post-recall `append_worker_fold` must be blocked against TOCTOU leaks
+        assert_eq!(
+            store
+                .append_worker_fold(
+                    &group,
+                    "1001",
+                    Some("ev-1"),
+                    TrustTier::Member,
+                    "迟到的慢脑结论",
+                    5_100
+                )
+                .unwrap(),
+            0
+        );
         let disk = fs::read_to_string(
             dir.path()
                 .join("groups")
@@ -2158,7 +2872,9 @@ mod tests {
             .unwrap();
 
         // Recall e-secret -> MUST redact historical snapshot 1 blob so as_of_seq=seq1 returns ZERO hits!
-        store.tombstone_recall(&group, "e-secret", 3_000).unwrap();
+        store
+            .tombstone_recall(&group, "e-secret", "u1", TrustTier::Member, 3_000)
+            .unwrap();
         let hist_recall = store.recall(&group, "BANANA", Some(seq1), 5).unwrap();
         assert!(
             hist_recall.wiki_chunks.is_empty(),
@@ -2176,7 +2892,7 @@ mod tests {
                 .apply_message_edit(&group, "e-next", "evil", "伪造编辑")
                 .unwrap()
         );
-        // Legitimate same-actor edit updates both transcript and FTS5
+        // Legitimate same-actor edit updates transcript + FTS5 AND scrubs stale Wiki lines citing ev:seq2!
         assert!(
             store
                 .apply_message_edit(&group, "e-next", "u1", "改去吃烤肉了")
@@ -2184,8 +2900,389 @@ mod tests {
         );
         let old_hit = store.recall(&group, "火锅", None, 5).unwrap();
         assert!(old_hit.transcript_excerpts.is_empty());
+        assert!(old_hit.wiki_chunks.is_empty());
         let new_hit = store.recall(&group, "烤肉", None, 5).unwrap();
         assert_eq!(new_hit.transcript_excerpts.len(), 1);
         assert!(new_hit.transcript_excerpts[0].text.contains("烤肉"));
+
+        // Platform message_id stored on bot_reply matches `is_reply_to_bot`!
+        store
+            .append_bot_reply_with_id(
+                &group,
+                "5005",
+                Some("e-next"),
+                Some("tg-msg-43"),
+                "好的",
+                4_000,
+            )
+            .unwrap();
+        assert!(store.is_reply_to_bot(&group, "tg-msg-43").unwrap());
+    }
+
+    #[test]
+    fn crash_recovery_requeues_running_reminders_and_recall_cancels_tasks_atomically() {
+        let dir = tempdir().unwrap();
+        let store =
+            ScopedMemoryStore::open_in_memory(dir.path(), ScopeFirewall::default()).unwrap();
+        let tg_group = ActiveScope::group("telegram", "100").unwrap();
+        let qq_group = ActiveScope::group("qq", "200").unwrap();
+
+        // Seed 1 running reminder + 1 running normal slow task + 1 QQ reminder
+        store
+            .insert_worker_task(
+                "rem-crash",
+                &tg_group,
+                "100",
+                "ev-a",
+                "u1",
+                TrustTier::Member,
+                "重启后别忘发周报",
+                "[\"schedule_reminder\"]",
+                "RUNNING",
+                Some(1_000),
+                500,
+            )
+            .unwrap();
+        store
+            .insert_worker_task(
+                "slow-crash",
+                &tg_group,
+                "100",
+                "ev-b",
+                "u1",
+                TrustTier::Member,
+                "普通慢任务",
+                "[]",
+                "RUNNING",
+                None,
+                500,
+            )
+            .unwrap();
+        store
+            .insert_worker_task(
+                "qq-rem",
+                &qq_group,
+                "200",
+                "ev-c",
+                "u2",
+                TrustTier::Member,
+                "QQ提醒",
+                "[\"schedule_reminder\"]",
+                "SCHEDULED",
+                Some(1_000),
+                500,
+            )
+            .unwrap();
+
+        let recovered = store.recover_stuck_worker_tasks(2_000).unwrap();
+        assert_eq!(recovered, 2);
+
+        // Platform-filtered claim for Telegram MUST pick up re-queued `rem-crash` ONLY, NOT `qq-rem`!
+        let tg_due = store
+            .claim_due_reminders_for_platform(2_500, Some("telegram"))
+            .unwrap();
+        assert_eq!(tg_due.len(), 1);
+        assert_eq!(tg_due[0].task_id, "rem-crash");
+
+        let qq_due = store
+            .claim_due_reminders_for_platform(2_500, Some("qq"))
+            .unwrap();
+        assert_eq!(qq_due.len(), 1);
+        assert_eq!(qq_due[0].task_id, "qq-rem");
+
+        // Recall must cancel active scheduled reminder AND prevent finish_worker_task from un-cancelling it!
+        store
+            .append_inbound_event(
+                &InboundEvent {
+                    event_id: "ev-rec".into(),
+                    seq: None,
+                    ts: 3_000,
+                    platform: "telegram".into(),
+                    scope: tg_group.clone(),
+                    channel_id: "100".into(),
+                    actor_id: "u1".into(),
+                    actor_name: "老王".into(),
+                    trust_tier: TrustTier::Member,
+                    kind: InboundEventKind::Message,
+                    text: Some("提醒我秘密行程".into()),
+                    reply_to_event_id: None,
+                    target_event_id: None,
+                    mentions_bot: true,
+                    attachments: vec![],
+                },
+                0.8,
+            )
+            .unwrap();
+        store
+            .schedule_reminder_atomic(
+                "rem-recalled",
+                &tg_group,
+                "100",
+                "ev-rec",
+                "u1",
+                TrustTier::Member,
+                "秘密行程",
+                3_500,
+                3_000,
+                16,
+                3,
+            )
+            .unwrap();
+        store
+            .tombstone_recall(&tg_group, "ev-rec", "u1", TrustTier::Member, 3_100)
+            .unwrap();
+        // Attempting to finish the already-cancelled task must NOT overwrite CANCELLED / [REDACTED_BY_RECALL]
+        store
+            .finish_worker_task("rem-recalled", "DONE", Some("秘密行程"), 3_200)
+            .unwrap();
+        assert!(
+            store
+                .claim_due_reminders_for_platform(4_000, Some("telegram"))
+                .unwrap()
+                .is_empty()
+        );
+        // Scheduling a brand-new reminder against the already-recalled trigger must be rejected!
+        assert!(matches!(
+            store.schedule_reminder_atomic(
+                "rem-after-recall",
+                &tg_group,
+                "100",
+                "ev-rec",
+                "u1",
+                TrustTier::Member,
+                "延迟写入",
+                4_500,
+                3_200,
+                16,
+                3,
+            ),
+            Err(MemoryError::PolicyViolation(_))
+        ));
+    }
+
+    #[test]
+    fn scoped_event_uniqueness_legacy_migration_pre_recall_and_data_uri_redaction() {
+        let dir = tempdir().unwrap();
+
+        // 1. Verify legacy single-column `event_id TEXT NOT NULL UNIQUE` DB migrates cleanly on open!
+        let db_path = dir.path().join("legacy.db");
+        {
+            let raw_conn = Connection::open(&db_path).unwrap();
+            raw_conn
+                .execute_batch(
+                    "CREATE TABLE events (
+                       seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                       event_id TEXT NOT NULL UNIQUE,
+                       ts INTEGER NOT NULL,
+                       platform TEXT NOT NULL,
+                       scope TEXT NOT NULL,
+                       channel_id TEXT NOT NULL,
+                       actor_id TEXT NOT NULL,
+                       actor_name TEXT,
+                       trust_tier TEXT NOT NULL,
+                       event_type TEXT NOT NULL,
+                       reply_to_id TEXT,
+                       text_content TEXT,
+                       text_segmented TEXT,
+                       payload_json TEXT NOT NULL DEFAULT '{}',
+                       salience REAL NOT NULL DEFAULT 0.1,
+                       recalled_at INTEGER
+                     );
+                     INSERT INTO events (event_id, ts, platform, scope, channel_id, actor_id, actor_name, trust_tier, event_type, text_content, text_segmented, payload_json, salience)
+                     VALUES ('1', 1000, 'telegram', 'group/telegram/-1001', '-1001', 'u1', '老王', 'MEMBER', 'message', '历史消息', '历史 消息', '{}', 0.5);",
+                )
+                .unwrap();
+        }
+        let store =
+            ScopedMemoryStore::open(&db_path, dir.path().join("wiki"), ScopeFirewall::default())
+                .unwrap();
+        let g1 = ActiveScope::group("telegram", "-1001").unwrap();
+        let g2 = ActiveScope::group("telegram", "-1002").unwrap();
+
+        // Second Telegram supergroup reusing message_id="1" & bot_reply="2" MUST NOT collide with g1!
+        let seq_g2_msg = store
+            .append_inbound_event(
+                &InboundEvent {
+                    event_id: "1".into(),
+                    seq: None,
+                    ts: 2_000,
+                    platform: "telegram".into(),
+                    scope: g2.clone(),
+                    channel_id: "-1002".into(),
+                    actor_id: "u2".into(),
+                    actor_name: "小李".into(),
+                    trust_tier: TrustTier::Member,
+                    kind: InboundEventKind::Message,
+                    text: Some("第二群的一号消息".into()),
+                    reply_to_event_id: None,
+                    target_event_id: None,
+                    mentions_bot: false,
+                    attachments: vec![crate::core::types::AttachmentRef {
+                        kind: crate::core::types::AttachmentKind::Image,
+                        local_path: Some("fid-1".into()),
+                        url: Some("data:image/png;base64,VERY_BIG_SECRET_BASE64".into()),
+                        phash: None,
+                        mime_type: Some("image/png".into()),
+                        caption: Some("cap".into()),
+                    }],
+                },
+                0.5,
+            )
+            .unwrap();
+        assert_ne!(seq_g2_msg, 1, "g2 message_id='1' must get its own seq");
+
+        // Inline data: URI must be redacted before persisting into SQLite payload_json!
+        let stored_payload: String = store
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT payload_json FROM events WHERE seq = ?1",
+                params![seq_g2_msg],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(!stored_payload.contains("VERY_BIG_SECRET_BASE64"));
+        assert!(stored_payload.contains("[inline_data_uri_redacted]"));
+
+        // Bot replies with same platform message_id="2" in both g1 & g2 both match `is_reply_to_bot`!
+        let b1 = store
+            .append_bot_reply_with_id(&g1, "-1001", Some("1"), Some("2"), "回复一", 2_100)
+            .unwrap();
+        let b2 = store
+            .append_bot_reply_with_id(&g2, "-1002", Some("1"), Some("2"), "回复二", 2_200)
+            .unwrap();
+        assert_ne!(b1, b2);
+        assert!(store.is_reply_to_bot(&g1, "2").unwrap());
+        assert!(store.is_reply_to_bot(&g2, "2").unwrap());
+
+        // Recall must wipe `payload_json` back to `{}`!
+        store
+            .tombstone_recall(&g2, "1", "u2", TrustTier::Member, 2_300)
+            .unwrap();
+        let wiped_payload: String = store
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT payload_json FROM events WHERE seq = ?1",
+                params![seq_g2_msg],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(wiped_payload, "{}");
+
+        // 2. Racing Pre-Insert Recall tombstone:
+        //    (a) Authorized Recall arriving BEFORE append_inbound_event inserts row ALREADY tombstoned (no FTS5!)
+        //    (b) Unauthorized Unknown pre-recall does NOT suppress real author's message!
+        store
+            .tombstone_recall(&g2, "racing-99", "u2", TrustTier::Member, 3_000)
+            .unwrap();
+        store
+            .append_inbound_event(
+                &InboundEvent {
+                    event_id: "racing-99".into(),
+                    seq: None,
+                    ts: 2_990,
+                    platform: "telegram".into(),
+                    scope: g2.clone(),
+                    channel_id: "-1002".into(),
+                    actor_id: "u2".into(),
+                    actor_name: "小李".into(),
+                    trust_tier: TrustTier::Member,
+                    kind: InboundEventKind::Message,
+                    text: Some("绝密竞赛词 RACING-SECRET-88".into()),
+                    reply_to_event_id: None,
+                    target_event_id: None,
+                    mentions_bot: false,
+                    attachments: vec![],
+                },
+                0.9,
+            )
+            .unwrap();
+        assert!(store.is_event_recalled(&g2, "racing-99").unwrap());
+        assert!(
+            store
+                .recall(&g2, "RACING-SECRET-88", None, 5)
+                .unwrap()
+                .transcript_excerpts
+                .is_empty()
+        );
+
+        // Unauthorized stranger pre-recall cannot suppress u2's message
+        store
+            .tombstone_recall(&g2, "safe-100", "evil", TrustTier::Unknown, 3_100)
+            .unwrap();
+        store
+            .append_inbound_event(
+                &InboundEvent {
+                    event_id: "safe-100".into(),
+                    seq: None,
+                    ts: 3_110,
+                    platform: "telegram".into(),
+                    scope: g2.clone(),
+                    channel_id: "-1002".into(),
+                    actor_id: "u2".into(),
+                    actor_name: "小李".into(),
+                    trust_tier: TrustTier::Member,
+                    kind: InboundEventKind::Message,
+                    text: Some("正常消息不被误杀 SAFE-100".into()),
+                    reply_to_event_id: None,
+                    target_event_id: None,
+                    mentions_bot: false,
+                    attachments: vec![],
+                },
+                0.5,
+            )
+            .unwrap();
+        assert!(!store.is_event_recalled(&g2, "safe-100").unwrap());
+        assert_eq!(
+            store
+                .recall(&g2, "SAFE-100", None, 5)
+                .unwrap()
+                .transcript_excerpts
+                .len(),
+            1
+        );
+
+        // 3. SQL platform filtering in `claim_due_reminders_for_platform`: 20 local-sim reminders never starve telegram!
+        let sim_g = ActiveScope::group("local-sim", "s1").unwrap();
+        for i in 0..20 {
+            store
+                .insert_worker_task(
+                    &format!("sim-rem-{i}"),
+                    &sim_g,
+                    "s1",
+                    "ev-s",
+                    "u1",
+                    TrustTier::Member,
+                    "sim reminder",
+                    "[\"schedule_reminder\"]",
+                    "SCHEDULED",
+                    Some(100 + i),
+                    50,
+                )
+                .unwrap();
+        }
+        store
+            .insert_worker_task(
+                "tg-rem-later",
+                &g2,
+                "-1002",
+                "ev-t",
+                "u2",
+                TrustTier::Member,
+                "tg reminder",
+                "[\"schedule_reminder\"]",
+                "SCHEDULED",
+                Some(500),
+                50,
+            )
+            .unwrap();
+        let tg_claimed = store
+            .claim_due_reminders_for_platform(1_000, Some("telegram"))
+            .unwrap();
+        assert_eq!(tg_claimed.len(), 1);
+        assert_eq!(tg_claimed[0].task_id, "tg-rem-later");
     }
 }

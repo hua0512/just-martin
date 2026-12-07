@@ -11,10 +11,13 @@ use crate::runtime::RuntimeHandle;
 use async_trait::async_trait;
 use futures_util::StreamExt;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tokio_util::sync::CancellationToken;
+
+const WS_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const WS_READ_WATCHDOG_TIMEOUT: Duration = Duration::from_secs(90);
 
 #[derive(Debug, Clone)]
 pub struct OneBotV11Config {
@@ -23,7 +26,7 @@ pub struct OneBotV11Config {
     pub access_token: Option<String>,
     pub self_id: String,
     pub aliases: Vec<String>,
-    pub default_member_tier: TrustTier,
+    pub default_group_member_tier: TrustTier,
 }
 
 impl OneBotV11Config {
@@ -34,7 +37,7 @@ impl OneBotV11Config {
             access_token: None,
             self_id,
             aliases: vec!["martin".to_string(), "马丁".to_string()],
-            default_member_tier: TrustTier::Member,
+            default_group_member_tier: TrustTier::Member,
         }
     }
 }
@@ -78,9 +81,12 @@ impl OneBotV11Adapter {
                 resp.status()
             )));
         }
-        resp.json::<serde_json::Value>()
+        let json: serde_json::Value = resp
+            .json()
             .await
-            .map_err(|e| SeamError::Adapter(e.to_string()))
+            .map_err(|e| SeamError::Adapter(e.to_string()))?;
+        validate_onebot_action_response(action, &json)?;
+        Ok(json)
     }
 
     /// Runs an auto-reconnecting forward WebSocket client against NapCat OneBot v11 (`ws://` or `wss://`),
@@ -114,20 +120,26 @@ impl OneBotV11Adapter {
 
             let connect_res = tokio::select! {
                 _ = shutdown.cancelled() => break,
-                r = tokio_tungstenite::connect_async(request) => r,
+                r = tokio::time::timeout(WS_CONNECT_TIMEOUT, tokio_tungstenite::connect_async(request)) => r,
             };
 
             match connect_res {
-                Ok((mut ws_stream, _)) => {
+                Ok(Ok((mut ws_stream, _))) => {
                     tracing::info!("connected to OneBot v11 WebSocket");
                     backoff_secs = 1;
                     loop {
                         let next_msg = tokio::select! {
                             _ = shutdown.cancelled() => break,
-                            m = ws_stream.next() => m,
+                            m = tokio::time::timeout(WS_READ_WATCHDOG_TIMEOUT, ws_stream.next()) => m,
                         };
                         match next_msg {
-                            Some(Ok(msg)) if msg.is_text() => {
+                            Err(_) => {
+                                tracing::warn!(
+                                    "OneBot v11 WS heartbeat watchdog timed out; reconnecting"
+                                );
+                                break;
+                            }
+                            Ok(Some(Ok(msg))) if msg.is_text() => {
                                 let Ok(txt) = msg.to_text() else {
                                     continue;
                                 };
@@ -145,24 +157,27 @@ impl OneBotV11Adapter {
                                     }
                                 }
                             }
-                            Some(Ok(msg)) if msg.is_close() => {
+                            Ok(Some(Ok(msg))) if msg.is_close() => {
                                 tracing::warn!("OneBot v11 WS closed by peer; reconnecting");
                                 break;
                             }
-                            Some(Ok(_)) => {}
-                            Some(Err(e)) => {
+                            Ok(Some(Ok(_))) => {}
+                            Ok(Some(Err(e))) => {
                                 tracing::warn!(error = %e, "OneBot v11 WS read error; reconnecting");
                                 break;
                             }
-                            None => {
+                            Ok(None) => {
                                 tracing::warn!("OneBot v11 WS stream ended; reconnecting");
                                 break;
                             }
                         }
                     }
                 }
-                Err(e) => {
+                Ok(Err(e)) => {
                     tracing::warn!(error = %e, backoff_secs, "OneBot v11 WS connect failed");
+                }
+                Err(_) => {
+                    tracing::warn!(backoff_secs, "OneBot v11 WS connect timed out");
                 }
             }
 
@@ -281,7 +296,8 @@ impl AdapterSeam for OneBotV11Adapter {
 
     fn parse_inbound(&self, raw: serde_json::Value) -> Result<InboundEvent, SeamError> {
         let post_type = raw["post_type"].as_str().unwrap_or("");
-        let ts = raw["time"].as_i64().unwrap_or(0).saturating_mul(1_000);
+        let raw_ts = raw["time"].as_i64().unwrap_or(0).saturating_mul(1_000);
+        let ts = if raw_ts > 0 { raw_ts } else { now_ms() };
 
         match post_type {
             "message" => {
@@ -336,7 +352,11 @@ impl AdapterSeam for OneBotV11Adapter {
                     channel_id,
                     actor_id: user_id,
                     actor_name,
-                    trust_tier: self.cfg.default_member_tier,
+                    trust_tier: if msg_type == "group" {
+                        self.cfg.default_group_member_tier
+                    } else {
+                        TrustTier::Unknown
+                    },
                     kind: InboundEventKind::Message,
                     text: if text.is_empty() { None } else { Some(text) },
                     reply_to_event_id,
@@ -356,6 +376,15 @@ impl AdapterSeam for OneBotV11Adapter {
                             .ok_or_else(|| SeamError::Adapter("missing group_id".to_string()))?;
                         let target_id = json_id_to_string(&raw["message_id"])
                             .ok_or_else(|| SeamError::Adapter("missing message_id".to_string()))?;
+                        let author_id =
+                            json_id_to_string(&raw["user_id"]).unwrap_or_else(|| user_id.clone());
+                        let operator_id = json_id_to_string(&raw["operator_id"])
+                            .unwrap_or_else(|| author_id.clone());
+                        let recall_tier = if operator_id != author_id {
+                            TrustTier::Trusted
+                        } else {
+                            self.cfg.default_group_member_tier
+                        };
                         Ok(InboundEvent {
                             event_id: format!("recall-{target_id}-{ts}"),
                             seq: None,
@@ -364,9 +393,9 @@ impl AdapterSeam for OneBotV11Adapter {
                             scope: ActiveScope::group("qq", &gid)
                                 .map_err(|e| SeamError::Adapter(e.to_string()))?,
                             channel_id: gid,
-                            actor_id: user_id.clone(),
-                            actor_name: user_id,
-                            trust_tier: self.cfg.default_member_tier,
+                            actor_id: operator_id.clone(),
+                            actor_name: operator_id,
+                            trust_tier: recall_tier,
                             kind: InboundEventKind::Recall,
                             text: None,
                             reply_to_event_id: None,
@@ -388,7 +417,7 @@ impl AdapterSeam for OneBotV11Adapter {
                             channel_id: user_id.clone(),
                             actor_id: user_id.clone(),
                             actor_name: user_id,
-                            trust_tier: self.cfg.default_member_tier,
+                            trust_tier: TrustTier::Unknown,
                             kind: InboundEventKind::Recall,
                             text: None,
                             reply_to_event_id: None,
@@ -400,18 +429,20 @@ impl AdapterSeam for OneBotV11Adapter {
                     "notify" if raw["sub_type"].as_str() == Some("poke") => {
                         let target_is_bot = json_id_to_string(&raw["target_id"]).as_deref()
                             == Some(&self.cfg.self_id);
-                        let (scope, channel_id) =
+                        let (scope, channel_id, tier) =
                             if let Some(gid) = json_id_to_string(&raw["group_id"]) {
                                 (
                                     ActiveScope::group("qq", &gid)
                                         .map_err(|e| SeamError::Adapter(e.to_string()))?,
                                     gid,
+                                    self.cfg.default_group_member_tier,
                                 )
                             } else {
                                 (
                                     ActiveScope::private("qq", &user_id)
                                         .map_err(|e| SeamError::Adapter(e.to_string()))?,
                                     user_id.clone(),
+                                    TrustTier::Unknown,
                                 )
                             };
                         Ok(InboundEvent {
@@ -423,7 +454,7 @@ impl AdapterSeam for OneBotV11Adapter {
                             channel_id,
                             actor_id: user_id.clone(),
                             actor_name: user_id,
-                            trust_tier: self.cfg.default_member_tier,
+                            trust_tier: tier,
                             kind: InboundEventKind::Poke,
                             text: None,
                             reply_to_event_id: None,
@@ -577,6 +608,35 @@ fn parse_qq_id(s: &str) -> serde_json::Value {
     }
 }
 
+fn validate_onebot_action_response(
+    action: &str,
+    json: &serde_json::Value,
+) -> Result<(), SeamError> {
+    let Some(status) = json["status"].as_str() else {
+        return Err(SeamError::Adapter(format!(
+            "OneBot v11 `{action}` returned malformed JSON missing `status`"
+        )));
+    };
+    let retcode = json["retcode"].as_i64().unwrap_or(-1);
+    if !matches!(status, "ok" | "async") || retcode != 0 {
+        let msg = json["message"]
+            .as_str()
+            .or_else(|| json["wording"].as_str())
+            .unwrap_or("unknown OneBot error");
+        return Err(SeamError::Adapter(format!(
+            "OneBot v11 `{action}` failed (status={status}, retcode={retcode}): {msg}"
+        )));
+    }
+    Ok(())
+}
+
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as i64
+}
+
 fn map_emoji_to_qq_face(emoji: &str) -> &'static str {
     match emoji {
         "👍" => "76",
@@ -662,5 +722,28 @@ mod tests {
         assert!(cq_ev.mentions_bot);
         assert_eq!(cq_ev.reply_to_event_id.as_deref(), Some("555"));
         assert_eq!(cq_ev.text.as_deref(), Some("测试CQ码"));
+
+        // 5. OneBot HTTP 200 with retcode != 0, status != ok/async, or missing status MUST return Err!
+        assert!(
+            validate_onebot_action_response(
+                "send_group_msg",
+                &serde_json::json!({"status": "failed", "retcode": 1200, "message": "group muted"})
+            )
+            .is_err()
+        );
+        assert!(
+            validate_onebot_action_response(
+                "send_group_msg",
+                &serde_json::json!({"error": "upstream gateway timeout"})
+            )
+            .is_err()
+        );
+        assert!(
+            validate_onebot_action_response(
+                "send_group_msg",
+                &serde_json::json!({"status": "ok", "retcode": 0, "data": {"message_id": 42}})
+            )
+            .is_ok()
+        );
     }
 }

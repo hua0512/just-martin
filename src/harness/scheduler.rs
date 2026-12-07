@@ -1,6 +1,6 @@
 use crate::core::types::{ActiveScope, EventFrame, InboundEvent, InboundEventKind, TrustTier};
 use crate::harness::firewall::{ScopeFirewall, can_barge_in};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
@@ -104,7 +104,7 @@ struct InFlightTask {
     run_id: u64,
     requester_id: String,
     requester_tier: TrustTier,
-    event_ids: HashSet<String>,
+    event_authors: HashMap<String, String>,
     cancel: CancellationToken,
 }
 
@@ -169,14 +169,18 @@ fn take_scope_buffer_as_frame_locked(
     g.next_run_id += 1;
     let run_id = g.next_run_id;
     let cancel = CancellationToken::new();
-    let event_ids: HashSet<String> = flushed.events.iter().map(|e| e.event_id.clone()).collect();
+    let event_authors: HashMap<String, String> = flushed
+        .events
+        .iter()
+        .map(|e| (e.event_id.clone(), e.actor_id.clone()))
+        .collect();
     g.in_flight.insert(
         scope_key.to_string(),
         InFlightTask {
             run_id,
             requester_id: best_actor_id,
             requester_tier: best_tier,
-            event_ids,
+            event_authors,
             cancel: cancel.clone(),
         },
     );
@@ -232,14 +236,23 @@ impl ChannelScheduler {
         let scope_key = ev.scope.to_key();
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
 
-        // Instant Recall handling:
-        // 1. Scrub target event if still sitting in the debounce buffer (fixes instant-recall leak!).
-        // 2. Cancel in-flight generation if it is processing the recalled event or same speaker.
-        // 3. Forward Recall frame immediately so SQLite/Wiki tombstone executes for already-persisted events.
+        // Instant Recall handling with strict actor-ownership / Trusted+ authorization:
+        // 1. Scrub target event in debounce buffer ONLY when caller owns it or has Trusted+ authority.
+        // 2. Cancel in-flight generation ONLY when authorized (low-trust cannot barge-in via spoofed Recall!).
+        // 3. Forward Recall frame immediately so SQLite/Wiki authorized tombstone executes for persisted events.
         if ev.kind == InboundEventKind::Recall {
+            let eff_tier = guard.firewall.resolve_effective_tier(
+                &ev.platform,
+                &ev.actor_id,
+                ev.trust_tier,
+                &ev.scope,
+            );
             if let Some(target_id) = ev.target_event_id.as_deref() {
                 if let Some(buf) = guard.buffers.get_mut(&scope_key) {
-                    buf.events.retain(|e| e.event_id != target_id);
+                    buf.events.retain(|e| {
+                        !(e.event_id == target_id
+                            && (e.actor_id == ev.actor_id || eff_tier >= TrustTier::Trusted))
+                    });
                     if buf.events.is_empty() {
                         if let Some(h) = buf.flush_handle.take() {
                             h.abort();
@@ -248,9 +261,13 @@ impl ChannelScheduler {
                     }
                 }
                 if let Some(active) = guard.in_flight.get(&scope_key)
-                    && (active.event_ids.contains(target_id) || active.requester_id == ev.actor_id)
+                    && let Some(target_author) = active.event_authors.get(target_id)
                 {
-                    active.cancel.cancel();
+                    let authorized = target_author == &ev.actor_id
+                        || (eff_tier >= TrustTier::Trusted && eff_tier >= active.requester_tier);
+                    if authorized {
+                        active.cancel.cancel();
+                    }
                 }
             } else if let Some(active) = guard.in_flight.get(&scope_key)
                 && active.requester_id == ev.actor_id
@@ -273,6 +290,22 @@ impl ChannelScheduler {
                 cancel,
                 _guard: None,
             });
+            return;
+        }
+
+        // Coalesce same-actor `Edit` directly onto matching buffered `Message` inside the debounce window
+        // so `SocialEngine` never evaluates stale pre-edit text!
+        if ev.kind == InboundEventKind::Edit
+            && let Some(target_id) = ev.target_event_id.as_deref()
+            && let Some(buf) = guard.buffers.get_mut(&scope_key)
+            && let Some(existing) = buf.events.iter_mut().find(|e| {
+                e.kind == InboundEventKind::Message
+                    && e.event_id == target_id
+                    && e.actor_id == ev.actor_id
+            })
+        {
+            existing.text = ev.text.clone();
+            existing.mentions_bot = existing.mentions_bot || ev.mentions_bot;
             return;
         }
 
@@ -635,5 +668,101 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(60)).await;
         drop(rx);
         drop(active); // If InFlightGuard sent inside MutexGuard, this would deadlock on Windows SRWLock!
+    }
+
+    #[tokio::test]
+    async fn unauthorized_recall_cannot_cancel_owner_and_edit_coalesces_in_buffer() {
+        let cfg = DebounceConfig {
+            group_base: Duration::from_millis(40),
+            group_extended: Duration::from_millis(60),
+            private_base: Duration::from_millis(40),
+            private_extended: Duration::from_millis(60),
+            hard_cap: Duration::from_millis(80),
+        };
+        let mut owners = HashMap::new();
+        owners.insert("qq".into(), vec!["owner1".into()]);
+        let fw = ScopeFirewall::new(owners, HashMap::new());
+        let (sched, mut rx) = ChannelScheduler::new(cfg, fw);
+        let group = ActiveScope::group("qq", "4004").unwrap();
+
+        // Owner sends a message, then edits it within debounce window -> coalesced!
+        sched.ingest(mk_msg(
+            &group,
+            "o-msg",
+            "owner1",
+            TrustTier::Owner,
+            "旧正文内容",
+            false,
+        ));
+        sched.ingest(InboundEvent {
+            event_id: "edit-o".into(),
+            seq: None,
+            ts: 1_005,
+            platform: "qq".into(),
+            scope: group.clone(),
+            channel_id: "c1".into(),
+            actor_id: "owner1".into(),
+            actor_name: "owner1".into(),
+            trust_tier: TrustTier::Owner,
+            kind: InboundEventKind::Edit,
+            text: Some("@martin 新正文内容".into()),
+            reply_to_event_id: None,
+            target_event_id: Some("o-msg".into()),
+            mentions_bot: true,
+            attachments: vec![],
+        });
+
+        // Unknown troll tries to spoof a Recall targeting owner1's buffered `o-msg` -> MUST NOT scrub it!
+        sched.ingest(InboundEvent {
+            event_id: "spoof-rec".into(),
+            seq: None,
+            ts: 1_010,
+            platform: "qq".into(),
+            scope: group.clone(),
+            channel_id: "c1".into(),
+            actor_id: "troll".into(),
+            actor_name: "troll".into(),
+            trust_tier: TrustTier::Unknown,
+            kind: InboundEventKind::Recall,
+            text: None,
+            reply_to_event_id: None,
+            target_event_id: Some("o-msg".into()),
+            mentions_bot: false,
+            attachments: vec![],
+        });
+        let _rec_frame = rx.recv().await.unwrap();
+        let owner_frame = tokio::time::timeout(Duration::from_millis(200), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(owner_frame.frame.events.len(), 1);
+        assert_eq!(
+            owner_frame.frame.events[0].text.as_deref(),
+            Some("@martin 新正文内容")
+        );
+        assert!(owner_frame.frame.events[0].mentions_bot);
+
+        // Troll tries to cancel owner1's in-flight frame via spoofed Recall -> MUST NOT cancel!
+        sched.ingest(InboundEvent {
+            event_id: "spoof-rec-2".into(),
+            seq: None,
+            ts: 1_050,
+            platform: "qq".into(),
+            scope: group,
+            channel_id: "c1".into(),
+            actor_id: "troll".into(),
+            actor_name: "troll".into(),
+            trust_tier: TrustTier::Unknown,
+            kind: InboundEventKind::Recall,
+            text: None,
+            reply_to_event_id: None,
+            target_event_id: Some("o-msg".into()),
+            mentions_bot: false,
+            attachments: vec![],
+        });
+        assert!(
+            !owner_frame.cancel.is_cancelled(),
+            "unauthorized Recall must NEVER cancel another user's in-flight frame!"
+        );
     }
 }

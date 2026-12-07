@@ -3,7 +3,7 @@ use crate::core::seams::{AdapterSeam, SeamError};
 use crate::core::types::{
     ActiveScope, EventFrame, InboundEvent, InboundEventKind, OutboundAction, TrustTier,
 };
-use crate::emotion::state_machine::decay_room_tempo;
+use crate::emotion::state_machine::decay_room_tempo_with_turns;
 use crate::memory::dreaming::DreamingRunner;
 use async_trait::async_trait;
 use std::io::{self, BufRead, Write};
@@ -65,6 +65,48 @@ pub async fn run_local_sim(
 
     let stdin = io::stdin();
     loop {
+        // Poll and print any due scheduled reminders for `local-sim` before prompting
+        if let Ok(due_reminders) = engine
+            .memory
+            .claim_due_reminders_for_platform(now_ms(), Some("local-sim"))
+        {
+            for rem in due_reminders {
+                let raw_text = format!("提醒一下：{}", rem.goal);
+                let audit = engine.persona.sanitize_and_audit_outbound(
+                    &raw_text,
+                    &rem.scope,
+                    crate::core::types::RoomTempoTag::Neutral,
+                    &engine.forbidden_canaries,
+                    false,
+                );
+                let ts = now_ms();
+                if let Some(safe_text) = audit.text {
+                    println!("  [REMINDER -> {}] Martin: {safe_text}", rem.scope);
+                    let _ = engine.memory.append_reminder_reply(
+                        &rem.scope,
+                        &rem.channel_id,
+                        rem.effective_tier,
+                        None,
+                        &safe_text,
+                        ts,
+                    );
+                    let _ = engine.memory.finish_worker_task(
+                        &rem.task_id,
+                        "FOLDED",
+                        Some(&safe_text),
+                        ts,
+                    );
+                } else {
+                    let _ = engine.memory.finish_worker_task(
+                        &rem.task_id,
+                        "FAILED",
+                        Some("[BLOCKED_BY_AUDIT]"),
+                        ts,
+                    );
+                }
+            }
+        }
+
         print!(
             "[{} | {}({})] > ",
             current_scope,
@@ -125,14 +167,26 @@ pub async fn run_local_sim(
         }
         if let Some(target_id) = line.strip_prefix("/recall ") {
             let ts = now_ms();
-            let seq = engine
-                .memory
-                .tombstone_recall(&current_scope, target_id.trim(), ts)?;
-            println!(
-                "-> Recalled `{}` (seq={:?}), FTS & Wiki + historical blobs scrubbed.",
-                target_id.trim(),
-                seq
+            let eff_tier = engine.firewall.resolve_effective_tier(
+                "local-sim",
+                &current_actor.0,
+                current_actor.2,
+                &current_scope,
             );
+            match engine.memory.tombstone_recall(
+                &current_scope,
+                target_id.trim(),
+                &current_actor.0,
+                eff_tier,
+                ts,
+            ) {
+                Ok(seq) => println!(
+                    "-> Recalled `{}` (seq={:?}), FTS & Wiki + historical blobs scrubbed.",
+                    target_id.trim(),
+                    seq
+                ),
+                Err(e) => println!("-> Recall rejected: {e}"),
+            }
             continue;
         }
         if let Some(rest) = line.strip_prefix("/remind ") {
@@ -144,6 +198,7 @@ pub async fn run_local_sim(
                 engine.memory.insert_worker_task(
                     &tid,
                     &current_scope,
+                    &current_scope.to_key(),
                     "sim-cli",
                     &current_actor.0,
                     current_actor.2,
@@ -191,7 +246,17 @@ pub async fn run_local_sim(
             let now = now_ms();
             let raw_tempo = engine.memory.load_room_tempo(&current_scope, now)?;
             let latest_seq = engine.memory.latest_scope_seq(&current_scope)?;
-            let tempo = decay_room_tempo(&raw_tempo, current_scope.is_group(), now, latest_seq);
+            let elapsed_turns = engine.memory.count_scope_messages_between(
+                &current_scope,
+                raw_tempo.updated_seq,
+                latest_seq,
+            )?;
+            let tempo = decay_room_tempo_with_turns(
+                &raw_tempo,
+                current_scope.is_group(),
+                now,
+                elapsed_turns,
+            );
             let injected = engine.memory.get_injected_context(
                 &current_scope,
                 None,

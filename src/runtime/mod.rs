@@ -1,19 +1,26 @@
 //! Unified V1 `AgentRuntime` orchestrating:
-//! - `AdapterSeam` (inbound push + outbound send with retry & typing indicators);
-//! - `ChannelScheduler` (per-scope adaptive debounce, safe barge-in, instant recall scrubbing);
-//! - `SocialEngine` fast-path + truly decoupled background `SlowWorker` tasks (with recall cancellation);
-//! - Periodic `worker_tasks(SCHEDULED)` reminder poller and offline `DreamingRunner` daemon.
+//! - `AdapterSeam` (inbound push + outbound send with retry, typing indicators, and post-send `event_id` persistence);
+//! - `ChannelScheduler` (per-scope adaptive debounce, safe barge-in, authorized instant recall scrubbing);
+//! - `SocialEngine` fast-path + truly decoupled background `SlowWorker` tasks (race-free recall cancellation);
+//! - Sanitized periodic `worker_tasks(SCHEDULED)` reminder poller, offline `DreamingRunner` daemon,
+//!   and graceful shutdown task draining.
 
 use crate::cognition::SocialEngine;
 use crate::core::seams::{AdapterSeam, SeamError};
-use crate::core::types::{ActiveScope, InboundEvent, InboundEventKind, OutboundAction};
+use crate::core::types::{
+    ActiveScope, InboundEvent, InboundEventKind, OutboundAction, RoomTempoTag, TrustTier,
+};
+use crate::harness::firewall::ScopeFirewall;
 use crate::harness::scheduler::{ChannelScheduler, DebounceConfig, ScheduledFrame};
 use crate::memory::dreaming::DreamingRunner;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc;
+use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
+
+const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone)]
 pub struct RuntimeConfig {
@@ -36,33 +43,68 @@ impl Default for RuntimeConfig {
     }
 }
 
-type ActiveSlowMap = Arc<Mutex<HashMap<String, (String, CancellationToken)>>>;
+struct ActiveSlowEntry {
+    requester_id: String,
+    requester_tier: TrustTier,
+    cancel: CancellationToken,
+}
+
+type ActiveSlowMap = Arc<Mutex<HashMap<(String, String), ActiveSlowEntry>>>;
 
 /// Cloneable ingress handle used by platform adapters (`Telegram`, `OneBot v11`, `LocalSim`)
-/// to feed inbound events into `ChannelScheduler` and cancel matching detached slow tasks on `Recall`.
+/// to feed inbound events into `ChannelScheduler` and cancel matching detached slow tasks on authorized `Recall`.
 #[derive(Clone)]
 pub struct RuntimeHandle {
     scheduler: ChannelScheduler,
+    firewall: ScopeFirewall,
     active_slow_cancels: ActiveSlowMap,
 }
 
 impl RuntimeHandle {
+    /// Resolves the authoritative effective trust tier for an inbound event (used by adapters
+    /// to gate expensive media hydration such as Telegram `getFile` to `>= Member`).
+    pub fn resolve_effective_tier(&self, ev: &InboundEvent) -> TrustTier {
+        self.firewall
+            .resolve_effective_tier(&ev.platform, &ev.actor_id, ev.trust_tier, &ev.scope)
+    }
+
+    pub fn firewall(&self) -> &ScopeFirewall {
+        &self.firewall
+    }
+
     pub fn ingest(&self, ev: InboundEvent) {
         if ev.kind == InboundEventKind::Recall
             && let Some(target_id) = ev.target_event_id.as_deref()
         {
-            let scope_key = ev.scope.to_key();
-            let map = self
-                .active_slow_cancels
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if let Some((trigger_id, cancel)) = map.get(&scope_key)
-                && trigger_id == target_id
-            {
-                cancel.cancel();
-            }
+            let eff_tier = self.resolve_effective_tier(&ev);
+            cancel_matching_slow_entry(
+                &self.active_slow_cancels,
+                &ev.scope.to_key(),
+                target_id,
+                &ev.actor_id,
+                eff_tier,
+            );
         }
         self.scheduler.ingest(ev);
+    }
+}
+
+fn cancel_matching_slow_entry(
+    active_slow_cancels: &ActiveSlowMap,
+    scope_key: &str,
+    target_id: &str,
+    actor_id: &str,
+    eff_tier: TrustTier,
+) {
+    let map = active_slow_cancels
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(entry) = map.get(&(scope_key.to_string(), target_id.to_string())) {
+        let authorized = entry.requester_id == actor_id
+            || (eff_tier >= TrustTier::Trusted && eff_tier >= entry.requester_tier);
+        if authorized {
+            entry.cancel.cancel();
+        }
     }
 }
 
@@ -85,6 +127,7 @@ impl AgentRuntime {
         let active_slow_cancels: ActiveSlowMap = Arc::new(Mutex::new(HashMap::new()));
         let handle = RuntimeHandle {
             scheduler,
+            firewall: engine.firewall.clone(),
             active_slow_cancels: Arc::clone(&active_slow_cancels),
         };
         let runtime = Self {
@@ -97,8 +140,8 @@ impl AgentRuntime {
         (runtime, handle)
     }
 
-    /// Runs the event dispatch loop alongside optional background reminder and Dreaming daemons
-    /// until `shutdown` is cancelled or all `RuntimeHandle` senders are dropped.
+    /// Runs the event dispatch loop alongside optional background reminder and Dreaming daemons,
+    /// draining active tasks gracefully on `shutdown` before exiting.
     pub async fn run(mut self, shutdown: CancellationToken) {
         // 1. Background Reminder Poller (`worker_tasks` where `status = 'SCHEDULED' AND run_at <= now`)
         let reminder_handle = self.cfg.reminder_poll_interval.map(|period| {
@@ -113,7 +156,7 @@ impl AgentRuntime {
                     tokio::select! {
                         _ = cancel.cancelled() => break,
                         _ = ticker.tick() => {
-                            if let Err(e) = dispatch_due_reminders(&engine, &adapter, retries).await {
+                            if let Err(e) = dispatch_due_reminders(&engine, &adapter, retries, &cancel).await {
                                 tracing::warn!(error = %e, "reminder poll tick failed");
                             }
                         }
@@ -129,7 +172,6 @@ impl AgentRuntime {
             tokio::spawn(async move {
                 let mut ticker = tokio::time::interval(period);
                 ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-                // Consume immediate tick at t=0 so startup doesn't hammer LLM immediately
                 ticker.tick().await;
                 loop {
                     tokio::select! {
@@ -159,8 +201,11 @@ impl AgentRuntime {
             })
         });
 
-        // 3. Main Per-Scope Frame Dispatch Loop
+        // 3. Main Per-Scope Frame Dispatch Loop (tracked in JoinSet for clean bounded drain on shutdown)
+        let mut active_tasks: JoinSet<()> = JoinSet::new();
         loop {
+            while active_tasks.try_join_next().is_some() {}
+
             let scheduled = tokio::select! {
                 _ = shutdown.cancelled() => break,
                 maybe = self.rx.recv() => match maybe {
@@ -176,8 +221,7 @@ impl AgentRuntime {
             let retries = self.cfg.send_max_retries;
             let global_shutdown = shutdown.clone();
 
-            tokio::spawn(async move {
-                // Keep `scheduled` (and its RAII `InFlightGuard`) alive ONLY for the fast path!
+            active_tasks.spawn(async move {
                 let frame_cancel = scheduled.cancel.clone();
                 let child_cancel = global_shutdown.child_token();
                 let turn_cancel = child_cancel.clone();
@@ -186,14 +230,45 @@ impl AgentRuntime {
                     turn_cancel.cancel();
                 });
 
+                // Belt-and-suspenders: if this frame carries any Recall, also cancel any matching
+                // authorized detached slow task before/during Stage 0.1!
+                for ev in &scheduled.frame.events {
+                    if ev.kind == InboundEventKind::Recall
+                        && let Some(target_id) = ev.target_event_id.as_deref()
+                    {
+                        let eff_tier = engine.firewall.resolve_effective_tier(
+                            &ev.platform,
+                            &ev.actor_id,
+                            ev.trust_tier,
+                            &ev.scope,
+                        );
+                        cancel_matching_slow_entry(
+                            &slow_map,
+                            &ev.scope.to_key(),
+                            target_id,
+                            &ev.actor_id,
+                            eff_tier,
+                        );
+                    }
+                }
+
+                // Pass `defer_outbound_persist = true` so `bot_reply` is persisted ONLY AFTER `adapter.send`
+                // succeeds with the real platform `message_id` (enabling `is_reply_to_bot` in production!).
                 let res = engine
-                    .handle_frame_dispatch(&scheduled.frame, None, true, defer_slow, child_cancel)
+                    .handle_frame_dispatch(
+                        &scheduled.frame,
+                        None,
+                        true,
+                        defer_slow,
+                        true,
+                        child_cancel.clone(),
+                    )
                     .await;
-                forward_cancel.abort();
 
                 let outcome = match res {
                     Ok(o) => o,
                     Err(e) => {
+                        forward_cancel.abort();
                         if e.downcast_ref::<SeamError>()
                             .is_some_and(|se| matches!(se, SeamError::Cancelled))
                         {
@@ -212,14 +287,20 @@ impl AgentRuntime {
                     }
                 };
 
-                // Deliver immediate outbound action if present
-                if let Some(action) = outcome.outbound {
-                    deliver_outbound(&adapter, action, retries).await;
+                // Deliver immediate outbound action and persist real platform `sent_id` on success.
+                // `child_cancel` stays wired to `scheduled.cancel` + `global_shutdown` so retry sleeps abort immediately!
+                if !child_cancel.is_cancelled()
+                    && let Some(action) = outcome.outbound
+                    && let Some(sent_id) =
+                        deliver_outbound(&adapter, action, retries, &child_cancel).await
+                    && let Some(ref plan) = outcome.persistence_plan
+                    && let Err(e) = engine
+                        .commit_outbound_delivery(plan, sent_id.as_deref())
+                        .await
+                {
+                    tracing::warn!(error = %e, "failed to commit delivered bot_reply");
                 }
-
-                // Release `scheduled` (`InFlightGuard`) BEFORE awaiting any detached slow-brain task
-                // so casual chat in this group stays completely non-blocking!
-                drop(scheduled);
+                forward_cancel.abort();
 
                 if let Some(pending) = outcome.pending_slow_task {
                     let scope_key = pending.scope.to_key();
@@ -227,30 +308,94 @@ impl AgentRuntime {
                     let channel_id = pending.channel_id.clone();
                     let slow_cancel = global_shutdown.child_token();
 
+                    // Register `slow_key` in `active_slow_cancels` BEFORE checking `scheduled.cancel` and
+                    // BEFORE dropping `scheduled` (`InFlightGuard`), eliminating any window where a Recall
+                    // could miss both `in_flight` and `active_slow_cancels`!
+                    let slow_key = (scope_key.clone(), trigger_id.clone());
                     {
                         let mut guard = slow_map.lock().unwrap_or_else(|e| e.into_inner());
-                        guard.insert(scope_key.clone(), (trigger_id.clone(), slow_cancel.clone()));
+                        guard.insert(
+                            slow_key.clone(),
+                            ActiveSlowEntry {
+                                requester_id: pending.primary_actor_id.clone(),
+                                requester_tier: pending.primary_tier,
+                                cancel: slow_cancel.clone(),
+                            },
+                        );
+                    }
+
+                    let was_frame_cancelled = scheduled.cancel.is_cancelled();
+                    drop(scheduled);
+
+                    let recalled_before_start = if was_frame_cancelled || slow_cancel.is_cancelled()
+                    {
+                        true
+                    } else {
+                        let mem_chk = Arc::clone(&engine.memory);
+                        let sc = pending.scope.clone();
+                        let tid = trigger_id.clone();
+                        tokio::task::spawn_blocking(move || mem_chk.is_event_recalled(&sc, &tid))
+                            .await
+                            .ok()
+                            .and_then(Result::ok)
+                            .unwrap_or(false)
+                    };
+
+                    if recalled_before_start {
+                        slow_cancel.cancel();
+                        let mut guard = slow_map.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.remove(&slow_key);
+                        return;
                     }
 
                     let _ = adapter
                         .set_typing(&channel_id, Duration::from_secs(5))
                         .await;
-                    let slow_res = engine.execute_pending_slow_task(pending, slow_cancel).await;
+                    let slow_res = engine
+                        .execute_pending_slow_task(pending, slow_cancel.clone())
+                        .await;
 
                     {
                         let mut guard = slow_map.lock().unwrap_or_else(|e| e.into_inner());
-                        if guard
-                            .get(&scope_key)
-                            .is_some_and(|(tid, _)| tid == &trigger_id)
-                        {
-                            guard.remove(&scope_key);
-                        }
+                        guard.remove(&slow_key);
                     }
 
                     match slow_res {
                         Ok(slow_out) => {
-                            if let Some(action) = slow_out.outbound {
-                                deliver_outbound(&adapter, action, retries).await;
+                            if !slow_cancel.is_cancelled()
+                                && let Some(action) = slow_out.outbound
+                            {
+                                // Final recall check immediately prior to sending detached slow output
+                                let recalled_now = if let Some(ref plan) = slow_out.persistence_plan
+                                {
+                                    let mem_chk = Arc::clone(&engine.memory);
+                                    let sc = plan.scope.clone();
+                                    let tid = plan.reply_to_event_id.clone();
+                                    tokio::task::spawn_blocking(move || {
+                                        mem_chk.is_event_recalled(&sc, &tid)
+                                    })
+                                    .await
+                                    .ok()
+                                    .and_then(Result::ok)
+                                    .unwrap_or(false)
+                                } else {
+                                    false
+                                };
+                                if !recalled_now
+                                    && let Some(sent_id) = deliver_outbound(
+                                        &adapter,
+                                        action,
+                                        retries,
+                                        &slow_cancel,
+                                    )
+                                    .await
+                                    && let Some(ref plan) = slow_out.persistence_plan
+                                    && let Err(e) = engine
+                                        .commit_outbound_delivery(plan, sent_id.as_deref())
+                                        .await
+                                {
+                                    tracing::warn!(error = %e, "failed to commit detached slow reply");
+                                }
                             }
                         }
                         Err(e) => {
@@ -262,24 +407,43 @@ impl AgentRuntime {
                             );
                         }
                     }
+                } else {
+                    drop(scheduled);
                 }
             });
         }
 
-        if let Some(h) = reminder_handle {
-            h.abort();
-        }
-        if let Some(h) = dream_handle {
-            h.abort();
+        // Graceful shutdown drain with bounded timeout so in-flight reminders & tasks finish cleanly
+        let drain_fut = async {
+            while active_tasks.join_next().await.is_some() {}
+            if let Some(h) = reminder_handle {
+                let _ = h.await;
+            }
+            if let Some(h) = dream_handle {
+                let _ = h.await;
+            }
+        };
+        if tokio::time::timeout(SHUTDOWN_DRAIN_TIMEOUT, drain_fut)
+            .await
+            .is_err()
+        {
+            tracing::warn!("shutdown drain timed out; aborting remaining background tasks");
+            active_tasks.abort_all();
         }
     }
 }
 
+/// Delivers an `OutboundAction` with cancellation-aware exponential backoff retries.
+/// Returns `Some(platform_message_id)` on success, or `None` if cancelled or delivery permanently failed.
 async fn deliver_outbound(
     adapter: &Arc<dyn AdapterSeam>,
     action: OutboundAction,
     max_retries: usize,
-) {
+    cancel: &CancellationToken,
+) -> Option<Option<String>> {
+    if cancel.is_cancelled() {
+        return None;
+    }
     if let OutboundAction::Text {
         ref channel_id,
         typing_delay_ms: Some(ms),
@@ -293,8 +457,11 @@ async fn deliver_outbound(
 
     let mut attempt = 0;
     loop {
+        if cancel.is_cancelled() {
+            return None;
+        }
         match adapter.send(action.clone()).await {
-            Ok(_) => return,
+            Ok(sent_id) => return Some(sent_id),
             Err(e) if attempt < max_retries => {
                 attempt += 1;
                 let backoff = Duration::from_millis(300 * (1_u64 << (attempt - 1)));
@@ -304,7 +471,10 @@ async fn deliver_outbound(
                     error = %e,
                     "adapter.send failed; retrying after backoff"
                 );
-                tokio::time::sleep(backoff).await;
+                tokio::select! {
+                    _ = cancel.cancelled() => return None,
+                    _ = tokio::time::sleep(backoff) => {}
+                }
             }
             Err(e) => {
                 tracing::error!(
@@ -312,7 +482,7 @@ async fn deliver_outbound(
                     error = %e,
                     "adapter.send permanently failed after retries"
                 );
-                return;
+                return None;
             }
         }
     }
@@ -322,41 +492,73 @@ async fn dispatch_due_reminders(
     engine: &Arc<SocialEngine>,
     adapter: &Arc<dyn AdapterSeam>,
     max_retries: usize,
+    cancel: &CancellationToken,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let now = now_ms();
     let mem = Arc::clone(&engine.memory);
-    let due = tokio::task::spawn_blocking(move || mem.claim_due_reminders(now)).await??;
-    for (task_id, scope, goal) in due {
-        let channel_id = scope_to_channel_id(&scope);
-        let reminder_text = format!("提醒一下：{goal}");
+    let platform = adapter.platform().to_string();
+    let due = tokio::task::spawn_blocking(move || {
+        mem.claim_due_reminders_for_platform(now, Some(&platform))
+    })
+    .await??;
+    for rem in due {
+        let channel_id = if !rem.channel_id.is_empty() {
+            rem.channel_id.clone()
+        } else {
+            scope_to_channel_id(&rem.scope)
+        };
+        let raw_text = format!("提醒一下：{}", rem.goal);
+        // Audit due reminders through `PersonaRegistry::sanitize_and_audit_outbound` (blocks canary/soul leaks!)
+        let audit = engine.persona.sanitize_and_audit_outbound(
+            &raw_text,
+            &rem.scope,
+            RoomTempoTag::Neutral,
+            &engine.forbidden_canaries,
+            false,
+        );
+        let Some(safe_text) = audit.text else {
+            tracing::warn!(
+                task_id = %rem.task_id,
+                reason = ?audit.blocked_reason,
+                "blocked unsafe scheduled reminder at outbound audit"
+            );
+            let mem_fail = Arc::clone(&engine.memory);
+            let tid = rem.task_id.clone();
+            let ts = now_ms();
+            let _ = tokio::task::spawn_blocking(move || {
+                mem_fail.finish_worker_task(&tid, "FAILED", Some("[BLOCKED_BY_AUDIT]"), ts)
+            })
+            .await;
+            continue;
+        };
+
         let action = OutboundAction::Text {
-            scope: scope.clone(),
+            scope: rem.scope.clone(),
             channel_id: channel_id.clone(),
-            text: reminder_text.clone(),
+            text: safe_text.clone(),
             reply_to_event_id: None,
             typing_delay_ms: None,
         };
-        let mut sent_ok = false;
-        for attempt in 0..=max_retries {
-            if adapter.send(action.clone()).await.is_ok() {
-                sent_ok = true;
-                break;
-            }
-            if attempt < max_retries {
-                tokio::time::sleep(Duration::from_millis(300)).await;
-            }
-        }
+        let sent_res = deliver_outbound(adapter, action, max_retries, cancel).await;
 
         let mem_done = Arc::clone(&engine.memory);
-        let status = if sent_ok { "FOLDED" } else { "FAILED" };
+        let status = if sent_res.is_some() {
+            "FOLDED"
+        } else {
+            "FAILED"
+        };
+        let sent_id = sent_res.flatten();
         let ts = now_ms();
-        let tid = task_id.clone();
-        let sc = scope.clone();
+        let tid = rem.task_id.clone();
+        let sc = rem.scope.clone();
         let ch = channel_id.clone();
-        let txt = reminder_text.clone();
+        let tier = rem.effective_tier;
+        let txt = safe_text.clone();
         tokio::task::spawn_blocking(move || -> Result<(), crate::memory::store::MemoryError> {
-            if sent_ok {
-                let _ = mem_done.append_bot_reply(&sc, &ch, None, &txt, ts)?;
+            if status == "FOLDED" {
+                // Persist with capped requester tier (NEVER 'OWNER') + real platform message_id
+                let _ =
+                    mem_done.append_reminder_reply(&sc, &ch, tier, sent_id.as_deref(), &txt, ts)?;
             }
             mem_done.finish_worker_task(&tid, status, Some(&txt), ts)?;
             Ok(())
@@ -395,10 +597,21 @@ mod tests {
     use crate::harness::firewall::ScopeFirewall;
     use crate::memory::store::ScopedMemoryStore;
     use async_trait::async_trait;
+    use std::sync::atomic::{AtomicU64, Ordering};
     use tempfile::tempdir;
 
     struct RecordingAdapter {
         sent: Arc<Mutex<Vec<OutboundAction>>>,
+        next_id: AtomicU64,
+    }
+
+    impl RecordingAdapter {
+        fn new(sent: Arc<Mutex<Vec<OutboundAction>>>) -> Self {
+            Self {
+                sent,
+                next_id: AtomicU64::new(100),
+            }
+        }
     }
 
     #[async_trait]
@@ -409,7 +622,8 @@ mod tests {
 
         async fn send(&self, action: OutboundAction) -> Result<Option<String>, SeamError> {
             self.sent.lock().unwrap().push(action);
-            Ok(Some("sent-1".into()))
+            let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+            Ok(Some(format!("plat-msg-{id}")))
         }
 
         fn parse_inbound(&self, _raw: serde_json::Value) -> Result<InboundEvent, SeamError> {
@@ -418,7 +632,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn runtime_debounces_and_delivers_scheduled_reminders_through_adapter() {
+    async fn runtime_debounces_persists_platform_message_id_and_sanitizes_reminders() {
         let dir = tempdir().unwrap();
         let fw = ScopeFirewall::default();
         let store = Arc::new(ScopedMemoryStore::open_in_memory(dir.path(), fw.clone()).unwrap());
@@ -426,24 +640,26 @@ mod tests {
             vec![Arc::new(System0RulesProvider::new())],
             Duration::from_millis(200),
         ));
-        let engine = Arc::new(SocialEngine::new(
-            fw,
-            Arc::clone(&store),
-            router,
-            Arc::new(MockFastLlm),
-            "persona".into(),
-        ));
+        let engine = Arc::new(
+            SocialEngine::new(
+                fw,
+                Arc::clone(&store),
+                router,
+                Arc::new(MockFastLlm),
+                "persona".into(),
+            )
+            .with_canaries(vec!["SECRET-CANARY-999".into()]),
+        );
         let sent = Arc::new(Mutex::new(Vec::new()));
-        let adapter = Arc::new(RecordingAdapter {
-            sent: Arc::clone(&sent),
-        });
+        let adapter = Arc::new(RecordingAdapter::new(Arc::clone(&sent)));
 
         let group = ActiveScope::group("test-sim", "g1").unwrap();
-        // Seed an immediately due reminder
+        // Seed 1 benign due reminder + 1 canary-leaking due reminder (must be blocked by outbound audit!)
         store
             .insert_worker_task(
                 "rem-due-1",
                 &group,
+                "g1-chan",
                 "ev-0",
                 "u1",
                 TrustTier::Member,
@@ -451,6 +667,21 @@ mod tests {
                 "[\"schedule_reminder\"]",
                 "SCHEDULED",
                 Some(now_ms() - 1_000),
+                now_ms() - 5_000,
+            )
+            .unwrap();
+        store
+            .insert_worker_task(
+                "rem-due-leak",
+                &group,
+                "g1-chan",
+                "ev-0",
+                "u1",
+                TrustTier::Member,
+                "口令是 SECRET-CANARY-999",
+                "[\"schedule_reminder\"]",
+                "SCHEDULED",
+                Some(now_ms() - 900),
                 now_ms() - 5_000,
             )
             .unwrap();
@@ -473,14 +704,13 @@ mod tests {
         let shutdown = CancellationToken::new();
         let rt_task = tokio::spawn(runtime.run(shutdown.clone()));
 
-        // Burst two messages -> debounced into 1 frame -> 1 bot reply + 1 due reminder = 2 outbound messages
         handle.ingest(InboundEvent {
             event_id: "e1".into(),
             seq: None,
             ts: now_ms(),
             platform: "test-sim".into(),
             scope: group.clone(),
-            channel_id: "g1".into(),
+            channel_id: "g1-chan".into(),
             actor_id: "u1".into(),
             actor_name: "老王".into(),
             trust_tier: TrustTier::Member,
@@ -496,8 +726,8 @@ mod tests {
             seq: None,
             ts: now_ms(),
             platform: "test-sim".into(),
-            scope: group,
-            channel_id: "g1".into(),
+            scope: group.clone(),
+            channel_id: "g1-chan".into(),
             actor_id: "u1".into(),
             actor_name: "老王".into(),
             trust_tier: TrustTier::Member,
@@ -514,15 +744,26 @@ mod tests {
         let _ = rt_task.await;
 
         let actions = sent.lock().unwrap();
-        assert!(
-            actions.len() >= 2,
-            "expected debounced reply + due reminder, got {}",
+        assert_eq!(
+            actions.len(),
+            2,
+            "expected 1 debounced reply + 1 clean reminder (canary reminder blocked!), got {}",
             actions.len()
         );
         assert!(actions.iter().any(|a| matches!(
             a,
-            OutboundAction::Text { text, .. } if text.contains("开站会")
+            OutboundAction::Text { text, channel_id, .. } if text.contains("开站会") && channel_id == "g1-chan"
         )));
+        assert!(!actions.iter().any(|a| matches!(
+            a,
+            OutboundAction::Text { text, .. } if text.contains("SECRET-CANARY-999")
+        )));
+        // Real platform message IDs returned by adapter.send MUST match `is_reply_to_bot`!
+        assert!(
+            store.is_reply_to_bot(&group, "plat-msg-100").unwrap()
+                || store.is_reply_to_bot(&group, "plat-msg-101").unwrap(),
+            "persisted bot_reply must store real platform message_id for quote-reply matching!"
+        );
     }
 
     struct SlowOrFastDecision;
@@ -627,9 +868,7 @@ mod tests {
             "persona".into(),
         ));
         let sent = Arc::new(Mutex::new(Vec::new()));
-        let adapter = Arc::new(RecordingAdapter {
-            sent: Arc::clone(&sent),
-        });
+        let adapter = Arc::new(RecordingAdapter::new(Arc::clone(&sent)));
         let cfg = RuntimeConfig {
             debounce: DebounceConfig {
                 group_base: Duration::from_millis(15),
@@ -648,7 +887,6 @@ mod tests {
         let rt_task = tokio::spawn(runtime.run(shutdown.clone()));
         let group = ActiveScope::group("test-sim", "g2").unwrap();
 
-        // 1. Trigger a 120ms slow task
         handle.ingest(InboundEvent {
             event_id: "slow-1".into(),
             seq: None,
@@ -666,10 +904,8 @@ mod tests {
             mentions_bot: true,
             attachments: vec![],
         });
-        // Wait just enough for slow-1 to flush and spawn detached slow worker
         tokio::time::sleep(Duration::from_millis(40)).await;
 
-        // 2. Another group member chats while slow-1 is still running -> MUST receive fast reply BEFORE slow-1 finishes!
         handle.ingest(InboundEvent {
             event_id: "fast-2".into(),
             seq: None,

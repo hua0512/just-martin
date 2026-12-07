@@ -5,6 +5,112 @@ use tokio_util::sync::CancellationToken;
 
 const MAX_RESPONSE_BYTES: usize = 256 * 1024; // 256 KiB hard cap against OOM tarpit streams
 const MAX_EXTRACTED_CHARS: usize = 4_000;
+pub const MAX_IMAGE_BYTES: usize = 4 * 1024 * 1024; // 4 MiB hard cap for System-0 Vision downloads
+
+/// Pure-Rust zero-dependency RFC 4648 base64 encoder (`unsafe_code = "forbid"` safe).
+pub fn encode_base64(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
+        let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3F) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((triple >> 6) & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(triple & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+/// Downloads a public image IN SYSTEM 0 using `ScopeFirewall`'s IP-pinned, redirect-disabled,
+/// no-proxy HTTP client, validates `image/*` Content-Type and `<= max_bytes`, and encodes to
+/// `data:<mime>;base64,<b64>` so downstream Vision LLMs NEVER receive raw untrusted URLs
+/// (eliminates DNS-rebinding & 302-redirect SSRF against self-hosted VLM endpoints!).
+pub async fn fetch_public_image_as_data_uri(
+    firewall: &ScopeFirewall,
+    raw_url: &str,
+    max_bytes: usize,
+    deadline: Duration,
+    cancel: CancellationToken,
+) -> Result<(String, String), WebReadError> {
+    let fetch_fut = async {
+        let resolved = firewall.assert_url_safe(raw_url).await?;
+        let client = firewall.build_pinned_http_client(&resolved)?;
+
+        let mut resp = client
+            .get(resolved.url.clone())
+            .header(reqwest::header::USER_AGENT, "JustMartin-SafeVision/0.1")
+            .send()
+            .await
+            .map_err(|e| WebReadError::Http(e.to_string()))?;
+
+        if resp.status().is_redirection() {
+            return Err(WebReadError::Security(SecurityError::SsrfBlocked(
+                "HTTP redirect blocked by Anti-SSRF image policy".to_string(),
+            )));
+        }
+        if !resp.status().is_success() {
+            return Err(WebReadError::Http(format!("HTTP {}", resp.status())));
+        }
+
+        let raw_ct = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        let mime = match raw_ct.as_str() {
+            "image/jpeg" | "image/jpg" => "image/jpeg",
+            "image/png" => "image/png",
+            "image/webp" => "image/webp",
+            "image/gif" => "image/gif",
+            other => {
+                return Err(WebReadError::UnsupportedContentType(other.to_string()));
+            }
+        };
+
+        let mut buf = Vec::new();
+        while let Some(chunk) = resp
+            .chunk()
+            .await
+            .map_err(|e| WebReadError::Http(e.to_string()))?
+        {
+            if buf.len().saturating_add(chunk.len()) > max_bytes {
+                return Err(WebReadError::Http(format!(
+                    "image exceeds {max_bytes}-byte safety cap"
+                )));
+            }
+            buf.extend_from_slice(&chunk);
+        }
+        if buf.is_empty() {
+            return Err(WebReadError::Http("empty image body".to_string()));
+        }
+        let data_uri = format!("data:{mime};base64,{}", encode_base64(&buf));
+        Ok((mime.to_string(), data_uri))
+    };
+
+    tokio::select! {
+        _ = cancel.cancelled() => Err(WebReadError::Cancelled),
+        res = tokio::time::timeout(deadline, fetch_fut) => match res {
+            Ok(inner) => inner,
+            Err(_) => Err(WebReadError::Timeout),
+        }
+    }
+}
 
 #[derive(Debug, Error)]
 pub enum WebReadError {
@@ -324,5 +430,22 @@ mod tests {
         )
         .await;
         assert!(matches!(err, Err(WebReadError::Security(_))));
+
+        let img_err = fetch_public_image_as_data_uri(
+            &fw,
+            "http://127.0.0.1:3000/secret.png",
+            MAX_IMAGE_BYTES,
+            Duration::from_secs(2),
+            CancellationToken::new(),
+        )
+        .await;
+        assert!(matches!(img_err, Err(WebReadError::Security(_))));
+
+        // RFC 4648 base64 test vectors
+        assert_eq!(encode_base64(b""), "");
+        assert_eq!(encode_base64(b"f"), "Zg==");
+        assert_eq!(encode_base64(b"fo"), "Zm8=");
+        assert_eq!(encode_base64(b"foo"), "Zm9v");
+        assert_eq!(encode_base64(b"foobar"), "Zm9vYmFy");
     }
 }
