@@ -15,6 +15,76 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 
+/// One Stage 1 gate decision as written to the `gate_decisions` measurement log.
+#[derive(Debug, Clone)]
+pub struct GateDecisionRecord {
+    pub ts: i64,
+    pub scope_key: String,
+    pub frame_id: String,
+    pub primary_event_id: String,
+    /// Decision-eligible events the classifier was shown.
+    pub event_ids: Vec<String>,
+    pub provider: String,
+    /// The classifier's own calibrated choice.
+    pub model_action: String,
+    /// What the turn actually did after the urgency bypass and System 0 hard gates.
+    pub final_action: String,
+    pub model_prob: f64,
+    pub entropy: f64,
+    pub raw_probs: HashMap<String, f64>,
+    pub gate_bias: f64,
+    pub mentions_bot: bool,
+    pub degraded: Option<String>,
+    pub latency_ms: u64,
+    pub shadow: bool,
+}
+
+/// A logged gate decision without message text, as read back for reporting.
+#[derive(Debug, Clone)]
+pub struct GateDecisionRow {
+    pub decision_id: i64,
+    pub ts: i64,
+    pub scope_key: String,
+    pub provider: String,
+    pub model_action: String,
+    pub final_action: String,
+    pub model_prob: f64,
+    pub mentions_bot: bool,
+    pub degraded: Option<String>,
+    pub latency_ms: u64,
+    pub shadow: bool,
+    pub label: Option<String>,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct GateSampleMessage {
+    pub speaker: String,
+    pub text: String,
+}
+
+/// One line of a `gate-export` file: a decision plus the messages it was made on, with a
+/// `label` field for a human to fill in (`"respond"` or `"silent"`) before `gate-import`.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct GateDecisionSample {
+    pub decision_id: i64,
+    #[serde(default)]
+    pub ts: i64,
+    #[serde(default)]
+    pub scope: String,
+    #[serde(default)]
+    pub model_action: String,
+    #[serde(default)]
+    pub final_action: String,
+    #[serde(default)]
+    pub model_prob: f64,
+    #[serde(default)]
+    pub messages: Vec<GateSampleMessage>,
+    pub label: Option<String>,
+}
+
+/// One `persona_drift_state` row: `(scope_key, reply_turns, pending_corrective, updated_ts)`.
+pub type PersonaDriftRow = (String, u32, Option<String>, i64);
+
 const SCHEMA_SQL: &str = include_str!("../../docs/schemas/events.sql");
 
 /// Process-wide shared `Jieba` dictionary instance.
@@ -1216,7 +1286,13 @@ impl ScopedMemoryStore {
                 }
             }
             // 2. Enforce persona-override quarantine and `[fact]` provenance on every new/modified line
+            let mut card_owner: Option<&str> = None;
             for line in final_content.lines() {
+                if filename == WikiFilename::People
+                    && let Some(rest) = line.trim().strip_prefix("## @")
+                {
+                    card_owner = rest.split_whitespace().next();
+                }
                 if existing_lines.contains(line.trim()) {
                     continue;
                 }
@@ -1234,14 +1310,26 @@ impl ScopedMemoryStore {
                         ));
                     }
                     for seq in refs {
-                        let tier_str: Option<String> = conn
+                        let cited: Option<(String, String)> = conn
                             .query_row(
-                                "SELECT trust_tier FROM events WHERE seq = ?1 AND scope = ?2 AND event_type = 'message' AND recalled_at IS NULL",
+                                "SELECT trust_tier, actor_id FROM events WHERE seq = ?1 AND scope = ?2 AND event_type = 'message' AND recalled_at IS NULL",
                                 params![seq, active.to_key()],
-                                |r| r.get(0),
+                                |r| Ok((r.get(0)?, r.get(1)?)),
                             )
                             .optional()?;
-                        match tier_str.as_deref() {
+                        // Subject-bound facts: on a people card only the person themselves can
+                        // establish a `[fact]`. What others say about them is at most a `claim`,
+                        // so gossip, teasing or a deliberate smear never hardens into fact.
+                        if filename == WikiFilename::People
+                            && let Some((_, author)) = cited.as_ref()
+                            && card_owner != Some(author.as_str())
+                        {
+                            return Err(MemoryError::PolicyViolation(format!(
+                                "ev:{seq} was written by `{author}`, not by the card's subject `{}`; a people-card [fact] must cite its subject's own message",
+                                card_owner.unwrap_or("<no card>")
+                            )));
+                        }
+                        match cited.as_ref().map(|(tier, _)| tier.as_str()) {
                             Some("OWNER" | "TRUSTED" | "MEMBER") => {}
                             Some(other) => {
                                 return Err(MemoryError::PolicyViolation(format!(
@@ -1318,6 +1406,8 @@ impl ScopedMemoryStore {
              FROM events
              WHERE scope = ?1 AND seq > ?2 AND seq <= ?3
                AND salience >= 1.0 AND recalled_at IS NULL AND text_content IS NOT NULL
+               AND event_type = 'message'
+               AND trust_tier IN ('OWNER', 'TRUSTED', 'MEMBER')
              ORDER BY seq DESC LIMIT 8",
         )?;
         let intraday_highlights = stmt
@@ -1690,6 +1780,283 @@ impl ScopedMemoryStore {
             ],
         )?;
         Ok(())
+    }
+
+    /// Appends one Stage 1 gate decision to the measurement log.
+    pub fn record_gate_decision(&self, rec: &GateDecisionRecord) -> Result<i64, MemoryError> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute(
+            "INSERT INTO gate_decisions (ts, scope, frame_id, primary_event_id, event_ids_json, provider, model_action, final_action, model_prob, entropy, raw_probs_json, gate_bias, mentions_bot, degraded, latency_ms, shadow)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+            params![
+                rec.ts,
+                rec.scope_key,
+                rec.frame_id,
+                rec.primary_event_id,
+                serde_json::to_string(&rec.event_ids).unwrap_or_else(|_| "[]".to_string()),
+                rec.provider,
+                rec.model_action,
+                rec.final_action,
+                rec.model_prob,
+                rec.entropy,
+                serde_json::to_string(&rec.raw_probs).unwrap_or_else(|_| "{}".to_string()),
+                rec.gate_bias,
+                rec.mentions_bot,
+                rec.degraded,
+                rec.latency_ms as i64,
+                rec.shadow,
+            ],
+        )?;
+        Ok(conn.last_insert_rowid())
+    }
+
+    /// Every logged gate decision, oldest first, without message text.
+    pub fn list_gate_decisions(&self) -> Result<Vec<GateDecisionRow>, MemoryError> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt = conn.prepare(
+            "SELECT decision_id, ts, scope, provider, model_action, final_action, model_prob, mentions_bot, degraded, latency_ms, shadow, label
+             FROM gate_decisions ORDER BY decision_id ASC",
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(GateDecisionRow {
+                    decision_id: r.get(0)?,
+                    ts: r.get(1)?,
+                    scope_key: r.get(2)?,
+                    provider: r.get(3)?,
+                    model_action: r.get(4)?,
+                    final_action: r.get(5)?,
+                    model_prob: r.get(6)?,
+                    mentions_bot: r.get(7)?,
+                    degraded: r.get(8)?,
+                    latency_ms: r.get::<_, i64>(9)?.max(0) as u64,
+                    shadow: r.get(10)?,
+                    label: r.get(11)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Draws a random unlabelled sample for a human to judge: up to `per_stratum` decisions where
+    /// the bot would have responded and up to `per_stratum` where it stayed silent. Responding is
+    /// rare, so sampling the two strata separately is what makes precision measurable at all.
+    /// Message text is read from `events` now, so recalled messages are simply absent.
+    pub fn sample_unlabeled_gate_decisions(
+        &self,
+        per_stratum: usize,
+    ) -> Result<Vec<GateDecisionSample>, MemoryError> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut picked: Vec<(i64, i64, String, String, String, f64, String)> = Vec::new();
+        for clause in ["final_action <> 'IGNORE'", "final_action = 'IGNORE'"] {
+            let mut stmt = conn.prepare(&format!(
+                "SELECT decision_id, ts, scope, model_action, final_action, model_prob, event_ids_json
+                 FROM gate_decisions WHERE label IS NULL AND {clause}
+                 ORDER BY RANDOM() LIMIT ?1"
+            ))?;
+            let rows = stmt
+                .query_map(params![per_stratum as i64], |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                    ))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            picked.extend(rows);
+        }
+
+        let mut msg_stmt = conn.prepare(
+            "SELECT COALESCE(actor_name, actor_id), text_content FROM events
+             WHERE scope = ?1 AND event_id = ?2 AND recalled_at IS NULL AND text_content IS NOT NULL",
+        )?;
+        let mut out = Vec::with_capacity(picked.len());
+        for (decision_id, ts, scope_key, model_action, final_action, model_prob, ids_json) in picked
+        {
+            let event_ids: Vec<String> = serde_json::from_str(&ids_json).unwrap_or_default();
+            let mut messages = Vec::new();
+            for event_id in &event_ids {
+                if let Some((speaker, text)) = msg_stmt
+                    .query_row(params![scope_key, event_id], |r| Ok((r.get(0)?, r.get(1)?)))
+                    .optional()?
+                {
+                    messages.push(GateSampleMessage { speaker, text });
+                }
+            }
+            // Nothing left to judge once every message in the frame has been recalled.
+            if messages.is_empty() {
+                continue;
+            }
+            out.push(GateDecisionSample {
+                decision_id,
+                ts,
+                scope: scope_key,
+                model_action,
+                final_action,
+                model_prob,
+                messages,
+                label: None,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Stores a human judgement (`"respond"` or `"silent"`); returns whether the decision exists.
+    pub fn label_gate_decision(
+        &self,
+        decision_id: i64,
+        label: &str,
+        now_ts: i64,
+    ) -> Result<bool, MemoryError> {
+        if !matches!(label, "respond" | "silent") {
+            return Err(MemoryError::PolicyViolation(format!(
+                "gate label must be `respond` or `silent`, got `{label}`"
+            )));
+        }
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let changed = conn.execute(
+            "UPDATE gate_decisions SET label = ?1, labeled_at = ?2 WHERE decision_id = ?3",
+            params![label, now_ts, decision_id],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Whether every `ev:<seq>` cited by `line` is an unrecalled message in `scope` written by
+    /// `actor_id` — the condition for a people-card `[fact]` about that actor.
+    pub fn line_cites_only_actor(
+        &self,
+        scope: &ActiveScope,
+        actor_id: &str,
+        line: &str,
+    ) -> Result<bool, MemoryError> {
+        let refs = extract_ev_refs(line);
+        if refs.is_empty() {
+            return Ok(false);
+        }
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        for seq in refs {
+            let author: Option<String> = conn
+                .query_row(
+                    "SELECT actor_id FROM events WHERE seq = ?1 AND scope = ?2 AND event_type = 'message' AND recalled_at IS NULL",
+                    params![seq, scope.to_key()],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if author.as_deref() != Some(actor_id) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Mirrors one `SingleActorLoopGuard` entry into SQLite; `None` (streak cleared) deletes the row.
+    pub fn save_loop_guard_entry(
+        &self,
+        scope_key: &str,
+        entry: Option<(&str, u32, i64)>,
+        now_ts: i64,
+    ) -> Result<(), MemoryError> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        match entry {
+            Some((actor_id, streak, cooldown_until)) if streak > 0 => {
+                conn.execute(
+                    "INSERT INTO loop_guard_state (scope, last_actor_id, streak, cooldown_until, updated_ts)
+                     VALUES (?1, ?2, ?3, ?4, ?5)
+                     ON CONFLICT(scope) DO UPDATE SET
+                       last_actor_id = excluded.last_actor_id,
+                       streak = excluded.streak,
+                       cooldown_until = excluded.cooldown_until,
+                       updated_ts = excluded.updated_ts",
+                    params![scope_key, actor_id, streak, cooldown_until, now_ts],
+                )?;
+            }
+            _ => {
+                conn.execute(
+                    "DELETE FROM loop_guard_state WHERE scope = ?1",
+                    params![scope_key],
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Loads the most recently touched loop-guard rows as `(scope_key, actor_id, streak, cooldown_until)`.
+    pub fn load_loop_guard_entries(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<(String, String, u32, i64)>, MemoryError> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt = conn.prepare(
+            "SELECT scope, last_actor_id, streak, cooldown_until FROM loop_guard_state
+             ORDER BY updated_ts DESC LIMIT ?1",
+        )?;
+        let rows = stmt
+            .query_map(params![limit as i64], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Mirrors one scope's persona drift counter and pending `[CORRECTIVE]` rule into SQLite.
+    pub fn save_persona_drift_state(
+        &self,
+        scope_key: &str,
+        reply_turns: u32,
+        pending_corrective: Option<&str>,
+        now_ts: i64,
+    ) -> Result<(), MemoryError> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute(
+            "INSERT INTO persona_drift_state (scope, reply_turns, pending_corrective, updated_ts)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(scope) DO UPDATE SET
+               reply_turns = excluded.reply_turns,
+               pending_corrective = excluded.pending_corrective,
+               updated_ts = excluded.updated_ts",
+            params![scope_key, reply_turns, pending_corrective, now_ts],
+        )?;
+        Ok(())
+    }
+
+    /// Loads the most recently touched drift rows as `(scope_key, reply_turns, pending_corrective, updated_ts)`.
+    pub fn load_persona_drift_states(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<PersonaDriftRow>, MemoryError> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt = conn.prepare(
+            "SELECT scope, reply_turns, pending_corrective, updated_ts FROM persona_drift_state
+             ORDER BY updated_ts DESC LIMIT ?1",
+        )?;
+        let rows = stmt
+            .query_map(params![limit as i64], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Lists slow-brain task starts (reminders excluded) since `since_ts` in chronological order
+    /// as `(scope_key, requester_id, created_at)` so the slow budget survives a restart.
+    pub fn list_slow_task_starts_since(
+        &self,
+        since_ts: i64,
+    ) -> Result<Vec<(String, String, i64)>, MemoryError> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt = conn.prepare(
+            "SELECT scope, requester_id, created_at FROM worker_tasks
+             WHERE run_at IS NULL AND created_at >= ?1
+             ORDER BY created_at ASC",
+        )?;
+        let rows = stmt
+            .query_map(params![since_ts], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
     }
 
     pub fn count_recent_bot_replies(

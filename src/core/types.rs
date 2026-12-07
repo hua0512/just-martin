@@ -402,6 +402,16 @@ pub enum GateAction {
 }
 
 impl GateAction {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Ignore => "IGNORE",
+            Self::ReactEmoji => "REACT_EMOJI",
+            Self::ReplyFast => "REPLY_FAST",
+            Self::DelegateTask => "DELEGATE_TASK",
+            Self::DelegateArtifact => "DELEGATE_ARTIFACT",
+        }
+    }
+
     pub fn from_option(s: &str) -> Self {
         match s {
             "REACT_EMOJI" => Self::ReactEmoji,

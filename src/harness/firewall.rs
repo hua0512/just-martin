@@ -323,23 +323,47 @@ pub struct SingleActorLoopGuard {
 const MAX_GUARD_ENTRIES: usize = 4_096;
 
 impl SingleActorLoopGuard {
+    /// Returns `true` when this speaker cleared a live streak or cooldown, i.e. when the
+    /// persisted mirror of this scope's entry is now stale and must be dropped.
     pub fn observe_speaker(
         &mut self,
         scope: &ActiveScope,
         actor_id: &str,
         speaker_tier: TrustTier,
         now_ts: i64,
-    ) {
+    ) -> bool {
         if let Some(entry) = self.state.get_mut(&scope.to_key())
             && entry.0 != actor_id
         {
             // Never let an active cooldown be wiped by an Unknown/Bot bystander!
             if now_ts < entry.2 && speaker_tier < TrustTier::Member {
-                return;
+                return false;
             }
+            let cleared = entry.1 > 0 || entry.2 > 0;
             entry.0 = actor_id.to_string();
             entry.1 = 0;
             entry.2 = 0;
+            return cleared;
+        }
+        false
+    }
+
+    /// Current `(last_replied_actor, consecutive_replies, cooldown_until_ts)` for `scope`.
+    pub fn entry(&self, scope: &ActiveScope) -> Option<(String, u32, i64)> {
+        self.state.get(&scope.to_key()).cloned()
+    }
+
+    /// Reinstates one entry loaded from SQLite at startup.
+    pub fn restore_entry(
+        &mut self,
+        scope_key: String,
+        actor_id: String,
+        streak: u32,
+        cooldown_until: i64,
+    ) {
+        if self.state.len() < MAX_GUARD_ENTRIES {
+            self.state
+                .insert(scope_key, (actor_id, streak, cooldown_until));
         }
     }
 
@@ -533,6 +557,27 @@ impl SlowBrainBudgetGuard {
 
     pub fn release(&mut self, scope: &ActiveScope) {
         self.running_scopes.remove(&scope.to_key());
+    }
+
+    pub fn window_ms(&self) -> i64 {
+        self.window_ms
+    }
+
+    /// Replays one historical slow-task start (oldest first) loaded from `worker_tasks` at startup.
+    /// Never marks the scope as running: tasks interrupted by a restart are already failed.
+    pub fn restore_hit(&mut self, scope_key: &str, actor_id: &str, ts: i64) {
+        if self.scope_hits.len() >= MAX_GUARD_ENTRIES || self.actor_hits.len() >= MAX_GUARD_ENTRIES
+        {
+            return;
+        }
+        self.scope_hits
+            .entry(scope_key.to_string())
+            .or_default()
+            .push_back(ts);
+        self.actor_hits
+            .entry(format!("{scope_key}::{actor_id}"))
+            .or_default()
+            .push_back(ts);
     }
 }
 

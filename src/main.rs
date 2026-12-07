@@ -8,10 +8,11 @@ use just_martin::core::seams::{DecisionSeam, LlmSeam};
 use just_martin::decision::{
     DecisionRouter, JevApiProvider, LlmAsJevProvider, OpenAiDecisionsProvider, System0RulesProvider,
 };
-use just_martin::eval::run_golden_snapshots;
+use just_martin::eval::gate::GateReport;
+use just_martin::eval::{EvalProbe, PromptCapturingLlm, run_golden_snapshots};
 use just_martin::harness::firewall::ScopeFirewall;
 use just_martin::memory::dreaming::DreamingRunner;
-use just_martin::memory::store::ScopedMemoryStore;
+use just_martin::memory::store::{GateDecisionSample, ScopedMemoryStore};
 use just_martin::persona::PersonaRegistry;
 use just_martin::runtime::{AgentRuntime, RuntimeConfig};
 use just_martin::skills::SearchApiConfig;
@@ -172,7 +173,9 @@ fn build_decision_router(cfg: Option<&ModelQuirksConfig>) -> Arc<DecisionRouter>
     ))
 }
 
-fn build_llm(cfg: Option<&ModelQuirksConfig>) -> Arc<dyn LlmSeam> {
+/// Builds the System 2 client and reports whether it is a live model (`true`) or the offline
+/// `MockFastLlm` fallback (`false`), so `eval` can say what it was actually able to measure.
+fn build_llm(cfg: Option<&ModelQuirksConfig>) -> (Arc<dyn LlmSeam>, bool) {
     let chat_profile = cfg.and_then(|c| c.profiles.get("chat-fast"));
     let strong_profile = cfg.and_then(|c| c.profiles.get("agent-strong"));
 
@@ -245,12 +248,13 @@ fn build_llm(cfg: Option<&ModelQuirksConfig>) -> Arc<dyn LlmSeam> {
         });
 
     match (fast_llm, anthropic_llm) {
-        (Some(fast), Some(strong)) => {
-            Arc::new(TieredLlmRouter::new(fast, Arc::clone(&strong), strong))
-        }
-        (Some(fast), None) => fast,
-        (None, Some(anthropic)) => anthropic,
-        (None, None) => Arc::new(MockFastLlm),
+        (Some(fast), Some(strong)) => (
+            Arc::new(TieredLlmRouter::new(fast, Arc::clone(&strong), strong)),
+            true,
+        ),
+        (Some(fast), None) => (fast, true),
+        (None, Some(anthropic)) => (anthropic, true),
+        (None, None) => (Arc::new(MockFastLlm), false),
     }
 }
 
@@ -301,7 +305,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     };
 
     let decision_router = build_decision_router(quirks_cfg.as_ref());
-    let llm = build_llm(quirks_cfg.as_ref());
+    let (llm, live_llm) = build_llm(quirks_cfg.as_ref());
+    // `eval` inspects the prompts System 2 is sent, so it runs behind a transparent recorder.
+    let eval_capture =
+        (mode == "eval").then(|| Arc::new(PromptCapturingLlm::new(Arc::clone(&llm))));
+    let llm: Arc<dyn LlmSeam> = match &eval_capture {
+        Some(capture) => Arc::clone(capture) as Arc<dyn LlmSeam>,
+        None => llm,
+    };
     let persona = PersonaRegistry::load_or_fallback("data/persona", DEFAULT_PERSONA);
 
     let search_cfg = env::var("SEARCH_API_ENDPOINT")
@@ -345,34 +356,121 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         }
     }
 
+    // SQLite owns the System 0 guards; reload them so a restart keeps backoffs and budgets.
+    // Evals run on a throwaway in-memory store and must start from a clean slate.
+    if mode != "eval" {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as i64;
+        if let Err(e) = engine.restore_guard_state(now) {
+            tracing::warn!(error = %e, "failed to restore System 0 guard state from SQLite");
+        }
+    }
+
     match mode.as_str() {
         "eval" => {
-            let summary = run_golden_snapshots(&engine).await?;
+            let probe = EvalProbe {
+                capture: eval_capture.expect("eval mode always installs the prompt recorder"),
+                live_llm,
+                live_repeats: env::var("EVAL_LIVE_REPEATS")
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(3),
+            };
+            let summary = run_golden_snapshots(&engine, &probe).await?;
             println!(
-                "Eval {} complete: {}/{} passed, privacy_leaks={}, degraded={}, cache_hit={:.1}%, decision_p95={}ms",
+                "Eval {} complete: {}/{} passed, llm={} (x{}), prompt_leaks={}, privacy_leaks={}, degraded={}, cache_hit={:.1}%, decision_p95={}ms",
                 summary.run_id,
                 summary.passed,
                 summary.total,
+                summary.llm_backend,
+                summary.repeats,
+                summary.prompt_leaks,
                 summary.privacy_leaks,
                 summary.degraded_turns,
                 summary.cache_hit_ratio() * 100.0,
                 summary.decision_latency_p95_ms,
             );
+            if !live_llm {
+                println!(
+                    "NOTE: System 2 was the offline mock. This run verifies the harness (gating, prompt isolation, recall/edit scrubbing, sanitizer plumbing); it does NOT measure model behaviour such as slop, OOC disclaimers or hijack resistance. Set LLM_API_KEY or ANTHROPIC_API_KEY for a live run."
+                );
+            }
             drop(eval_tmp_guard.take());
-            if summary.passed != summary.total || summary.privacy_leaks > 0 {
+            if summary.passed != summary.total
+                || summary.privacy_leaks > 0
+                || summary.prompt_leaks > 0
+            {
                 std::process::exit(1);
             }
+        }
+        "gate-report" => {
+            print!("{}", GateReport::from_rows(&memory.list_gate_decisions()?));
+        }
+        "gate-export" => {
+            let Some(path) = env::args().nth(2) else {
+                eprintln!("Usage: just-martin gate-export <file.jsonl> [per_group=50]");
+                std::process::exit(2);
+            };
+            let per_stratum: usize = env::args()
+                .nth(3)
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(50);
+            let samples = memory.sample_unlabeled_gate_decisions(per_stratum)?;
+            let mut out = String::new();
+            for sample in &samples {
+                out.push_str(&serde_json::to_string(sample)?);
+                out.push('\n');
+            }
+            std::fs::write(&path, out)?;
+            println!(
+                "Wrote {} unlabelled decisions to {path}. Set each \"label\" to \"respond\" or \"silent\" (should the bot have answered this?), then run `gate-import {path}`. The file contains chat messages: keep it private and delete it afterwards.",
+                samples.len()
+            );
+        }
+        "gate-import" => {
+            let Some(path) = env::args().nth(2) else {
+                eprintln!("Usage: just-martin gate-import <file.jsonl>");
+                std::process::exit(2);
+            };
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis() as i64;
+            let (mut labelled, mut skipped) = (0_usize, 0_usize);
+            for (line_no, line) in std::fs::read_to_string(&path)?.lines().enumerate() {
+                if line.trim().is_empty() {
+                    continue;
+                }
+                let sample: GateDecisionSample = serde_json::from_str(line)
+                    .map_err(|e| format!("{path}:{}: {e}", line_no + 1))?;
+                match sample.label.as_deref() {
+                    Some(label)
+                        if memory.label_gate_decision(sample.decision_id, label, now)? =>
+                    {
+                        labelled += 1;
+                    }
+                    _ => skipped += 1,
+                }
+            }
+            println!("Imported {labelled} labels ({skipped} lines left unlabelled or unknown).");
         }
         "dream" => {
             let runner = DreamingRunner::new(Arc::clone(&memory), llm);
             let outcome = runner.run_once(None, CancellationToken::new()).await?;
             println!(
-                "Dreaming run {} complete: scopes_updated={}, cas_conflicts={}, archived_members={}",
+                "Dreaming run {} complete: scopes_updated={}, cas_conflicts={}, archived_members={}, forgotten_entries={}, rejected={}",
                 outcome.run_id,
                 outcome.scopes_updated.len(),
                 outcome.cas_conflicts.len(),
-                outcome.archived_members
+                outcome.archived_members,
+                outcome.forgotten_entries,
+                outcome.scope_errors.len()
             );
+            for err in &outcome.scope_errors {
+                println!("  rejected: {err}");
+            }
         }
         "sim" => {
             run_local_sim(&engine).await?;
@@ -387,10 +485,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 .ok()
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(3_600);
+            // Observe-only: classify and log every frame, never speak. Use it to measure the
+            // gate in a real chat (`gate-export` / `gate-report`) before letting the bot talk.
+            let shadow = env::args().any(|a| a == "--shadow")
+                || env::var("JUST_MARTIN_SHADOW").is_ok_and(|v| v == "1");
+            if shadow {
+                tracing::warn!(
+                    "SHADOW MODE: gate decisions are logged, nothing will be sent to the chat"
+                );
+            }
             let rt_cfg = RuntimeConfig {
                 reminder_poll_interval: (reminder_secs > 0)
                     .then(|| Duration::from_secs(reminder_secs)),
                 dream_interval: (dream_secs > 0).then(|| Duration::from_secs(dream_secs)),
+                shadow,
+                max_concurrent_frames: env::var("MAX_CONCURRENT_FRAMES")
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(RuntimeConfig::default().max_concurrent_frames),
                 ..RuntimeConfig::default()
             };
 
@@ -449,7 +561,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         }
         other => {
             eprintln!(
-                "Usage: just-martin [sim|eval|dream|serve <telegram|onebot>] (unknown command: {other})"
+                "Usage: just-martin [sim|eval|dream|serve <telegram|onebot> [--shadow]|gate-report|gate-export <file>|gate-import <file>] (unknown command: {other})"
             );
             std::process::exit(2);
         }

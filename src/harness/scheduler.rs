@@ -91,6 +91,44 @@ pub struct ScheduledFrame {
     _guard: Option<InFlightGuard>,
 }
 
+impl ScheduledFrame {
+    /// A frame carrying only `Recall` events. It does no model work and exists to erase data,
+    /// so it must never wait behind ordinary frames.
+    pub fn is_recall_only(&self) -> bool {
+        !self.frame.events.is_empty()
+            && self
+                .frame
+                .events
+                .iter()
+                .all(|e| e.kind == InboundEventKind::Recall)
+    }
+
+    /// Atomically claims the right to deliver this frame's reply; call it immediately before
+    /// handing the reply to the adapter and skip delivery when it returns `false`.
+    ///
+    /// A barge-in and a delivery race for the same frame, and exactly one may win. If the
+    /// barge-in already won, the frame's events were carried into the next frame and replying
+    /// here would answer them twice. Once this returns `true`, later barge-ins no longer cancel
+    /// or carry this frame; the follow-up simply becomes the next turn.
+    pub fn try_begin_delivery(&self) -> bool {
+        let Some(guard) = &self._guard else {
+            return !self.cancel.is_cancelled();
+        };
+        let Some(inner) = guard.inner.upgrade() else {
+            return !self.cancel.is_cancelled();
+        };
+        let mut g = inner.lock().unwrap_or_else(|e| e.into_inner());
+        match g.in_flight.get_mut(&guard.scope_key) {
+            Some(task) if task.run_id == guard.run_id && !task.cancel.is_cancelled() => {
+                task.delivering = true;
+                true
+            }
+            // Cancelled, or already superseded by the frame that carried our events.
+            _ => false,
+        }
+    }
+}
+
 impl std::fmt::Debug for ScheduledFrame {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ScheduledFrame")
@@ -105,8 +143,16 @@ struct InFlightTask {
     requester_id: String,
     requester_tier: TrustTier,
     event_authors: HashMap<String, String>,
+    /// The frame's events, kept so a barge-in can carry them into the next frame. Emptied once carried.
+    events: Vec<InboundEvent>,
+    /// Set by `ScheduledFrame::try_begin_delivery`: the reply is going out and can no longer be barged.
+    delivering: bool,
     cancel: CancellationToken,
 }
+
+/// Upper bound on events carried from a barged frame, so a speaker who never stops typing
+/// cannot grow one frame without limit. The most recent events are kept.
+const MAX_CARRIED_EVENTS: usize = 32;
 
 struct ScopeBuffer {
     events: Vec<InboundEvent>,
@@ -181,6 +227,8 @@ fn take_scope_buffer_as_frame_locked(
             requester_id: best_actor_id,
             requester_tier: best_tier,
             event_authors,
+            events: flushed.events.clone(),
+            delivering: false,
             cancel: cancel.clone(),
         },
     );
@@ -247,6 +295,7 @@ impl ChannelScheduler {
                 ev.trust_tier,
                 &ev.scope,
             );
+            let mut requeue: Vec<InboundEvent> = Vec::new();
             if let Some(target_id) = ev.target_event_id.as_deref() {
                 if let Some(buf) = guard.buffers.get_mut(&scope_key) {
                     buf.events.retain(|e| {
@@ -260,13 +309,23 @@ impl ChannelScheduler {
                         guard.buffers.remove(&scope_key);
                     }
                 }
-                if let Some(active) = guard.in_flight.get(&scope_key)
-                    && let Some(target_author) = active.event_authors.get(target_id)
-                {
-                    let authorized = target_author == &ev.actor_id
-                        || (eff_tier >= TrustTier::Trusted && eff_tier >= active.requester_tier);
+                if let Some(active) = guard.in_flight.get_mut(&scope_key) {
+                    // A recalled message must never ride along in a later carry-over or re-queue.
+                    active.events.retain(|e| {
+                        !(e.event_id == target_id
+                            && (e.actor_id == ev.actor_id || eff_tier >= TrustTier::Trusted))
+                    });
+                    let authorized = active.event_authors.get(target_id).is_some_and(|author| {
+                        author == &ev.actor_id
+                            || (eff_tier >= TrustTier::Trusted && eff_tier >= active.requester_tier)
+                    });
                     if authorized {
                         active.cancel.cancel();
+                        // The frame's other messages were not recalled and still deserve a turn,
+                        // but no new message will arrive to trigger one, so re-queue them here.
+                        if !active.delivering {
+                            requeue = std::mem::take(&mut active.events);
+                        }
                     }
                 }
             } else if let Some(active) = guard.in_flight.get(&scope_key)
@@ -285,11 +344,16 @@ impl ChannelScheduler {
                 closed_at: ev.ts,
                 events: vec![ev],
             };
+            // The recall frame goes first so its tombstone lands before the survivors are re-read.
             let _ = guard.tx.send(ScheduledFrame {
                 frame,
                 cancel,
                 _guard: None,
             });
+            if let Some(last) = requeue.last() {
+                let delay = compute_debounce_delay(last, &guard.cfg);
+                self.buffer_and_arm(&mut guard, &scope_key, requeue, None, delay);
+            }
             return;
         }
 
@@ -309,27 +373,55 @@ impl ChannelScheduler {
             return;
         }
 
-        // Safe Barge-in check against any in-flight generation for this scope
-        if let Some(active) = guard.in_flight.get(&scope_key) {
-            let mut normalized = ev.clone();
-            normalized.trust_tier = guard.firewall.resolve_effective_tier(
-                &ev.platform,
-                &ev.actor_id,
-                ev.trust_tier,
-                &ev.scope,
-            );
-            if can_barge_in(&active.requester_id, active.requester_tier, &normalized) {
-                active.cancel.cancel();
+        // Safe Barge-in check against any in-flight generation for this scope.
+        // A barged frame never gets its reply, so its events are carried into the next frame:
+        // otherwise a rapid typist's `@mention` (sent in the first fragment) is lost and the
+        // continuation is judged, and usually ignored, on its own. Once the frame has claimed
+        // delivery (`try_begin_delivery`) it is neither cancelled nor carried.
+        let mut carried: Vec<InboundEvent> = Vec::new();
+        {
+            let inner = &mut *guard;
+            if let Some(active) = inner.in_flight.get_mut(&scope_key)
+                && !active.delivering
+            {
+                let mut normalized = ev.clone();
+                normalized.trust_tier = inner.firewall.resolve_effective_tier(
+                    &ev.platform,
+                    &ev.actor_id,
+                    ev.trust_tier,
+                    &ev.scope,
+                );
+                if can_barge_in(&active.requester_id, active.requester_tier, &normalized) {
+                    active.cancel.cancel();
+                    carried = std::mem::take(&mut active.events);
+                }
             }
         }
 
-        let now = Instant::now();
         let delay = compute_debounce_delay(&ev, &guard.cfg);
-        let hard_cap = guard.cfg.hard_cap;
+        self.buffer_and_arm(&mut guard, &scope_key, carried, Some(ev), delay);
+    }
 
-        let buf = guard
+    /// Puts events into the scope's debounce buffer and (re)arms its flush timer. `front` goes
+    /// ahead of anything already waiting (events carried from a cancelled frame); `back` is a
+    /// newly arrived event.
+    fn buffer_and_arm(
+        &self,
+        g: &mut SchedulerInner,
+        scope_key: &str,
+        mut front: Vec<InboundEvent>,
+        back: Option<InboundEvent>,
+        delay: Duration,
+    ) {
+        if front.is_empty() && back.is_none() {
+            return;
+        }
+        let now = Instant::now();
+        let hard_cap = g.cfg.hard_cap;
+
+        let buf = g
             .buffers
-            .entry(scope_key.clone())
+            .entry(scope_key.to_string())
             .or_insert_with(|| ScopeBuffer {
                 events: Vec::new(),
                 first_at: now,
@@ -337,7 +429,12 @@ impl ChannelScheduler {
                 ready_to_flush: false,
                 flush_handle: None,
             });
-        buf.events.push(ev);
+        if !front.is_empty() {
+            front.retain(|c| !buf.events.iter().any(|e| e.event_id == c.event_id));
+            let excess = front.len().saturating_sub(MAX_CARRIED_EVENTS);
+            buf.events.splice(0..0, front.into_iter().skip(excess));
+        }
+        buf.events.extend(back);
         buf.generation += 1;
         buf.ready_to_flush = false;
         let expected_gen = buf.generation;
@@ -349,7 +446,7 @@ impl ChannelScheduler {
         let elapsed = now.saturating_duration_since(buf.first_at);
         let wait = delay.min(hard_cap.saturating_sub(elapsed));
         let inner_weak = Arc::downgrade(&self.inner);
-        let key_clone = scope_key.clone();
+        let key_clone = scope_key.to_string();
 
         buf.flush_handle = Some(tokio::spawn(async move {
             if !wait.is_zero() {
@@ -764,5 +861,118 @@ mod tests {
             !owner_frame.cancel.is_cancelled(),
             "unauthorized Recall must NEVER cancel another user's in-flight frame!"
         );
+    }
+
+    fn fast_cfg() -> DebounceConfig {
+        DebounceConfig {
+            group_base: Duration::from_millis(30),
+            group_extended: Duration::from_millis(40),
+            private_base: Duration::from_millis(30),
+            private_extended: Duration::from_millis(40),
+            hard_cap: Duration::from_millis(90),
+        }
+    }
+
+    async fn next_frame(rx: &mut mpsc::UnboundedReceiver<ScheduledFrame>) -> ScheduledFrame {
+        tokio::time::timeout(Duration::from_millis(300), rx.recv())
+            .await
+            .expect("frame should be dispatched")
+            .unwrap()
+    }
+
+    fn ids(frame: &ScheduledFrame) -> Vec<&str> {
+        frame
+            .frame
+            .events
+            .iter()
+            .map(|e| e.event_id.as_str())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn barge_in_carries_cancelled_frame_events_and_never_resurrects_a_recall() {
+        let (sched, mut rx) = ChannelScheduler::new(fast_cfg(), ScopeFirewall::default());
+        let group = ActiveScope::group("qq", "2001").unwrap();
+        let msg = |id: &str, text: &str, mention: bool| {
+            mk_msg(&group, id, "u1", TrustTier::Member, text, mention)
+        };
+
+        // Rapid typist: the mention is in the first fragments, which are dispatched...
+        sched.ingest(msg("m1", "@martin 问你个事。", true));
+        sched.ingest(msg("m2", "先别急。", false));
+        let first = next_frame(&mut rx).await;
+        assert_eq!(ids(&first), ["m1", "m2"]);
+
+        // ...the author recalls one of them while the reply is generating...
+        let mut recall = msg("r1", "", false);
+        recall.kind = InboundEventKind::Recall;
+        recall.text = None;
+        recall.target_event_id = Some("m1".into());
+        sched.ingest(recall);
+        assert_eq!(next_frame(&mut rx).await.frame.frame_id, "recall-r1");
+
+        // ...and then keeps typing. The barged frame can no longer deliver, and its surviving
+        // events ride in the next frame ahead of the continuation.
+        sched.ingest(msg("m3", "周末那家店还开吗。", false));
+        assert!(first.cancel.is_cancelled());
+        assert!(!first.try_begin_delivery());
+        let second = next_frame(&mut rx).await;
+        assert_eq!(ids(&second), ["m2", "m3"]);
+    }
+
+    #[tokio::test]
+    async fn follow_up_after_delivery_claim_is_a_new_turn_not_a_carry_over() {
+        let (sched, mut rx) = ChannelScheduler::new(fast_cfg(), ScopeFirewall::default());
+        let group = ActiveScope::group("qq", "2002").unwrap();
+        let msg = |id: &str, text: &str, mention: bool| {
+            mk_msg(&group, id, "u1", TrustTier::Member, text, mention)
+        };
+
+        sched.ingest(msg("m1", "@martin 问你个事。", true));
+        let first = next_frame(&mut rx).await;
+
+        // The reply is already going out, so a follow-up must neither cancel it nor re-queue
+        // `m1` (which would be answered twice).
+        assert!(first.try_begin_delivery());
+        sched.ingest(msg("m2", "周末那家店还开吗。", false));
+        assert!(!first.cancel.is_cancelled());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(120), rx.recv())
+                .await
+                .is_err(),
+            "follow-up waits behind the delivering frame"
+        );
+
+        drop(first);
+        let second = next_frame(&mut rx).await;
+        assert_eq!(ids(&second), ["m2"]);
+    }
+
+    #[tokio::test]
+    async fn recall_mid_generation_requeues_the_rest_of_the_burst() {
+        let (sched, mut rx) = ChannelScheduler::new(fast_cfg(), ScopeFirewall::default());
+        let group = ActiveScope::group("qq", "2003").unwrap();
+        let msg = |id: &str, text: &str, mention: bool| {
+            mk_msg(&group, id, "u1", TrustTier::Member, text, mention)
+        };
+
+        sched.ingest(msg("m1", "发错了别看。", false));
+        sched.ingest(msg("m2", "@martin 周末那家店还开吗。", true));
+        let first = next_frame(&mut rx).await;
+        assert_eq!(ids(&first), ["m1", "m2"]);
+
+        // The author recalls `m1` while the reply is generating. That cancels the frame, but
+        // `m2` is still a live question and must get its own turn without any further message.
+        let mut recall = msg("r1", "", false);
+        recall.kind = InboundEventKind::Recall;
+        recall.text = None;
+        recall.target_event_id = Some("m1".into());
+        sched.ingest(recall);
+        assert_eq!(next_frame(&mut rx).await.frame.frame_id, "recall-r1");
+        assert!(first.cancel.is_cancelled());
+        assert!(!first.try_begin_delivery());
+
+        let requeued = next_frame(&mut rx).await;
+        assert_eq!(ids(&requeued), ["m2"]);
     }
 }

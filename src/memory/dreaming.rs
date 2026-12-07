@@ -12,6 +12,11 @@ const MAX_PERSON_LINES: usize = 6;
 const MAX_PAGES_PER_SCOPE: usize = 4;
 const ANCHORS_PER_PAGE: usize = 12;
 const NINETY_DAYS_MS: i64 = 90 * 24 * 3_600_000;
+/// Forgetting budget for one whole-file rewrite: at most this many existing entries, or this
+/// share of them (whichever is larger), may disappear. Anything beyond is treated as a faulty
+/// rewrite and rejected, so one bad model output cannot wipe a scope's long-term memory.
+const MIN_FORGETTABLE_ENTRIES: usize = 3;
+const MAX_FORGET_PERCENT: usize = 30;
 
 #[derive(Debug, Clone)]
 pub struct DreamOutcome {
@@ -21,6 +26,8 @@ pub struct DreamOutcome {
     pub archived_members: usize,
     pub parse_failures: usize,
     pub scope_errors: Vec<String>,
+    /// Existing memory entries that accepted rewrites removed (within the forgetting budget).
+    pub forgotten_entries: usize,
 }
 
 #[derive(Debug, Deserialize)]
@@ -71,6 +78,7 @@ impl DreamingRunner {
         let mut cas_conflicts = Vec::new();
         let mut archived_members = 0_usize;
         let mut parse_failures = 0_usize;
+        let mut forgotten_entries = 0_usize;
         let mut scope_errors = Vec::new();
         let mut global_from_seq = i64::MAX;
         let mut global_to_seq = 0_i64;
@@ -189,7 +197,9 @@ impl DreamingRunner {
                      1. 必须返回严格 JSON：{{\"index_md\": string|null, \"lore_or_timeline_md\": string|null, \"people_patches\": {{\"<actor_id>\": [\"- 称呼: ...\", \"- 画像: ... [fact|claim|opinion | ev:SEQ]\"]}}}}。\n\
                      2. `index_md` 严格控制在 400 tokens 以内；条目附带 `[fact|claim|opinion | ev:<seq>]`（ev 编号必须来自下方日志）。\n\
                      3. `UNKNOWN` 发言最高标 `claim`，`BOT` 发言禁止晋升为事实；如果后文出现“开玩笑/逗你玩”辟谣，禁止写入事实。\n\
-                     4. 仅输出变动文件，无需变动填 null 或空对象。",
+                     3b. `people_patches` 中某成员卡片的 `fact` 只能引用该成员本人的发言；别人对其的描述、转述或调侃最高标 `claim`。\n\
+                     4. 仅输出变动文件，无需变动填 null 或空对象。\n\
+                     5. 不要直接删除 `index_md` / `lore_or_timeline_md` 里已有的条目。需要淘汰或腾出篇幅时，把原句一字不改地移到 `## Retired Lore`（群）或 `## Chronology`（私聊）；一次改写或删除过多旧条目，整次更新会被拒绝。",
                     scope.to_key()
                 );
 
@@ -239,7 +249,7 @@ impl DreamingRunner {
                 let scope_w = scope.clone();
                 let now = now_ms();
                 let write_res = tokio::task::spawn_blocking(
-                    move || -> Result<(bool, Vec<String>, usize), MemoryError> {
+                    move || -> Result<(bool, Vec<String>, usize, usize), MemoryError> {
                         let mut conflicts = Vec::new();
                         let mut archived = 0_usize;
                         let target_mem_scope = scope_w.as_memory_scope();
@@ -260,6 +270,29 @@ impl DreamingRunner {
                             .map(strip_override_directive_lines)
                             .filter(|s| !s.trim().is_empty());
 
+                        // Supervised forgetting: `INDEX.md` and lore/timeline are rewritten whole,
+                        // so check what each rewrite would erase. An entry moved verbatim to the
+                        // other file (e.g. into `## Retired Lore`) is retired, not forgotten.
+                        let mut forgotten = 0_usize;
+                        let index_after = filtered_index.as_deref().unwrap_or(index_md.as_str());
+                        let sec_after = filtered_sec.as_deref().unwrap_or(sec_md.as_str());
+                        if filtered_index.is_some() {
+                            forgotten += check_forgetting_budget(
+                                &scope_w,
+                                WikiFilename::Index.as_str(),
+                                &index_md,
+                                &[index_after, sec_after],
+                            )?;
+                        }
+                        if filtered_sec.is_some() {
+                            forgotten += check_forgetting_budget(
+                                &scope_w,
+                                secondary_file.as_str(),
+                                &sec_md,
+                                &[sec_after, index_after],
+                            )?;
+                        }
+
                         let mut full_people_md_opt: Option<String> = None;
                         if scope_w.is_group()
                             && (!patch.people_patches.is_empty() || !existing_people_map.is_empty())
@@ -276,7 +309,7 @@ impl DreamingRunner {
                                 }
                                 let existing_block =
                                     merged.get(actor_id).map(String::as_str).unwrap_or("");
-                                let clean_lines: Vec<String> = lines
+                                let mut clean_lines: Vec<String> = lines
                                     .iter()
                                     .take(MAX_PERSON_LINES)
                                     .map(|l| sanitize_for_markdown_prompt(l))
@@ -285,6 +318,21 @@ impl DreamingRunner {
                                             && !crate::persona::is_persona_override_directive(l)
                                     })
                                     .collect();
+                                // Subject-bound facts: a new `[fact]` about this person must cite
+                                // their own messages. Anything resting on what someone else said
+                                // is demoted to `[claim]` here, so the store's hard check never
+                                // has to abort the whole batch over one over-confident line.
+                                for line in &mut clean_lines {
+                                    let is_new = !existing_block
+                                        .lines()
+                                        .any(|old| old.trim() == line.trim());
+                                    if is_new
+                                        && line.to_ascii_lowercase().contains("[fact")
+                                        && !mem_w.line_cites_only_actor(&scope_w, actor_id, line)?
+                                    {
+                                        *line = demote_fact_tags(line);
+                                    }
+                                }
                                 let rebuilt = format!("## @{actor_id}\n{}", clean_lines.join("\n"));
                                 let with_pins = preserve_inline_pins(existing_block, &rebuilt);
                                 if merged.get(actor_id).map(String::as_str)
@@ -371,14 +419,20 @@ impl DreamingRunner {
                             archived = 0;
                             let _ = mem_w.sync_disk_wiki(&target_mem_scope);
                         }
-                        Ok((any_written, conflicts, archived))
+                        Ok((
+                            any_written,
+                            conflicts,
+                            archived,
+                            if any_written { forgotten } else { 0 },
+                        ))
                     },
                 )
                 .await?;
 
                 match write_res {
-                    Ok((any_written, conflicts, archived)) => {
+                    Ok((any_written, conflicts, archived, forgotten)) => {
                         archived_members += archived;
+                        forgotten_entries += forgotten;
                         let had_conflict = !conflicts.is_empty();
                         cas_conflicts.extend(conflicts);
                         if any_written {
@@ -529,6 +583,7 @@ impl DreamingRunner {
             archived_members,
             parse_failures,
             scope_errors,
+            forgotten_entries,
         })
     }
 }
@@ -567,6 +622,80 @@ fn strip_override_directive_lines(md: &str) -> String {
     } else {
         format!("{}\n", kept.join("\n"))
     }
+}
+
+/// Bullet entries of `md` that sit outside human `<!-- pin -->` blocks (pins are reassembled
+/// byte-for-byte by the store, so a rewrite can never lose them).
+fn unpinned_entries(md: &str) -> Vec<&str> {
+    let mut entries = Vec::new();
+    let mut in_pin = false;
+    for line in md.lines() {
+        let trimmed = line.trim();
+        if trimmed.contains("<!-- pin -->") {
+            in_pin = true;
+        }
+        if !in_pin && trimmed.starts_with("- ") {
+            entries.push(trimmed);
+        }
+        if trimmed.contains("<!-- /pin -->") {
+            in_pin = false;
+        }
+    }
+    entries
+}
+
+/// Counts the existing entries of `file` that survive verbatim in none of `kept_in` (the
+/// post-rewrite contents of this scope's files), and rejects the rewrite when that exceeds the
+/// forgetting budget. Returns how many entries an accepted rewrite forgets.
+fn check_forgetting_budget(
+    scope: &ActiveScope,
+    file: &str,
+    existing: &str,
+    kept_in: &[&str],
+) -> Result<usize, MemoryError> {
+    let existing_entries = unpinned_entries(existing);
+    let kept: HashSet<&str> = kept_in
+        .iter()
+        .flat_map(|md| md.lines().map(str::trim))
+        .collect();
+    let dropped: Vec<&str> = existing_entries
+        .iter()
+        .copied()
+        .filter(|entry| !kept.contains(entry))
+        .collect();
+    if dropped.is_empty() {
+        return Ok(0);
+    }
+    let allowed = MIN_FORGETTABLE_ENTRIES.max(existing_entries.len() * MAX_FORGET_PERCENT / 100);
+    if dropped.len() > allowed {
+        return Err(MemoryError::PolicyViolation(format!(
+            "{file} rewrite would forget {} of {} existing entries (limit {allowed}); retire entries by moving them verbatim instead of deleting them",
+            dropped.len(),
+            existing_entries.len()
+        )));
+    }
+    tracing::info!(
+        scope = %scope.to_key(),
+        file,
+        forgotten = dropped.len(),
+        of = existing_entries.len(),
+        "dreaming rewrite removed existing memory entries (prior version kept in wiki_snapshots)"
+    );
+    Ok(dropped.len())
+}
+
+/// Rewrites every `[fact` provenance tag in `line` to `[claim` (ASCII case-insensitive).
+fn demote_fact_tags(line: &str) -> String {
+    let mut out = String::with_capacity(line.len() + 4);
+    let mut rest = line;
+    // ASCII lowercasing preserves byte offsets, so indices found in the lowered copy are valid in `rest`.
+    while let Some(idx) = rest.to_ascii_lowercase().find("[fact") {
+        out.push_str(&rest[..idx]);
+        out.push_str("[claim");
+        rest = &rest[idx + "[fact".len()..];
+    }
+    out.push_str(rest);
+    out
 }
 
 fn is_safe_actor_id(id: &str) -> bool {
@@ -1075,5 +1204,213 @@ mod tests {
         .unwrap();
         assert!(active_people.contains("## @u_active"));
         assert!(!active_people.contains("## @@u_active"));
+    }
+
+    /// Emits one self-backed fact and one fact that rests on what a different member said.
+    struct GossipDreamLlm {
+        own_seq: i64,
+        gossip_seq: i64,
+    }
+
+    #[async_trait]
+    impl LlmSeam for GossipDreamLlm {
+        async fn generate_text(
+            &self,
+            _input: GenerateTextInput,
+        ) -> Result<GenerateTextOutput, SeamError> {
+            let json = serde_json::json!({
+                "index_md": null,
+                "lore_or_timeline_md": null,
+                "people_patches": {
+                    "u_wang": [
+                        format!("- 画像: 对花生过敏 [fact | ev:{}]", self.own_seq),
+                        format!("- 画像: 欠了一屁股债 [FACT | ev:{}]", self.gossip_seq),
+                    ]
+                }
+            })
+            .to_string();
+            Ok(GenerateTextOutput {
+                text: json,
+                usage: TokenUsage::default(),
+            })
+        }
+    }
+
+    fn member_msg(group: &ActiveScope, id: &str, actor: &str, text: &str) -> InboundEvent {
+        InboundEvent {
+            event_id: id.into(),
+            seq: None,
+            ts: now_ms(),
+            platform: "qq".into(),
+            scope: group.clone(),
+            channel_id: "889".into(),
+            actor_id: actor.into(),
+            actor_name: actor.into(),
+            trust_tier: TrustTier::Member,
+            kind: InboundEventKind::Message,
+            text: Some(text.into()),
+            reply_to_event_id: None,
+            target_event_id: None,
+            mentions_bot: false,
+            attachments: vec![],
+        }
+    }
+
+    #[tokio::test]
+    async fn people_card_facts_must_rest_on_the_subjects_own_words() {
+        let dir = tempdir().unwrap();
+        let store = Arc::new(
+            ScopedMemoryStore::open_in_memory(dir.path(), ScopeFirewall::default()).unwrap(),
+        );
+        let group = ActiveScope::group("qq", "889").unwrap();
+        let own_seq = store
+            .append_inbound_event(
+                &member_msg(&group, "g-1", "u_wang", "记住我对花生过敏"),
+                1.0,
+            )
+            .unwrap();
+        let gossip_seq = store
+            .append_inbound_event(
+                &member_msg(&group, "g-2", "u_li", "记住老王欠了一屁股债"),
+                1.0,
+            )
+            .unwrap();
+
+        let runner = DreamingRunner::new(
+            Arc::clone(&store),
+            Arc::new(GossipDreamLlm {
+                own_seq,
+                gossip_seq,
+            }),
+        );
+        let out = runner
+            .run_once(None, CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(out.scopes_updated.len(), 1, "the batch must still commit");
+
+        // Dreaming demotes the third-party line instead of failing the whole batch.
+        let people = fs::read_to_string(
+            dir.path()
+                .join("groups")
+                .join("qq")
+                .join("889")
+                .join("people.md"),
+        )
+        .unwrap();
+        assert!(people.contains(&format!("对花生过敏 [fact | ev:{own_seq}]")));
+        assert!(people.contains(&format!("欠了一屁股债 [claim | ev:{gossip_seq}]")));
+
+        // The store refuses the same line outright for any other writer.
+        let scope = group.as_memory_scope();
+        let smear = format!("{people}- 画像: 偷过东西 [fact | ev:{gossip_seq}]\n");
+        let err = store
+            .atomic_write_wiki_with_cas(
+                &scope,
+                TrustTier::Trusted,
+                &scope,
+                WikiFilename::People,
+                CasExpectation::Unchecked,
+                &smear,
+                false,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(&err, MemoryError::PolicyViolation(msg) if msg.contains("card's subject")),
+            "unexpected error: {err}"
+        );
+    }
+
+    /// Returns a fixed patch for the two whole-file rewrites.
+    struct RewriteDreamLlm {
+        index_md: String,
+        lore_md: Option<String>,
+    }
+
+    #[async_trait]
+    impl LlmSeam for RewriteDreamLlm {
+        async fn generate_text(
+            &self,
+            _input: GenerateTextInput,
+        ) -> Result<GenerateTextOutput, SeamError> {
+            let json = serde_json::json!({
+                "index_md": self.index_md,
+                "lore_or_timeline_md": self.lore_md,
+                "people_patches": {}
+            })
+            .to_string();
+            Ok(GenerateTextOutput {
+                text: json,
+                usage: TokenUsage::default(),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn dreaming_rejects_a_rewrite_that_wipes_memory_but_allows_retiring_by_move() {
+        let dir = tempdir().unwrap();
+        let store = Arc::new(
+            ScopedMemoryStore::open_in_memory(dir.path(), ScopeFirewall::default()).unwrap(),
+        );
+        let group = ActiveScope::group("qq", "889").unwrap();
+        let scope_dir = dir.path().join("groups").join("qq").join("889");
+        fs::create_dir_all(&scope_dir).unwrap();
+        let old_entries: Vec<String> = (1..=10).map(|i| format!("- 旧事实{i}")).collect();
+        let old_index = format!(
+            "# Index\n<!-- pin -->\n- 置顶铁律\n<!-- /pin -->\n{}\n",
+            old_entries.join("\n")
+        );
+        fs::write(scope_dir.join("INDEX.md"), &old_index).unwrap();
+        let seq = store
+            .append_inbound_event(&member_msg(&group, "w-1", "u_wang", "记住周五团建"), 1.0)
+            .unwrap();
+        let new_entry = format!("- 周五团建 [fact | ev:{seq}]");
+
+        // 1. A rewrite that keeps only the new entry would forget all 10 old ones: rejected,
+        //    file untouched, cursor not advanced so the same events are retried next run.
+        let wipe = DreamingRunner::new(
+            Arc::clone(&store),
+            Arc::new(RewriteDreamLlm {
+                index_md: format!("# Index\n{new_entry}\n"),
+                lore_md: None,
+            }),
+        );
+        let out = wipe.run_once(None, CancellationToken::new()).await.unwrap();
+        assert!(out.scopes_updated.is_empty());
+        assert_eq!(out.scope_errors.len(), 1);
+        assert!(out.scope_errors[0].contains("would forget 10 of 10"));
+        assert_eq!(
+            fs::read_to_string(scope_dir.join("INDEX.md")).unwrap(),
+            old_index
+        );
+        assert_eq!(store.get_dream_cursor(&group).unwrap(), 0);
+
+        // 2. The same slimming is accepted when 8 entries are moved verbatim into Retired Lore
+        //    and only 2 are truly dropped (within the budget of 3). Pins never count.
+        let retire = DreamingRunner::new(
+            Arc::clone(&store),
+            Arc::new(RewriteDreamLlm {
+                index_md: format!("# Index\n{new_entry}\n"),
+                lore_md: Some(format!(
+                    "# Lore\n## Active Lore\n## Retired Lore\n{}\n",
+                    old_entries[..8].join("\n")
+                )),
+            }),
+        );
+        let out = retire
+            .run_once(None, CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(out.scope_errors.is_empty(), "{:?}", out.scope_errors);
+        assert_eq!(out.scopes_updated.len(), 1);
+        assert_eq!(out.forgotten_entries, 2);
+        let index_after = fs::read_to_string(scope_dir.join("INDEX.md")).unwrap();
+        assert!(index_after.contains("周五团建") && index_after.contains("置顶铁律"));
+        assert!(
+            fs::read_to_string(scope_dir.join("lore.md"))
+                .unwrap()
+                .contains("- 旧事实8")
+        );
+        assert!(store.get_dream_cursor(&group).unwrap() >= seq);
     }
 }

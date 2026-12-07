@@ -16,8 +16,17 @@ cargo clippy --all-targets -- -D warnings
 # Run all unit & adversarial regression tests (or faster via nextest: `cargo xtest`)
 cargo test
 
-# Run Single-Turn Golden Snapshot evals (10 scenarios: privacy isolation, somber empathy, hijack resistance, post-artifact hygiene, lazy affect decay, recall & edit hygiene)
+# Run Single-Turn Golden Snapshot evals (12 scenarios). Without LLM_API_KEY / ANTHROPIC_API_KEY this is a
+# deterministic harness run (gating, prompt isolation, recall & edit scrubbing) and does NOT measure model
+# behaviour; with a key it samples the live model EVAL_LIVE_REPEATS times (default 3) per scenario.
 cargo run -- eval
+
+# Measure the gate on real traffic before letting the bot speak: shadow mode classifies and logs
+# every frame but sends nothing. Then label a sample and read precision / miss rate.
+cargo run -- serve telegram --shadow
+cargo run -- gate-export labels.jsonl      # set each "label" to "respond" or "silent"
+cargo run -- gate-import labels.jsonl
+cargo run -- gate-report
 
 # Run one-shot offline Dreaming consolidation over undreamed high-salience events
 cargo run -- dream
@@ -64,7 +73,7 @@ cargo run -- serve onebot
 - SQLite Schema: [docs/schemas/events.sql](docs/schemas/events.sql)
 - Multi-Provider Quirks & Calibration Config: [config/model-quirks.example.json](config/model-quirks.example.json)
 - Read-Only Neutral Persona Templates: [data/persona/persona.json](data/persona/persona.json) / [soul.md](data/persona/soul.md) / [protocol.md](data/persona/protocol.md) / [few_shots.md](data/persona/few_shots.md) / [reinforce.md](data/persona/reinforce.md)
-- Core Types & 3 Trait Seams: [src/core/types.rs](src/core/types.rs) / [src/core/seams.rs](src/core/seams.rs)
+- Core Types & 3 Provider Seams (+ System 0 `ToolExecutor` sandbox): [src/core/types.rs](src/core/types.rs) / [src/core/seams.rs](src/core/seams.rs)
 - System 0 Firewall, Anti-SSRF & Async Debounce/Barge-in Scheduler: [src/harness/firewall.rs](src/harness/firewall.rs) / [src/harness/scheduler.rs](src/harness/scheduler.rs)
 - V1 Unified AgentRuntime Daemon: [src/runtime/mod.rs](src/runtime/mod.rs)
 - Zero-Split-Brain Scoped Memory & Offline Dreaming: [src/memory/store.rs](src/memory/store.rs) / [src/memory/dreaming.rs](src/memory/dreaming.rs)

@@ -5,7 +5,7 @@
 //! - Sanitized periodic `worker_tasks(SCHEDULED)` reminder poller, offline `DreamingRunner` daemon,
 //!   and graceful shutdown task draining.
 
-use crate::cognition::SocialEngine;
+use crate::cognition::{DispatchOptions, SocialEngine};
 use crate::core::seams::{AdapterSeam, SeamError};
 use crate::core::types::{
     ActiveScope, InboundEvent, InboundEventKind, OutboundAction, RoomTempoTag, TrustTier,
@@ -16,7 +16,7 @@ use crate::memory::dreaming::DreamingRunner;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tokio::sync::mpsc;
+use tokio::sync::{Semaphore, mpsc};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
@@ -29,6 +29,12 @@ pub struct RuntimeConfig {
     pub dream_interval: Option<Duration>,
     pub send_max_retries: usize,
     pub defer_slow_worker: bool,
+    /// Observe-only: classify and log every frame but never reply, react, delegate or remind.
+    pub shadow: bool,
+    /// How many frames may run the pipeline (classifier + voice model) at once across all chats.
+    /// Further frames wait their turn, so a burst across many chats shows up as latency instead
+    /// of a stampede of provider calls and rate-limit failures. Recalls never wait.
+    pub max_concurrent_frames: usize,
 }
 
 impl Default for RuntimeConfig {
@@ -39,6 +45,8 @@ impl Default for RuntimeConfig {
             dream_interval: Some(Duration::from_secs(3_600)),
             send_max_retries: 2,
             defer_slow_worker: true,
+            shadow: false,
+            max_concurrent_frames: 16,
         }
     }
 }
@@ -144,7 +152,9 @@ impl AgentRuntime {
     /// draining active tasks gracefully on `shutdown` before exiting.
     pub async fn run(mut self, shutdown: CancellationToken) {
         // 1. Background Reminder Poller (`worker_tasks` where `status = 'SCHEDULED' AND run_at <= now`)
-        let reminder_handle = self.cfg.reminder_poll_interval.map(|period| {
+        // A shadow runtime must stay silent, so due reminders are left untouched for a live run.
+        let reminder_interval = self.cfg.reminder_poll_interval.filter(|_| !self.cfg.shadow);
+        let reminder_handle = reminder_interval.map(|period| {
             let engine = Arc::clone(&self.engine);
             let adapter = Arc::clone(&self.adapter);
             let cancel = shutdown.clone();
@@ -188,6 +198,8 @@ impl AgentRuntime {
                                         scopes_updated = out.scopes_updated.len(),
                                         cas_conflicts = out.cas_conflicts.len(),
                                         archived = out.archived_members,
+                                        forgotten = out.forgotten_entries,
+                                        rejected = out.scope_errors.len(),
                                         "scheduled dreaming run complete"
                                     );
                                 }
@@ -203,6 +215,7 @@ impl AgentRuntime {
 
         // 3. Main Per-Scope Frame Dispatch Loop (tracked in JoinSet for clean bounded drain on shutdown)
         let mut active_tasks: JoinSet<()> = JoinSet::new();
+        let frame_slots = Arc::new(Semaphore::new(self.cfg.max_concurrent_frames.max(1)));
         loop {
             while active_tasks.try_join_next().is_some() {}
 
@@ -218,10 +231,32 @@ impl AgentRuntime {
             let adapter = Arc::clone(&self.adapter);
             let slow_map = Arc::clone(&self.active_slow_cancels);
             let defer_slow = self.cfg.defer_slow_worker;
+            let shadow = self.cfg.shadow;
             let retries = self.cfg.send_max_retries;
             let global_shutdown = shutdown.clone();
+            let frame_slots = Arc::clone(&frame_slots);
 
             active_tasks.spawn(async move {
+                let turn_started = std::time::Instant::now();
+                // Backpressure: wait for a pipeline slot. The frame stays registered as in-flight
+                // while it waits, so its chat keeps buffering (and barge-in still works) instead
+                // of queueing more frames behind it.
+                let frame_permit = if scheduled.is_recall_only() {
+                    None
+                } else {
+                    tokio::select! {
+                        _ = global_shutdown.cancelled() => return,
+                        permit = frame_slots.acquire_owned() => permit.ok(),
+                    }
+                };
+                let queued_ms = turn_started.elapsed().as_millis() as u64;
+                if queued_ms >= 1_000 {
+                    tracing::warn!(
+                        frame_id = %scheduled.frame.frame_id,
+                        queued_ms,
+                        "frame waited for a pipeline slot; consider raising max_concurrent_frames"
+                    );
+                }
                 let frame_cancel = scheduled.cancel.clone();
                 let child_cancel = global_shutdown.child_token();
                 let turn_cancel = child_cancel.clone();
@@ -257,10 +292,7 @@ impl AgentRuntime {
                 let res = engine
                     .handle_frame_dispatch(
                         &scheduled.frame,
-                        None,
-                        true,
-                        defer_slow,
-                        true,
+                        DispatchOptions::live(defer_slow).with_shadow(shadow),
                         child_cancel.clone(),
                     )
                     .await;
@@ -289,18 +321,34 @@ impl AgentRuntime {
 
                 // Deliver immediate outbound action and persist real platform `sent_id` on success.
                 // `child_cancel` stays wired to `scheduled.cancel` + `global_shutdown` so retry sleeps abort immediately!
+                // `try_begin_delivery` settles the barge-in vs. delivery race: if a follow-up already
+                // cancelled this frame, its events ride in the next frame and must not be answered here.
                 if !child_cancel.is_cancelled()
                     && let Some(action) = outcome.outbound
+                    && scheduled.try_begin_delivery()
                     && let Some(sent_id) =
                         deliver_outbound(&adapter, action, retries, &child_cancel).await
-                    && let Some(ref plan) = outcome.persistence_plan
-                    && let Err(e) = engine
-                        .commit_outbound_delivery(plan, sent_id.as_deref())
-                        .await
                 {
-                    tracing::warn!(error = %e, "failed to commit delivered bot_reply");
+                    // The only end-to-end latency this runtime can observe: debounce close to
+                    // platform acknowledgement. Debounce wait itself is deliberately excluded.
+                    tracing::info!(
+                        frame_id = %scheduled.frame.frame_id,
+                        gate = ?outcome.gate_action,
+                        post_debounce_ms = turn_started.elapsed().as_millis() as u64,
+                        queued_ms,
+                        "turn_delivered"
+                    );
+                    if let Some(ref plan) = outcome.persistence_plan
+                        && let Err(e) = engine
+                            .commit_outbound_delivery(plan, sent_id.as_deref())
+                            .await
+                    {
+                        tracing::warn!(error = %e, "failed to commit delivered bot_reply");
+                    }
                 }
                 forward_cancel.abort();
+                // Slow-brain work has its own global limit and must not hold a fast-path slot.
+                drop(frame_permit);
 
                 if let Some(pending) = outcome.pending_slow_task {
                     let scope_key = pending.scope.to_key();
@@ -698,6 +746,8 @@ mod tests {
             dream_interval: None,
             send_max_retries: 1,
             defer_slow_worker: true,
+            shadow: false,
+            max_concurrent_frames: 16,
         };
 
         let (runtime, handle) = AgentRuntime::new(engine, adapter, cfg);
@@ -881,6 +931,8 @@ mod tests {
             dream_interval: None,
             send_max_retries: 0,
             defer_slow_worker: true,
+            shadow: false,
+            max_concurrent_frames: 16,
         };
         let (runtime, handle) = AgentRuntime::new(engine, adapter, cfg);
         let shutdown = CancellationToken::new();
@@ -943,5 +995,217 @@ mod tests {
             "fast chat must not wait behind 120ms slow task; got order: {texts:?}"
         );
         assert!(texts[1].contains("ANCHOR-99"));
+    }
+
+    /// Fast-tier model slow enough that a follow-up can land while the reply is generating.
+    struct SlowVoiceLlm {
+        prompts: Arc<Mutex<Vec<String>>>,
+    }
+
+    #[async_trait]
+    impl LlmSeam for SlowVoiceLlm {
+        async fn generate_text(
+            &self,
+            input: GenerateTextInput,
+        ) -> Result<GenerateTextOutput, SeamError> {
+            tokio::select! {
+                _ = input.cancel.cancelled() => return Err(SeamError::Cancelled),
+                _ = tokio::time::sleep(Duration::from_millis(150)) => {}
+            }
+            let transcript: Vec<&str> = input
+                .prompt
+                .transcript_turns
+                .iter()
+                .map(|t| t.content.as_str())
+                .collect();
+            self.prompts.lock().unwrap().push(transcript.join("\n"));
+            Ok(GenerateTextOutput {
+                text: "好的".into(),
+                usage: TokenUsage::default(),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn rapid_typist_follow_up_mid_generation_still_gets_exactly_one_reply() {
+        let dir = tempdir().unwrap();
+        let fw = ScopeFirewall::default();
+        let store = Arc::new(ScopedMemoryStore::open_in_memory(dir.path(), fw.clone()).unwrap());
+        let prompts = Arc::new(Mutex::new(Vec::new()));
+        // The rules gate replies in a group only when a frame event addresses the bot, so the
+        // continuation is answered only if the barged frame's `@mention` was carried over.
+        let engine = Arc::new(SocialEngine::new(
+            fw,
+            store,
+            Arc::new(DecisionRouter::new(
+                vec![Arc::new(System0RulesProvider::new())],
+                Duration::from_millis(200),
+            )),
+            Arc::new(SlowVoiceLlm {
+                prompts: Arc::clone(&prompts),
+            }),
+            "persona".into(),
+        ));
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let adapter = Arc::new(RecordingAdapter::new(Arc::clone(&sent)));
+        let cfg = RuntimeConfig {
+            debounce: DebounceConfig {
+                group_base: Duration::from_millis(30),
+                group_extended: Duration::from_millis(40),
+                private_base: Duration::from_millis(30),
+                private_extended: Duration::from_millis(40),
+                hard_cap: Duration::from_millis(60),
+            },
+            reminder_poll_interval: None,
+            dream_interval: None,
+            send_max_retries: 0,
+            defer_slow_worker: true,
+            shadow: false,
+            max_concurrent_frames: 16,
+        };
+        let (runtime, handle) = AgentRuntime::new(engine, adapter, cfg);
+        let shutdown = CancellationToken::new();
+        let rt_task = tokio::spawn(runtime.run(shutdown.clone()));
+        let group = ActiveScope::group("test-sim", "g3").unwrap();
+        let mk = |id: &str, text: &str, mentions_bot: bool| InboundEvent {
+            event_id: id.into(),
+            seq: None,
+            ts: now_ms(),
+            platform: "test-sim".into(),
+            scope: group.clone(),
+            channel_id: "g3".into(),
+            actor_id: "u1".into(),
+            actor_name: "老王".into(),
+            trust_tier: TrustTier::Member,
+            kind: InboundEventKind::Message,
+            text: Some(text.into()),
+            reply_to_event_id: None,
+            target_event_id: None,
+            mentions_bot,
+            attachments: vec![],
+        };
+
+        handle.ingest(mk("b1", "@martin 问你个事。", true));
+        // Past the debounce window: the first frame is dispatched and its reply is generating.
+        tokio::time::sleep(Duration::from_millis(90)).await;
+        handle.ingest(mk("b2", "周末那家店还开吗。", false));
+
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        shutdown.cancel();
+        let _ = rt_task.await;
+
+        assert_eq!(
+            sent.lock().unwrap().len(),
+            1,
+            "the barged reply is dropped and the merged turn is answered once"
+        );
+        let prompts = prompts.lock().unwrap();
+        assert_eq!(
+            prompts.len(),
+            1,
+            "only the merged turn completes generation"
+        );
+        assert!(prompts[0].contains("问你个事") && prompts[0].contains("周末那家店还开吗"));
+    }
+
+    /// Counts how many voice generations overlap.
+    struct OverlapProbeLlm {
+        running: Arc<AtomicU64>,
+        peak: Arc<AtomicU64>,
+    }
+
+    #[async_trait]
+    impl LlmSeam for OverlapProbeLlm {
+        async fn generate_text(
+            &self,
+            _input: GenerateTextInput,
+        ) -> Result<GenerateTextOutput, SeamError> {
+            let now_running = self.running.fetch_add(1, Ordering::SeqCst) + 1;
+            self.peak.fetch_max(now_running, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            self.running.fetch_sub(1, Ordering::SeqCst);
+            Ok(GenerateTextOutput {
+                text: "好的".into(),
+                usage: TokenUsage::default(),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn frame_concurrency_cap_queues_chats_instead_of_stampeding_the_model() {
+        let dir = tempdir().unwrap();
+        let fw = ScopeFirewall::default();
+        let store = Arc::new(ScopedMemoryStore::open_in_memory(dir.path(), fw.clone()).unwrap());
+        let peak = Arc::new(AtomicU64::new(0));
+        let engine = Arc::new(SocialEngine::new(
+            fw,
+            store,
+            Arc::new(DecisionRouter::new(
+                vec![Arc::new(System0RulesProvider::new())],
+                Duration::from_millis(200),
+            )),
+            Arc::new(OverlapProbeLlm {
+                running: Arc::new(AtomicU64::new(0)),
+                peak: Arc::clone(&peak),
+            }),
+            "persona".into(),
+        ));
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let adapter = Arc::new(RecordingAdapter::new(Arc::clone(&sent)));
+        let cfg = RuntimeConfig {
+            debounce: DebounceConfig {
+                group_base: Duration::from_millis(20),
+                group_extended: Duration::from_millis(30),
+                private_base: Duration::from_millis(20),
+                private_extended: Duration::from_millis(30),
+                hard_cap: Duration::from_millis(40),
+            },
+            reminder_poll_interval: None,
+            dream_interval: None,
+            send_max_retries: 0,
+            defer_slow_worker: true,
+            shadow: false,
+            max_concurrent_frames: 2,
+        };
+        let (runtime, handle) = AgentRuntime::new(engine, adapter, cfg);
+        let shutdown = CancellationToken::new();
+        let rt_task = tokio::spawn(runtime.run(shutdown.clone()));
+
+        // Five chats all address the bot at the same moment.
+        for i in 0..5 {
+            let group = ActiveScope::group("test-sim", format!("burst{i}")).unwrap();
+            handle.ingest(InboundEvent {
+                event_id: format!("q{i}"),
+                seq: None,
+                ts: now_ms(),
+                platform: "test-sim".into(),
+                scope: group,
+                channel_id: format!("burst{i}"),
+                actor_id: "u1".into(),
+                actor_name: "老王".into(),
+                trust_tier: TrustTier::Member,
+                kind: InboundEventKind::Message,
+                text: Some("@martin 在吗？".into()),
+                reply_to_event_id: None,
+                target_event_id: None,
+                mentions_bot: true,
+                attachments: vec![],
+            });
+        }
+
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        shutdown.cancel();
+        let _ = rt_task.await;
+
+        assert_eq!(
+            sent.lock().unwrap().len(),
+            5,
+            "every chat is still answered"
+        );
+        assert_eq!(
+            peak.load(Ordering::SeqCst),
+            2,
+            "no more than max_concurrent_frames generations may overlap"
+        );
     }
 }

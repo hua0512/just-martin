@@ -234,6 +234,56 @@ CREATE TABLE IF NOT EXISTS eval_runs (
 );
 
 -- ============================================================================
+-- 5b. Restart-Safe System 0 Guard State
+--     In-memory `SingleActorLoopGuard` / persona drift counters are write-through caches of
+--     these rows; `SlowBrainBudgetGuard` is rebuilt from `worker_tasks.created_at` instead.
+-- ============================================================================
+CREATE TABLE IF NOT EXISTS loop_guard_state (
+  scope            TEXT PRIMARY KEY,
+  last_actor_id    TEXT NOT NULL,
+  streak           INTEGER NOT NULL,
+  cooldown_until   INTEGER NOT NULL,                -- Unix epoch ms; 0 = no active backoff
+  updated_ts       INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS persona_drift_state (
+  scope              TEXT PRIMARY KEY,
+  reply_turns        INTEGER NOT NULL,
+  pending_corrective TEXT,                          -- System-0-authored rule text, never user content
+  updated_ts         INTEGER NOT NULL
+);
+
+-- ============================================================================
+-- 5c. Gate Decision Log (measurement of the Stage 1 gate on real traffic)
+--     One row per classified frame, live or shadow. Message text is NOT copied here: exports
+--     join `events` by id, so a recalled message disappears from every export automatically.
+-- ============================================================================
+CREATE TABLE IF NOT EXISTS gate_decisions (
+  decision_id      INTEGER PRIMARY KEY AUTOINCREMENT,
+  ts               INTEGER NOT NULL,
+  scope            TEXT NOT NULL,
+  frame_id         TEXT NOT NULL,
+  primary_event_id TEXT NOT NULL,
+  event_ids_json   TEXT NOT NULL,                   -- Decision-eligible events Stage 1 was shown
+  provider         TEXT NOT NULL,
+  model_action     TEXT NOT NULL,                   -- Classifier's calibrated choice
+  final_action     TEXT NOT NULL,                   -- After urgency bypass and System 0 hard gates
+  model_prob       REAL NOT NULL,
+  entropy          REAL NOT NULL,
+  raw_probs_json   TEXT NOT NULL DEFAULT '{}',      -- Pre-calibration distribution, kept for fitting
+  gate_bias        REAL NOT NULL DEFAULT 0,
+  mentions_bot     INTEGER NOT NULL DEFAULT 0,
+  degraded         TEXT,
+  latency_ms       INTEGER NOT NULL DEFAULT 0,
+  shadow           INTEGER NOT NULL DEFAULT 0,      -- 1 = recorded while the bot was not allowed to speak
+  label            TEXT CHECK (label IN ('respond', 'silent')),  -- Human judgement, NULL until labelled
+  labeled_at       INTEGER
+);
+
+CREATE INDEX IF NOT EXISTS idx_gate_decisions_scope_ts ON gate_decisions(scope, ts);
+CREATE INDEX IF NOT EXISTS idx_gate_decisions_unlabeled ON gate_decisions(final_action) WHERE label IS NULL;
+
+-- ============================================================================
 -- 6. Sticker / Meme Bank (Strictly Group-Scoped, NEVER Private)
 -- ============================================================================
 CREATE TABLE IF NOT EXISTS sticker_bank (
