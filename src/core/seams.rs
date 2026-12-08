@@ -59,11 +59,27 @@ pub struct DecisionEvalOutput {
     pub degraded_reason: Option<DegradedReason>,
 }
 
+/// Receipt returned by `AdapterSeam::send_with_receipt`, carrying both the platform
+/// `message_id` and any freshly minted platform asset handle (e.g. Telegram `file_id` after
+/// multipart upload fallback) so `StickerEngine` can backfill `sticker_bank.platform_ref`.
+#[derive(Debug, Clone, Default)]
+pub struct SendReceipt {
+    pub message_id: Option<String>,
+    pub new_platform_ref: Option<String>,
+}
+
 /// Seam 1: Thin Platform Gateway (`LocalSim` / `QQ NapCat` / `Telegram` / `Discord`).
 #[async_trait]
 pub trait AdapterSeam: Send + Sync {
     fn platform(&self) -> &str;
     async fn send(&self, action: OutboundAction) -> Result<Option<String>, SeamError>;
+    async fn send_with_receipt(&self, action: OutboundAction) -> Result<SendReceipt, SeamError> {
+        let message_id = self.send(action).await?;
+        Ok(SendReceipt {
+            message_id,
+            new_platform_ref: None,
+        })
+    }
     async fn set_typing(&self, _channel_id: &str, _duration: Duration) -> Result<(), SeamError> {
         Ok(())
     }
@@ -137,9 +153,16 @@ pub trait ToolExecutor: Send + Sync {
         cancel: CancellationToken,
     ) -> Result<String, String>;
 
-    /// True once a side-effecting tool (e.g. `schedule_reminder`) has committed in this execution.
+    /// True once a side-effecting tool (e.g. `schedule_reminder` or mutating MCP call) has committed
+    /// or been pessimistically dispatched in this execution.
     fn has_committed_side_effects(&self) -> bool {
         false
+    }
+
+    /// Human-readable receipts of committed side-effecting tool calls (used by `SlowWorker` to inform
+    /// the user deterministically instead of ghosting when a subsequent synthesis step fails).
+    fn committed_receipts(&self) -> Vec<String> {
+        Vec::new()
     }
 }
 

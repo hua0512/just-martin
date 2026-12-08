@@ -10,6 +10,7 @@ pub mod memory;
 pub mod persona;
 pub mod runtime;
 pub mod skills;
+pub mod stickers;
 
 /// Initializes the default `tracing_subscriber` formatter using `RUST_LOG` (defaulting to `info`).
 /// Safe to call multiple times (uses `try_init` instead of panicking).

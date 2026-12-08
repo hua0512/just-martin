@@ -68,6 +68,7 @@ pub struct RuntimeHandle {
     scheduler: ChannelScheduler,
     firewall: ScopeFirewall,
     memory: Arc<ScopedMemoryStore>,
+    stickers: Option<Arc<crate::stickers::StickerEngine>>,
     active_slow_cancels: ActiveSlowMap,
 }
 
@@ -83,6 +84,21 @@ impl RuntimeHandle {
         &self.firewall
     }
 
+    /// L0 Zero-Download scoped image/sticker cache check run off the async worker before adapters
+    /// perform remote `getFile` / CDN downloads.
+    pub async fn lookup_l0_media_hint(
+        &self,
+        scope: ActiveScope,
+        unique_id: String,
+    ) -> Option<crate::stickers::CachedMediaHint> {
+        let st_eng = self.stickers.as_ref()?.clone();
+        let now = now_ms();
+        tokio::task::spawn_blocking(move || st_eng.lookup_l0_by_unique_id(&scope, &unique_id, now))
+            .await
+            .ok()
+            .flatten()
+    }
+
     /// Recall-safe local lookup for a replied-to message (runs off the async worker via `spawn_blocking`).
     pub async fn lookup_reply_target(
         &self,
@@ -94,6 +110,18 @@ impl RuntimeHandle {
             .await
             .ok()
             .and_then(Result::ok)
+    }
+
+    /// Fire-and-forget secondary alias recording (e.g. QQ `sender.nickname` when group card
+    /// overrides it, or Telegram `@username`) without blocking adapter event loops.
+    pub fn record_actor_alias(&self, scope: ActiveScope, actor_id: String, alias: String, ts: i64) {
+        if actor_id.is_empty() || alias.trim().is_empty() {
+            return;
+        }
+        let mem = Arc::clone(&self.memory);
+        tokio::task::spawn_blocking(move || {
+            let _ = mem.record_actor_alias(&scope, &actor_id, &alias, ts);
+        });
     }
 
     pub fn ingest(&self, ev: InboundEvent) {
@@ -153,6 +181,7 @@ impl AgentRuntime {
             scheduler,
             firewall: engine.firewall.clone(),
             memory: Arc::clone(&engine.memory),
+            stickers: engine.sticker_engine(),
             active_slow_cancels: Arc::clone(&active_slow_cancels),
         };
         let runtime = Self {
@@ -230,12 +259,39 @@ impl AgentRuntime {
             })
         });
 
-        // 2b. Optional Stage B Background Wiki Embedding Indexer (zero-lock, CAS-guarded, fail-soft)
+        // 2b. Optional Stage B Background Wiki/Sticker Embedding Indexer (zero-lock, CAS-guarded, fail-soft)
         let embed_handle = self.engine.embedding_seam().map(|emb| {
             let mem = Arc::clone(&self.engine.memory);
             let cancel = shutdown.clone();
             tokio::spawn(async move {
                 EmbeddingIndexer::run_background_loop(mem, emb, cancel).await;
+            })
+        });
+
+        // 2c. Optional MCP on-demand idle transport reaper
+        let mcp_reaper_handle = self.engine.mcp_gateway().map(|mcp| {
+            let cancel = shutdown.clone();
+            tokio::spawn(async move {
+                let mut ticker = tokio::time::interval(Duration::from_secs(60));
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                ticker.tick().await;
+                loop {
+                    tokio::select! {
+                        _ = cancel.cancelled() => break,
+                        _ = ticker.tick() => {
+                            mcp.reap_idle_transports().await;
+                        }
+                    }
+                }
+            })
+        });
+
+        // 2d. Optional Background Sticker Intake + Multimodal LLM Curation Daemon
+        let sticker_handle = self.engine.sticker_engine().map(|st_eng| {
+            let rx = st_eng.init_intake_channel();
+            let cancel = shutdown.clone();
+            tokio::spawn(async move {
+                st_eng.run_background_loop(rx, cancel).await;
             })
         });
 
@@ -352,24 +408,83 @@ impl AgentRuntime {
                 if !child_cancel.is_cancelled()
                     && let Some(action) = outcome.outbound
                     && scheduled.try_begin_delivery()
-                    && let Some(sent_id) =
-                        deliver_outbound(&adapter, action, retries, &child_cancel).await
                 {
-                    // The only end-to-end latency this runtime can observe: debounce close to
-                    // platform acknowledgement. Debounce wait itself is deliberately excluded.
-                    tracing::info!(
-                        frame_id = %scheduled.frame.frame_id,
-                        gate = ?outcome.gate_action,
-                        post_debounce_ms = turn_started.elapsed().as_millis() as u64,
-                        queued_ms,
-                        "turn_delivered"
-                    );
-                    if let Some(ref plan) = outcome.persistence_plan
-                        && let Err(e) = engine
-                            .commit_outbound_delivery(plan, sent_id.as_deref())
-                            .await
+                    let is_standalone_sticker = match &action {
+                        OutboundAction::Sticker {
+                            scope,
+                            channel_id,
+                            sticker_scope,
+                            phash,
+                            vibe_label,
+                            reply_to_event_id,
+                            ..
+                        } => Some((
+                            scope.clone(),
+                            channel_id.clone(),
+                            sticker_scope.clone(),
+                            phash.clone(),
+                            vibe_label.clone(),
+                            reply_to_event_id.clone(),
+                        )),
+                        _ => None,
+                    };
+                    if let Some(receipt) =
+                        deliver_outbound(&adapter, action, retries, &child_cancel).await
                     {
-                        tracing::warn!(error = %e, "failed to commit delivered bot_reply");
+                        tracing::info!(
+                            frame_id = %scheduled.frame.frame_id,
+                            gate = ?outcome.gate_action,
+                            post_debounce_ms = turn_started.elapsed().as_millis() as u64,
+                            queued_ms,
+                            "turn_delivered"
+                        );
+                        // Commit Text IMMEDIATELY before any follow-up sticker delay so mid-delay Recall
+                        // never loses Text's platform `message_id`!
+                        if let Some((sc, ch, st_sc, ph, vl, rid)) = is_standalone_sticker {
+                            let src_ids = outcome
+                                .persistence_plan
+                                .as_ref()
+                                .map(|p| p.source_event_ids.as_slice())
+                                .unwrap_or(&[]);
+                            let _ = engine
+                                .commit_sticker_delivery(
+                                    &sc,
+                                    &ch,
+                                    &st_sc,
+                                    &ph,
+                                    vl.as_deref(),
+                                    rid.as_deref(),
+                                    src_ids,
+                                    outcome.persistence_plan.as_ref(),
+                                    receipt.message_id.as_deref(),
+                                    receipt.new_platform_ref.as_deref(),
+                                )
+                                .await;
+                        } else if let Some(ref plan) = outcome.persistence_plan
+                            && let Err(e) = engine
+                                .commit_outbound_delivery(plan, receipt.message_id.as_deref())
+                                .await
+                        {
+                            tracing::warn!(error = %e, "failed to commit delivered bot_reply");
+                        }
+
+                        // Paired follow-up Sticker delivery (cancellation-guarded human pacing, no double loop-guard!)
+                        if let Some(followup) = outcome.followup_outbound {
+                            let src_ids = outcome
+                                .persistence_plan
+                                .as_ref()
+                                .map(|p| p.source_event_ids.as_slice())
+                                .unwrap_or(&[]);
+                            deliver_followup_sticker(
+                                &engine,
+                                &adapter,
+                                followup,
+                                src_ids,
+                                retries,
+                                &child_cancel,
+                            )
+                            .await;
+                        }
                     }
                 }
                 forward_cancel.abort();
@@ -487,20 +602,72 @@ impl AgentRuntime {
                                 } else {
                                     false
                                 };
+                                let slow_standalone_sticker = match &action {
+                                    OutboundAction::Sticker {
+                                        scope,
+                                        channel_id,
+                                        sticker_scope,
+                                        phash,
+                                        vibe_label,
+                                        reply_to_event_id,
+                                        ..
+                                    } => Some((
+                                        scope.clone(),
+                                        channel_id.clone(),
+                                        sticker_scope.clone(),
+                                        phash.clone(),
+                                        vibe_label.clone(),
+                                        reply_to_event_id.clone(),
+                                    )),
+                                    _ => None,
+                                };
                                 if !recalled_now
-                                    && let Some(sent_id) = deliver_outbound(
+                                    && let Some(receipt) = deliver_outbound(
                                         &adapter,
                                         action,
                                         retries,
                                         &slow_cancel,
                                     )
                                     .await
-                                    && let Some(ref plan) = slow_out.persistence_plan
-                                    && let Err(e) = engine
-                                        .commit_outbound_delivery(plan, sent_id.as_deref())
-                                        .await
                                 {
-                                    tracing::warn!(error = %e, "failed to commit detached slow reply");
+                                    if let Some((sc, ch, st_sc, ph, vl, rid)) =
+                                        slow_standalone_sticker
+                                    {
+                                        let _ = engine
+                                            .commit_sticker_delivery(
+                                                &sc,
+                                                &ch,
+                                                &st_sc,
+                                                &ph,
+                                                vl.as_deref(),
+                                                rid.as_deref(),
+                                                &source_ids,
+                                                slow_out.persistence_plan.as_ref(),
+                                                receipt.message_id.as_deref(),
+                                                receipt.new_platform_ref.as_deref(),
+                                            )
+                                            .await;
+                                    } else if let Some(ref plan) = slow_out.persistence_plan
+                                        && let Err(e) = engine
+                                            .commit_outbound_delivery(
+                                                plan,
+                                                receipt.message_id.as_deref(),
+                                            )
+                                            .await
+                                    {
+                                        tracing::warn!(error = %e, "failed to commit detached slow reply");
+                                    }
+                                    if let Some(followup) = slow_out.followup_outbound {
+                                        deliver_followup_sticker(
+                                            &engine,
+                                            &adapter,
+                                            followup,
+                                            &source_ids,
+                                            retries,
+                                            &slow_cancel,
+                                        )
+                                        .await;
+                                    }
                                 }
                             }
                         }
@@ -519,7 +686,8 @@ impl AgentRuntime {
             });
         }
 
-        // Graceful shutdown drain with bounded timeout so in-flight reminders & tasks finish cleanly
+        // Graceful shutdown drain with bounded timeout so in-flight reminders, tasks & MCP servers finish cleanly
+        let engine_for_shutdown = Arc::clone(&self.engine);
         let drain_fut = async {
             while active_tasks.join_next().await.is_some() {}
             if let Some(h) = reminder_handle {
@@ -531,6 +699,13 @@ impl AgentRuntime {
             if let Some(h) = embed_handle {
                 let _ = h.await;
             }
+            if let Some(h) = mcp_reaper_handle {
+                let _ = h.await;
+            }
+            if let Some(h) = sticker_handle {
+                let _ = h.await;
+            }
+            engine_for_shutdown.shutdown_mcp().await;
         };
         if tokio::time::timeout(SHUTDOWN_DRAIN_TIMEOUT, drain_fut)
             .await
@@ -542,14 +717,75 @@ impl AgentRuntime {
     }
 }
 
+/// Delivers a paired follow-up `OutboundAction::Sticker` after an optional natural human pause
+/// (`delay_before_ms`, cancellation-guarded so mid-delay Recall aborts cleanly without losing `Text`!)
+/// and records it via `commit_sticker_delivery` (without double-counting `SingleActorLoopGuard`).
+async fn deliver_followup_sticker(
+    engine: &Arc<SocialEngine>,
+    adapter: &Arc<dyn AdapterSeam>,
+    action: OutboundAction,
+    source_event_ids: &[String],
+    max_retries: usize,
+    cancel: &CancellationToken,
+) {
+    let OutboundAction::Sticker {
+        ref scope,
+        ref channel_id,
+        ref sticker_scope,
+        ref phash,
+        ref vibe_label,
+        ref reply_to_event_id,
+        delay_before_ms,
+        ..
+    } = action
+    else {
+        return;
+    };
+    if let Some(ms) = delay_before_ms
+        && ms > 0
+    {
+        tokio::select! {
+            _ = cancel.cancelled() => return,
+            _ = tokio::time::sleep(Duration::from_millis(ms.min(1_500))) => {}
+        }
+    }
+    if cancel.is_cancelled() {
+        return;
+    }
+    let sc = scope.clone();
+    let ch = channel_id.clone();
+    let st_sc = sticker_scope.clone();
+    let ph = phash.clone();
+    let vl = vibe_label.clone();
+    let rid = reply_to_event_id.clone();
+    if let Some(receipt) = deliver_outbound(adapter, action, max_retries, cancel).await
+        && let Err(e) = engine
+            .commit_sticker_delivery(
+                &sc,
+                &ch,
+                &st_sc,
+                &ph,
+                vl.as_deref(),
+                rid.as_deref(),
+                source_event_ids,
+                None,
+                receipt.message_id.as_deref(),
+                receipt.new_platform_ref.as_deref(),
+            )
+            .await
+    {
+        tracing::warn!(error = %e, "failed to commit delivered follow-up sticker");
+    }
+}
+
 /// Delivers an `OutboundAction` with cancellation-aware exponential backoff retries.
-/// Returns `Some(platform_message_id)` on success, or `None` if cancelled or delivery permanently failed.
+/// Returns `Some(SendReceipt)` on success, or `None` if cancelled or delivery permanently failed.
 async fn deliver_outbound(
     adapter: &Arc<dyn AdapterSeam>,
     action: OutboundAction,
     max_retries: usize,
     cancel: &CancellationToken,
-) -> Option<Option<String>> {
+) -> Option<crate::core::seams::SendReceipt> {
     if cancel.is_cancelled() {
         return None;
     }
@@ -569,8 +805,8 @@ async fn deliver_outbound(
         if cancel.is_cancelled() {
             return None;
         }
-        match adapter.send(action.clone()).await {
-            Ok(sent_id) => return Some(sent_id),
+        match adapter.send_with_receipt(action.clone()).await {
+            Ok(receipt) => return Some(receipt),
             Err(e) if attempt < max_retries => {
                 attempt += 1;
                 let backoff = Duration::from_millis(300 * (1_u64 << (attempt - 1)));
@@ -656,7 +892,7 @@ async fn dispatch_due_reminders(
         } else {
             "FAILED"
         };
-        let sent_id = sent_res.flatten();
+        let sent_id = sent_res.and_then(|r| r.message_id);
         let ts = now_ms();
         let tid = rem.task_id.clone();
         let sc = rem.scope.clone();

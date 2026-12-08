@@ -137,6 +137,27 @@ impl ScopeFirewall {
     /// Blocks non-http(s), embedded credentials, localhost/FQDN trailing-dot bypasses,
     /// and all non-public IPv4 / non-global-unicast IPv6 ranges (including transition prefixes).
     pub async fn assert_url_safe(&self, raw_url: &str) -> Result<SafeResolvedUrl, SecurityError> {
+        self.assert_url_safe_with_policy(raw_url, false).await
+    }
+
+    /// MCP-specific Anti-SSRF validator supporting opt-in `allow_localhost`.
+    /// When `allow_localhost == true` and host is strictly `localhost`, `127.0.0.1`, or `[::1]`,
+    /// pins directly to loopback without OS DNS lookup (preventing DNS rebinding & `/etc/hosts` LAN tricks),
+    /// while STILL rejecting `0.0.0.0`, RFC1918 LAN IPs, link-local, and cloud metadata `169.254.169.254`.
+    pub async fn assert_mcp_url_safe(
+        &self,
+        raw_url: &str,
+        allow_localhost: bool,
+    ) -> Result<SafeResolvedUrl, SecurityError> {
+        self.assert_url_safe_with_policy(raw_url, allow_localhost)
+            .await
+    }
+
+    async fn assert_url_safe_with_policy(
+        &self,
+        raw_url: &str,
+        allow_localhost: bool,
+    ) -> Result<SafeResolvedUrl, SecurityError> {
         let url = Url::parse(raw_url).map_err(|e| SecurityError::SsrfBlocked(e.to_string()))?;
         if !matches!(url.scheme(), "http" | "https") {
             return Err(SecurityError::SsrfBlocked(format!(
@@ -158,7 +179,31 @@ impl ScopeFirewall {
                 "forbidden host `{host}`"
             )));
         }
+        let port = url.port_or_known_default().unwrap_or(443);
         let lower = host.to_ascii_lowercase();
+
+        if allow_localhost {
+            if lower == "localhost" {
+                return Ok(SafeResolvedUrl {
+                    url,
+                    host,
+                    pinned_addrs: vec![
+                        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port),
+                        SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), port),
+                    ],
+                });
+            }
+            if let Ok(ip) = host.trim_matches(['[', ']']).parse::<IpAddr>()
+                && ip.is_loopback()
+            {
+                return Ok(SafeResolvedUrl {
+                    url,
+                    host: ip.to_string(),
+                    pinned_addrs: vec![SocketAddr::new(ip, port)],
+                });
+            }
+        }
+
         if lower == "localhost"
             || lower.ends_with(".localhost")
             || lower.ends_with(".local")
@@ -168,7 +213,6 @@ impl ScopeFirewall {
                 "forbidden host `{host}`"
             )));
         }
-        let port = url.port_or_known_default().unwrap_or(443);
 
         if let Ok(ip) = host.trim_matches(['[', ']']).parse::<IpAddr>() {
             if is_non_public_ip(ip) {
@@ -178,7 +222,7 @@ impl ScopeFirewall {
             }
             return Ok(SafeResolvedUrl {
                 url,
-                host,
+                host: ip.to_string(),
                 pinned_addrs: vec![SocketAddr::new(ip, port)],
             });
         }
@@ -213,12 +257,28 @@ impl ScopeFirewall {
         &self,
         resolved: &SafeResolvedUrl,
     ) -> Result<reqwest::Client, SecurityError> {
-        reqwest::Client::builder()
+        self.build_pinned_http_client_with_timeout(resolved, Some(Duration::from_secs(15)))
+    }
+
+    /// Builds a pinned `reqwest::Client` with optional client-level timeout (passing `None` lets
+    /// callers enforce per-RPC `tokio::time::timeout` for long-lived MCP Streamable HTTP clients)
+    /// and skips `resolve_to_addrs` when the URL host is already a literal IPv4/IPv6 address.
+    pub fn build_pinned_http_client_with_timeout(
+        &self,
+        resolved: &SafeResolvedUrl,
+        timeout: Option<Duration>,
+    ) -> Result<reqwest::Client, SecurityError> {
+        let mut builder = reqwest::Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(Duration::from_secs(5))
-            .timeout(Duration::from_secs(15))
-            .resolve_to_addrs(&resolved.host, &resolved.pinned_addrs)
+            .connect_timeout(Duration::from_secs(5));
+        if let Some(t) = timeout {
+            builder = builder.timeout(t);
+        }
+        if matches!(resolved.url.host(), Some(url::Host::Domain(_))) {
+            builder = builder.resolve_to_addrs(&resolved.host, &resolved.pinned_addrs);
+        }
+        builder
             .build()
             .map_err(|e| SecurityError::SsrfBlocked(e.to_string()))
     }

@@ -7,6 +7,8 @@ use crate::core::types::{
 };
 use crate::harness::firewall::{ScopeFirewall, escape_xml_text};
 use crate::memory::store::ScopedMemoryStore;
+use crate::persona::PersonaRegistry;
+use crate::skills::mcp::McpGateway;
 use crate::skills::web_read::fetch_public_url_sandboxed;
 use crate::skills::{SandboxedToolExecutor, SearchApiConfig, goal_has_reminder_intent};
 use serde::Deserialize;
@@ -69,8 +71,10 @@ pub struct SlowWorker {
     firewall: ScopeFirewall,
     memory: Arc<ScopedMemoryStore>,
     llm: Arc<dyn LlmSeam>,
+    persona: Option<Arc<PersonaRegistry>>,
     search: Option<Arc<dyn SearchSeam>>,
     embedding: Option<Arc<dyn EmbeddingSeam>>,
+    mcp: Option<Arc<McpGateway>>,
     tool_executor: Arc<SandboxedToolExecutor>,
     fast_tool_max_steps: usize,
     max_tool_steps: usize,
@@ -92,12 +96,19 @@ impl SlowWorker {
             firewall,
             memory,
             llm,
+            persona: None,
             search: None,
             embedding: None,
+            mcp: None,
             tool_executor,
             fast_tool_max_steps: 3,
             max_tool_steps: 8,
         }
+    }
+
+    pub fn with_persona(mut self, persona: Arc<PersonaRegistry>) -> Self {
+        self.persona = Some(persona);
+        self
     }
 
     pub fn with_search_config(mut self, search_cfg: Option<SearchApiConfig>) -> Self {
@@ -127,12 +138,19 @@ impl SlowWorker {
         self
     }
 
+    pub fn with_mcp_gateway(mut self, mcp: Option<Arc<McpGateway>>) -> Self {
+        self.mcp = mcp;
+        self.rebuild_tool_executor();
+        self
+    }
+
     fn rebuild_tool_executor(&mut self) {
-        self.tool_executor = Arc::new(SandboxedToolExecutor::with_seams(
+        self.tool_executor = Arc::new(SandboxedToolExecutor::with_all_seams(
             self.firewall.clone(),
             Arc::clone(&self.memory),
             self.search.clone(),
             self.embedding.clone(),
+            self.mcp.clone(),
         ));
     }
 
@@ -280,11 +298,19 @@ impl SlowWorker {
             )
         };
 
-        // 3. Prefer multi-step sandboxed `run_tool_loop` (with per-task reminder gating & 1-reminder cap);
+        // 3. Prefer multi-step sandboxed `run_tool_loop` (with per-task scope/complexity/reminder gating);
         //    fall back gracefully to single-shot `generate_text` only when the provider does not implement tool calling.
-        let scoped_executor = self
-            .tool_executor
-            .scoped_for_task(goal_has_reminder_intent(&req.goal));
+        let mounted_knowledge_packs = self
+            .persona
+            .as_ref()
+            .map(|p| p.load_scope_config(&req.scope).knowledge_packs)
+            .unwrap_or_default();
+        let scoped_executor = self.tool_executor.scoped_for_task_ctx_with_packs(
+            goal_has_reminder_intent(&req.goal),
+            req.scope.clone(),
+            effective_complexity,
+            mounted_knowledge_packs,
+        );
         let tool_loop_res = self
             .llm
             .run_tool_loop(ToolLoopInput {
@@ -301,7 +327,7 @@ impl SlowWorker {
                 media: req.media.clone(),
                 max_steps: step_budget,
                 max_tokens,
-                executor: scoped_executor,
+                executor: Arc::clone(&scoped_executor),
                 cancel: cancel.clone(),
             })
             .await;
@@ -349,13 +375,40 @@ impl SlowWorker {
                 }
             },
             Err(e) => {
-                let st = if cancel.is_cancelled() {
-                    "CANCELLED"
+                // Anti-ghosting post-commit recovery: if a mutating tool already ran and only a
+                // subsequent synthesis step failed (not cancelled), inform the user deterministically
+                // with the exact committed receipts instead of failing silently and causing retries!
+                if !cancel.is_cancelled() && scoped_executor.has_committed_side_effects() {
+                    let receipts = scoped_executor.committed_receipts();
+                    tracing::warn!(
+                        task_id = %req.task_id,
+                        error = %e,
+                        receipts = ?receipts,
+                        "slow worker synthesis failed after side effects committed; returning deterministic receipt summary"
+                    );
+                    let summary_line = format!(
+                        "外部操作已触发执行，但后续总结步骤遇到临时故障（请勿重复提交）。已记录操作：{}",
+                        receipts.join("；")
+                    );
+                    let synthetic = if req.is_artifact {
+                        summary_line
+                    } else {
+                        serde_json::json!({
+                            "conclusion": summary_line,
+                            "exact_anchors": receipts,
+                        })
+                        .to_string()
+                    };
+                    (synthetic, TokenUsage::default())
                 } else {
-                    "FAILED"
-                };
-                self.finish_task_status(&req.task_id, st, None).await;
-                return Err(Box::new(e));
+                    let st = if cancel.is_cancelled() {
+                        "CANCELLED"
+                    } else {
+                        "FAILED"
+                    };
+                    self.finish_task_status(&req.task_id, st, None).await;
+                    return Err(Box::new(e));
+                }
             }
         };
 

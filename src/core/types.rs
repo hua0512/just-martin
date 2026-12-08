@@ -266,10 +266,24 @@ impl AttachmentRef {
             .unwrap_or_default();
         let size = self.file_size.map(format_compact_bytes).unwrap_or_default();
         match self.kind {
-            AttachmentKind::Image => match self.file_name.as_deref().filter(|s| !s.is_empty()) {
-                Some(name) => format!("[图片: {name}]"),
-                None => "[图片]".to_string(),
-            },
+            AttachmentKind::Image => {
+                let summary = self
+                    .summary
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let name = self
+                    .file_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                match (name, summary) {
+                    (Some(n), Some(s)) => format!("[图片({n}): {s}]"),
+                    (None, Some(s)) => format!("[图片: {s}]"),
+                    (Some(n), None) => format!("[图片: {n}]"),
+                    (None, None) => "[图片]".to_string(),
+                }
+            }
             AttachmentKind::Sticker => {
                 let label = self
                     .summary
@@ -332,14 +346,23 @@ impl AttachmentRef {
                 }
             }
             AttachmentKind::Animation => {
-                let has_thumb = self.thumbnail_url.as_deref().is_some_and(|u| {
-                    let t = u.trim();
-                    !t.is_empty() && t != "[inline_data_uri_redacted]"
-                });
-                if has_thumb {
-                    format!("[动图/GIF{dur}，仅可见封面缩略图]")
+                if let Some(s) = self
+                    .summary
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    format!("[动图/GIF{dur}: {s}]")
                 } else {
-                    format!("[动图/GIF{dur}]")
+                    let has_thumb = self.thumbnail_url.as_deref().is_some_and(|u| {
+                        let t = u.trim();
+                        !t.is_empty() && t != "[inline_data_uri_redacted]"
+                    });
+                    if has_thumb {
+                        format!("[动图/GIF{dur}，仅可见封面缩略图]")
+                    } else {
+                        format!("[动图/GIF{dur}]")
+                    }
                 }
             }
             AttachmentKind::File => {
@@ -552,8 +575,18 @@ pub enum OutboundAction {
         scope: ActiveScope,
         channel_id: String,
         phash: String,
+        sticker_scope: String,
         file_path: String,
+        platform_ref: Option<String>,
+        media_kind: String,
+        mime_type: String,
+        is_animated: bool,
+        vibe_label: Option<String>,
         reply_to_event_id: Option<String>,
+        /// Triggering event ID used by adapters (e.g. Telegram Forum topics) to preserve topic routing
+        /// even when `reply_to_event_id` is `None` for natural paired follow-up stickers.
+        topic_anchor_event_id: Option<String>,
+        delay_before_ms: Option<u64>,
     },
 }
 
@@ -768,6 +801,8 @@ impl WikiFilename {
 pub struct IntradayHighlight {
     pub seq: i64,
     pub ts: i64,
+    #[serde(default)]
+    pub actor_id: String,
     pub actor_name: String,
     pub text: String,
 }
@@ -776,6 +811,8 @@ pub struct IntradayHighlight {
 pub struct InjectedMemoryContext {
     pub self_index: String,
     pub scope_index: String,
+    #[serde(default)]
+    pub custom_knowledge_always: String,
     pub active_speaker_cards: Vec<String>,
     pub intraday_highlights: Vec<IntradayHighlight>,
 }
@@ -792,6 +829,8 @@ pub struct TranscriptHit {
     pub seq: i64,
     pub event_id: String,
     pub ts: i64,
+    #[serde(default)]
+    pub actor_id: String,
     pub actor_name: String,
     pub text: String,
 }

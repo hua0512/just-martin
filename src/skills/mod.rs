@@ -1,6 +1,7 @@
 //! System-0-sandboxed skills & `ToolExecutor` for Slow-Brain multi-step `run_tool_loop`.
 
 pub mod asr;
+pub mod mcp;
 pub mod search;
 pub mod web_read;
 
@@ -8,14 +9,15 @@ use crate::core::seams::{
     EmbeddingPurpose, EmbeddingSeam, SearchDepth, SearchInput, SearchSeam, ToolCallContext,
     ToolExecutor, ToolSpec,
 };
-use crate::core::types::TrustTier;
+use crate::core::types::{ActiveScope, TaskComplexity, TrustTier};
 use crate::harness::firewall::{ScopeFirewall, escape_xml_text};
 use crate::memory::store::{DenseQueryVector, RecallFilter, RecallQuery, ScopedMemoryStore};
+use crate::skills::mcp::McpGateway;
 use crate::skills::search::TavilySearchProvider;
 use crate::skills::web_read::fetch_public_url_sandboxed;
 use async_trait::async_trait;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio_util::sync::CancellationToken;
 
@@ -24,6 +26,7 @@ const MAX_RECALL_LINE_CHARS: usize = 360;
 const MAX_SCHEDULED_REMINDERS_PER_SCOPE: usize = 16;
 const MAX_SCHEDULED_REMINDERS_PER_ACTOR: usize = 3;
 const MAX_REMINDERS_PER_TASK_RUN: usize = 1;
+const MAX_MUTATING_MCP_CALLS_PER_TASK: usize = 2;
 const MIN_REMINDER_DELAY_SECS: i64 = 10;
 const MAX_REMINDER_DELAY_SECS: i64 = 30 * 24 * 3_600;
 
@@ -92,6 +95,7 @@ pub struct SandboxedToolExecutor {
     memory: Arc<ScopedMemoryStore>,
     search: Option<Arc<dyn SearchSeam>>,
     embedding: Option<Arc<dyn EmbeddingSeam>>,
+    mcp: Option<Arc<McpGateway>>,
 }
 
 impl SandboxedToolExecutor {
@@ -122,6 +126,7 @@ impl SandboxedToolExecutor {
             memory,
             search,
             embedding: None,
+            mcp: None,
         }
     }
 
@@ -136,20 +141,72 @@ impl SandboxedToolExecutor {
             memory,
             search,
             embedding,
+            mcp: None,
         }
     }
 
-    /// Creates a per-`SlowWorker`-execution wrapper enforcing max 1 `schedule_reminder` per turn
-    /// and gating `schedule_reminder` exposure on explicit reminder intent or `Trusted+`.
+    pub fn with_all_seams(
+        firewall: ScopeFirewall,
+        memory: Arc<ScopedMemoryStore>,
+        search: Option<Arc<dyn SearchSeam>>,
+        embedding: Option<Arc<dyn EmbeddingSeam>>,
+        mcp: Option<Arc<McpGateway>>,
+    ) -> Self {
+        Self {
+            firewall,
+            memory,
+            search,
+            embedding,
+            mcp,
+        }
+    }
+
+    /// Creates a per-`SlowWorker`-execution wrapper enforcing max 1 `schedule_reminder` per turn,
+    /// scope + complexity binding for two-tier progressive MCP tools, and pessimistic side-effect
+    /// receipt tracking so mid-loop model failover never duplicates mutating calls.
     pub fn scoped_for_task(
         self: &Arc<Self>,
         allow_reminder_for_member: bool,
     ) -> Arc<dyn ToolExecutor> {
+        let fallback_scope = ActiveScope::group("local-sim", "default").expect("static safe scope");
+        self.scoped_for_task_ctx(
+            allow_reminder_for_member,
+            fallback_scope,
+            TaskComplexity::DeepPlan,
+        )
+    }
+
+    pub fn scoped_for_task_ctx(
+        self: &Arc<Self>,
+        allow_reminder_for_member: bool,
+        active_scope: ActiveScope,
+        complexity: TaskComplexity,
+    ) -> Arc<dyn ToolExecutor> {
+        self.scoped_for_task_ctx_with_packs(
+            allow_reminder_for_member,
+            active_scope,
+            complexity,
+            Vec::new(),
+        )
+    }
+
+    pub fn scoped_for_task_ctx_with_packs(
+        self: &Arc<Self>,
+        allow_reminder_for_member: bool,
+        active_scope: ActiveScope,
+        complexity: TaskComplexity,
+        mounted_knowledge_packs: Vec<String>,
+    ) -> Arc<dyn ToolExecutor> {
         Arc::new(TaskScopedToolExecutor {
             inner: Arc::clone(self),
             allow_reminder_for_member,
+            active_scope,
+            complexity,
+            mounted_knowledge_packs,
             reminders_used: AtomicUsize::new(0),
-            committed_reminder_receipt: std::sync::Mutex::new(None),
+            mutating_mcp_calls: AtomicUsize::new(0),
+            committed_side_effects: AtomicBool::new(false),
+            committed_receipts: std::sync::Mutex::new(Vec::new()),
         })
     }
 
@@ -282,6 +339,18 @@ impl SandboxedToolExecutor {
         ctx: &ToolCallContext,
         cancel: CancellationToken,
     ) -> Result<String, String> {
+        self.execute_inner_with_packs(tool_name, arguments, ctx, &[], cancel)
+            .await
+    }
+
+    async fn execute_inner_with_packs(
+        &self,
+        tool_name: &str,
+        arguments: serde_json::Value,
+        ctx: &ToolCallContext,
+        mounted_knowledge_packs: &[String],
+        cancel: CancellationToken,
+    ) -> Result<String, String> {
         if ctx.effective_tier < TrustTier::Member {
             return Err("insufficient trust tier for tool execution".to_string());
         }
@@ -330,12 +399,48 @@ impl SandboxedToolExecutor {
                     exclude_events_from_seq: None,
                     exclude_event_seqs: Vec::new(),
                     exclude_event_ids: exclude_ids,
+                    mounted_knowledge_packs: mounted_knowledge_packs.to_vec(),
                 };
-                let recall_query = RecallQuery {
+                let mut recall_query = RecallQuery {
                     primary_text: query.clone(),
                     reference_ts: Some(now_ms()),
                     ..Default::default()
                 };
+                // Expand third-person nickname/alias references inside this scope so SlowWorker
+                // finds members and historical messages across nickname changes.
+                {
+                    let mem_alias = Arc::clone(&self.memory);
+                    let scope_alias = ctx.active_scope.clone();
+                    let q_alias = query.clone();
+                    if let Ok(Ok(expanded_names)) = tokio::task::spawn_blocking(move || {
+                        let mentioned = mem_alias.resolve_mentioned_actors_by_alias(
+                            &scope_alias,
+                            &q_alias,
+                            &[],
+                            3,
+                        )?;
+                        let ids: Vec<String> = mentioned.into_iter().map(|(id, _)| id).collect();
+                        if ids.is_empty() {
+                            return Ok::<Vec<String>, crate::memory::store::MemoryError>(Vec::new());
+                        }
+                        let map = mem_alias.load_actor_aliases(&scope_alias, &ids)?;
+                        let mut out = Vec::new();
+                        for aid in &ids {
+                            if let Some(aliases) = map.get(aid) {
+                                for a in aliases {
+                                    if !out.iter().any(|x| x == a) {
+                                        out.push(a.clone());
+                                    }
+                                }
+                            }
+                        }
+                        Ok(out)
+                    })
+                    .await
+                    {
+                        recall_query.speaker_names = expanded_names;
+                    }
+                }
                 // Optional Stage B query embedding (strictly outside SQLite lock; fail-soft to pure FTS5)
                 let dense = if let Some(emb) = self.embedding.as_ref() {
                     let q_clip: String = query.chars().take(300).collect();
@@ -389,10 +494,15 @@ impl SandboxedToolExecutor {
                 }
                 for t in res.transcript_excerpts {
                     let (text, _) = truncate_plain_chars(&t.text, MAX_RECALL_LINE_CHARS);
+                    let speaker = if !t.actor_id.is_empty() && t.actor_id != t.actor_name {
+                        format!("{}(@{})", t.actor_name, t.actor_id)
+                    } else {
+                        t.actor_name.clone()
+                    };
                     lines.push(format!(
                         "- [ev:{}] {}: {}",
                         t.seq,
-                        escape_xml_text(&t.actor_name),
+                        escape_xml_text(&speaker),
                         escape_xml_text(&text)
                     ));
                 }
@@ -474,15 +584,21 @@ impl ToolExecutor for SandboxedToolExecutor {
     }
 }
 
-/// Per-`SlowWorker`-execution wrapper enforcing reminder-intent gating, max 1 reminder per task run
-/// (prevents indirect prompt injection from web pages spamming reminders or locking out scope quota),
-/// and committed side-effect receipts so mid-loop model failover never creates duplicate reminders
-/// or lies that a committed reminder failed.
+/// Per-`SlowWorker`-execution wrapper enforcing:
+/// - Reminder-intent gating & max 1 `schedule_reminder` per turn;
+/// - Scope + complexity binding for two-tier progressive MCP disclosure (`hot` <= 6 + `mcp_discover`/`mcp_invoke`);
+/// - Pessimistic side-effect fence & committed receipts (`MAX_MUTATING_MCP_CALLS_PER_TASK = 2`) so
+///   mid-loop model failover never replays mutating tools and users are notified instead of ghosted.
 struct TaskScopedToolExecutor {
     inner: Arc<SandboxedToolExecutor>,
     allow_reminder_for_member: bool,
+    active_scope: ActiveScope,
+    complexity: TaskComplexity,
+    mounted_knowledge_packs: Vec<String>,
     reminders_used: AtomicUsize,
-    committed_reminder_receipt: std::sync::Mutex<Option<String>>,
+    mutating_mcp_calls: AtomicUsize,
+    committed_side_effects: AtomicBool,
+    committed_receipts: std::sync::Mutex<Vec<String>>,
 }
 
 #[async_trait]
@@ -490,15 +606,52 @@ impl ToolExecutor for TaskScopedToolExecutor {
     fn definitions(&self, effective_tier: TrustTier) -> Vec<ToolSpec> {
         let include_reminder =
             self.allow_reminder_for_member || effective_tier >= TrustTier::Trusted;
-        self.inner
-            .definitions_inner(effective_tier, include_reminder)
+        let mut specs = self
+            .inner
+            .definitions_inner(effective_tier, include_reminder);
+        if effective_tier >= TrustTier::Member
+            && let Some(mcp) = self.inner.mcp.as_ref()
+        {
+            specs.extend(mcp.hot_tool_specs(&self.active_scope, effective_tier, self.complexity));
+            if mcp.has_catalog_tools_for(&self.active_scope, effective_tier, self.complexity) {
+                specs.push(ToolSpec {
+                    name: "mcp_discover".to_string(),
+                    description: "Search authorized external MCP tools available in this chat scope by capability or keyword.".to_string(),
+                    parameters_schema: serde_json::json!({
+                        "type": "object",
+                        "properties": {
+                            "query": { "type": "string", "description": "Short keywords describing the external tool capability needed" },
+                            "limit": { "type": "integer", "minimum": 1, "maximum": 5 }
+                        },
+                        "required": ["query"]
+                    }),
+                });
+                specs.push(ToolSpec {
+                    name: "mcp_invoke".to_string(),
+                    description: "Invoke an authorized external MCP tool discovered via `mcp_discover` by its exact `tool_id`.".to_string(),
+                    parameters_schema: serde_json::json!({
+                        "type": "object",
+                        "properties": {
+                            "tool_id": { "type": "string", "description": "Exact canonical tool_id returned by mcp_discover" },
+                            "arguments": { "type": "object", "description": "JSON arguments matching the discovered tool schema" }
+                        },
+                        "required": ["tool_id", "arguments"]
+                    }),
+                });
+            }
+        }
+        specs
     }
 
     fn has_committed_side_effects(&self) -> bool {
-        self.committed_reminder_receipt
+        self.committed_side_effects.load(Ordering::SeqCst)
+    }
+
+    fn committed_receipts(&self) -> Vec<String> {
+        self.committed_receipts
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .is_some()
+            .clone()
     }
 
     async fn execute(
@@ -508,6 +661,9 @@ impl ToolExecutor for TaskScopedToolExecutor {
         ctx: &ToolCallContext,
         cancel: CancellationToken,
     ) -> Result<String, String> {
+        if ctx.effective_tier < TrustTier::Member {
+            return Err("insufficient trust tier for tool execution".to_string());
+        }
         if tool_name == "schedule_reminder" {
             let allowed =
                 self.allow_reminder_for_member || ctx.effective_tier >= TrustTier::Trusted;
@@ -528,20 +684,140 @@ impl ToolExecutor for TaskScopedToolExecutor {
                 .await;
             match &res {
                 Ok(receipt) => {
-                    *self
-                        .committed_reminder_receipt
+                    self.committed_side_effects.store(true, Ordering::SeqCst);
+                    self.committed_receipts
                         .lock()
-                        .unwrap_or_else(|e| e.into_inner()) = Some(receipt.clone());
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(receipt.clone());
                 }
                 Err(_) => {
-                    // Refund slot on validation/policy error so the model can correct bad arguments in-turn
                     self.reminders_used.fetch_sub(1, Ordering::SeqCst);
                 }
             }
             return res;
         }
+
+        if tool_name == "mcp_discover" {
+            let Some(mcp) = self.inner.mcp.as_ref() else {
+                return Err("MCP gateway is not configured".to_string());
+            };
+            let query = arguments["query"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "missing non-empty parameter `query`".to_string())?;
+            let limit = arguments["limit"].as_u64().unwrap_or(5).clamp(1, 5) as usize;
+            return mcp
+                .discover_tools(
+                    query,
+                    &ctx.active_scope,
+                    ctx.effective_tier,
+                    self.complexity,
+                    limit,
+                    cancel,
+                )
+                .await;
+        }
+
+        if tool_name == "mcp_invoke" || tool_name.starts_with("mcp__") {
+            let Some(mcp) = self.inner.mcp.as_ref() else {
+                return Err("MCP gateway is not configured".to_string());
+            };
+            let (canonical_id, call_args) = if tool_name == "mcp_invoke" {
+                let tid = arguments["tool_id"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| "missing non-empty parameter `tool_id`".to_string())?
+                    .to_string();
+                let args = arguments
+                    .get("arguments")
+                    .cloned()
+                    .unwrap_or_else(|| serde_json::json!({}));
+                if !args.is_object() {
+                    return Err("parameter `arguments` must be a JSON object".to_string());
+                }
+                (tid, args)
+            } else {
+                if !arguments.is_object() {
+                    return Err("MCP tool arguments must be a JSON object".to_string());
+                }
+                (tool_name.to_string(), arguments)
+            };
+
+            let entry = mcp.resolve_authorized_tool(
+                &canonical_id,
+                &ctx.active_scope,
+                ctx.effective_tier,
+                self.complexity,
+            )?;
+
+            // Validate arguments BEFORE tripping pessimistic side-effect fence so bad args can be retried cleanly
+            crate::skills::mcp::security::validate_arguments_against_schema(
+                &call_args,
+                &entry.input_schema,
+            )
+            .map_err(|e| format!("invalid arguments for `{}`: {e}", entry.canonical_id))?;
+
+            let mutating = entry.mutability.is_mutating();
+            if mutating {
+                let prev = self.mutating_mcp_calls.fetch_add(1, Ordering::SeqCst);
+                if prev >= MAX_MUTATING_MCP_CALLS_PER_TASK {
+                    self.mutating_mcp_calls.fetch_sub(1, Ordering::SeqCst);
+                    return Err(format!(
+                        "per-turn mutating MCP call limit ({MAX_MUTATING_MCP_CALLS_PER_TASK}) exceeded"
+                    ));
+                }
+            }
+
+            let receipt_slot = std::sync::atomic::AtomicUsize::new(usize::MAX);
+            let res = mcp
+                .invoke_tool_with_pre_rpc_hook(&entry, call_args, &ctx.active_scope, cancel, || {
+                    if mutating {
+                        // Pessimistic side-effect fence: flip ONLY right before wire RPC
+                        // (after SSRF, connect, semaphore, and rug-pull verification succeed)!
+                        self.committed_side_effects.store(true, Ordering::SeqCst);
+                        let mut receipts = self
+                            .committed_receipts
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        let idx = receipts.len();
+                        receipts.push(format!(
+                            "MCP `{}:{}` dispatched (side-effecting)",
+                            entry.server_id, entry.tool_name
+                        ));
+                        receipt_slot.store(idx, Ordering::SeqCst);
+                    }
+                })
+                .await;
+            let recorded_idx = receipt_slot.load(Ordering::SeqCst);
+            if mutating && recorded_idx == usize::MAX {
+                // Failed before RPC dispatch (SSRF/connect/semaphore/quarantine): release budget slot!
+                self.mutating_mcp_calls.fetch_sub(1, Ordering::SeqCst);
+            }
+            if res.is_ok() && recorded_idx != usize::MAX {
+                let mut receipts = self
+                    .committed_receipts
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if let Some(slot) = receipts.get_mut(recorded_idx) {
+                    *slot = format!(
+                        "MCP `{}:{}` executed successfully",
+                        entry.server_id, entry.tool_name
+                    );
+                }
+            }
+            return res;
+        }
+
         self.inner
-            .execute_inner(tool_name, arguments, ctx, cancel)
+            .execute_inner_with_packs(
+                tool_name,
+                arguments,
+                ctx,
+                &self.mounted_knowledge_packs,
+                cancel,
+            )
             .await
     }
 }

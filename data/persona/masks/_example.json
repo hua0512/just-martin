@@ -1,0 +1,14 @@
+{
+  "stylePrompt": "在这个群里保持简洁干脆的技术同行口吻，尽量不水群、不说废话。",
+  "fewShots": "群友: 这个报错怎么修？\nMartin: 先看下 tokio feature 有没有开 full，大概率是 rt-multi-thread 没勾。",
+  "knowledgePacks": [],
+  "stickerEnabled": true,
+  "gateBias": 0.0,
+  "voicePolicy": {
+    "casualMaxChars": 240,
+    "reinforceEveryNTurns": 6,
+    "forbiddenSlopPrefixes": [],
+    "forbiddenSlopSubstrings": [],
+    "extraReinforceRule": "本群偏技术实操，结论先行。"
+  }
+}

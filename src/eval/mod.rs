@@ -1,5 +1,7 @@
 pub mod gate;
+pub mod mcp;
 pub mod retrieval;
+pub mod sticker;
 
 use crate::cognition::SocialEngine;
 use crate::core::seams::{

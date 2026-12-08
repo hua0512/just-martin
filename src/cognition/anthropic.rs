@@ -459,14 +459,18 @@ impl LlmSeam for AnthropicCompatibleLlm {
                     "tool_use" => {
                         let id = blk.id.unwrap_or_else(|| format!("tu-{step}"));
                         let name = blk.name.unwrap_or_default();
-                        let args = blk.input.unwrap_or(serde_json::json!({}));
+                        let valid_input = matches!(blk.input, Some(serde_json::Value::Object(_)));
+                        let echo_args = match blk.input {
+                            Some(v) if v.is_object() => v,
+                            _ => serde_json::json!({}),
+                        };
                         assistant_blocks.push(serde_json::json!({
                             "type": "tool_use",
                             "id": id,
                             "name": name,
-                            "input": args,
+                            "input": echo_args,
                         }));
-                        tool_calls.push((id, name, args));
+                        tool_calls.push((id, name, echo_args, valid_input));
                     }
                     _ => {}
                 }
@@ -493,29 +497,39 @@ impl LlmSeam for AnthropicCompatibleLlm {
             }));
 
             let mut result_blocks = Vec::new();
-            for (call_id, name, args) in tool_calls {
+            for (call_id, name, args, valid_input) in tool_calls {
                 tools_called.push(name.clone());
-                let (content, is_error) = match input
-                    .executor
-                    .execute(&name, args, &ctx, input.cancel.clone())
-                    .await
-                {
-                    Ok(ok_str) => (
+                let (content, is_error) = if !valid_input {
+                    (
                         format!(
-                            "<tool_result name=\"{}\">\n{}\n</tool_result>",
-                            escape_xml_text(&name),
-                            ok_str
-                        ),
-                        false,
-                    ),
-                    Err(err_str) => (
-                        format!(
-                            "<tool_error name=\"{}\">{}</tool_error>",
-                            escape_xml_text(&name),
-                            escape_xml_text(&err_str)
+                            "<tool_error name=\"{}\">malformed or null tool_use input (expected JSON object)</tool_error>",
+                            escape_xml_text(&name)
                         ),
                         true,
-                    ),
+                    )
+                } else {
+                    match input
+                        .executor
+                        .execute(&name, args, &ctx, input.cancel.clone())
+                        .await
+                    {
+                        Ok(ok_str) => (
+                            format!(
+                                "<tool_result name=\"{}\">\n{}\n</tool_result>",
+                                escape_xml_text(&name),
+                                ok_str
+                            ),
+                            false,
+                        ),
+                        Err(err_str) => (
+                            format!(
+                                "<tool_error name=\"{}\">{}</tool_error>",
+                                escape_xml_text(&name),
+                                escape_xml_text(&err_str)
+                            ),
+                            true,
+                        ),
+                    }
                 };
                 result_blocks.push(serde_json::json!({
                     "type": "tool_result",

@@ -515,6 +515,7 @@ pub async fn run_retrieval_eval()
         exclude_events_from_seq: Some(seq_current_turn),
         exclude_event_seqs: Vec::new(),
         exclude_event_ids: vec!["e-cur".to_string()],
+        mounted_knowledge_packs: Vec::new(),
     };
 
     struct EvalCase {

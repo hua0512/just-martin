@@ -14,9 +14,11 @@ use crate::skills::asr::OpenAiAudioTranscribeAsr;
 use crate::skills::web_read::{
     MAX_AUDIO_BYTES, MAX_IMAGE_BYTES, SttConfig, decode_base64, encode_base64, sniff_image_mime,
 };
+use crate::stickers::hash::read_confined_sticker_bytes;
 use async_trait::async_trait;
 use futures_util::StreamExt;
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::{Semaphore, mpsc};
@@ -44,6 +46,7 @@ pub struct OneBotV11Config {
     pub default_group_member_tier: TrustTier,
     pub stt: Option<SttConfig>,
     pub asr: Option<Arc<dyn AsrSeam>>,
+    pub stickers_root: PathBuf,
 }
 
 impl std::fmt::Debug for OneBotV11Config {
@@ -70,6 +73,7 @@ impl OneBotV11Config {
             default_group_member_tier: TrustTier::Member,
             stt: None,
             asr: None,
+            stickers_root: PathBuf::from("data/stickers"),
         }
     }
 
@@ -533,8 +537,19 @@ impl OneBotV11Adapter {
                                 if json["post_type"].as_str() == Some("meta_event") {
                                     continue;
                                 }
+                                let secondary_alias = extract_onebot_secondary_alias(&json);
                                 match self.parse_inbound(json) {
                                     Ok(ev) => {
+                                        if ev.kind == InboundEventKind::Message
+                                            && let Some(alias) = secondary_alias
+                                        {
+                                            handle.record_actor_alias(
+                                                ev.scope.clone(),
+                                                ev.actor_id.clone(),
+                                                alias,
+                                                ev.ts.saturating_sub(1),
+                                            );
+                                        }
                                         // Non-message events (`Recall`, `Edit`, `Poke`, `Reaction`) and
                                         // plain text messages bypass hydration and ingest at 0ms!
                                         if ev.kind != InboundEventKind::Message
@@ -698,27 +713,55 @@ impl AdapterSeam for OneBotV11Adapter {
             OutboundAction::Sticker {
                 scope,
                 channel_id,
+                sticker_scope,
                 file_path,
                 ..
             } => {
-                if !scope.is_group() {
+                if !sticker_scope.starts_with("pack/") && sticker_scope != scope.to_key() {
                     return Err(SeamError::Adapter(
-                        "stickers are restricted to group scopes".to_string(),
+                        "sticker scope isolation violation".to_string(),
                     ));
                 }
+                if !scope.is_group() && !sticker_scope.starts_with("pack/") {
+                    return Err(SeamError::Adapter(
+                        "group stickers are restricted to group scopes".to_string(),
+                    ));
+                }
+                let fp_owned = PathBuf::from(&file_path);
+                let root_owned = self.cfg.stickers_root.clone();
+                let (bytes, _mime) = tokio::task::spawn_blocking(move || {
+                    read_confined_sticker_bytes(&fp_owned, &root_owned, MAX_IMAGE_BYTES)
+                })
+                .await
+                .map_err(|e| SeamError::Adapter(format!("sticker read join error: {e}")))?
+                .map_err(SeamError::Adapter)?;
+                let b64_uri = format!("base64://{}", encode_base64(&bytes));
                 let segments = vec![serde_json::json!({
                     "type": "image",
-                    "data": { "file": file_path }
+                    "data": {
+                        "file": b64_uri,
+                        "sub_type": 1,
+                        "summary": "[动画表情]",
+                    }
                 })];
-                let resp = self
-                    .call_action(
+                let (action, params) = if scope.is_group() {
+                    (
                         "send_group_msg",
                         serde_json::json!({
                             "group_id": parse_qq_id(&channel_id),
                             "message": segments,
                         }),
                     )
-                    .await?;
+                } else {
+                    (
+                        "send_private_msg",
+                        serde_json::json!({
+                            "user_id": parse_qq_id(&channel_id),
+                            "message": segments,
+                        }),
+                    )
+                };
+                let resp = self.call_action(action, params).await?;
                 let msg_id = resp["data"]["message_id"]
                     .as_i64()
                     .map(|i| i.to_string())
@@ -811,6 +854,53 @@ impl AdapterSeam for OneBotV11Adapter {
                     .or_else(|| json_id_to_string(&raw["operator_id"]))
                     .unwrap_or_else(|| "unknown".to_string());
                 match notice_type {
+                    "group_msg_emoji_like" => {
+                        if !self.cfg.self_id.is_empty() && user_id == self.cfg.self_id {
+                            return Err(SeamError::Adapter(
+                                "ignoring self group_msg_emoji_like".to_string(),
+                            ));
+                        }
+                        if raw["is_add"].as_bool() == Some(false) {
+                            return Err(SeamError::Adapter(
+                                "ignoring group_msg_emoji_like removal".to_string(),
+                            ));
+                        }
+                        let gid = json_id_to_string(&raw["group_id"])
+                            .ok_or_else(|| SeamError::Adapter("missing group_id".to_string()))?;
+                        let target_id = json_id_to_string(&raw["message_id"])
+                            .ok_or_else(|| SeamError::Adapter("missing message_id".to_string()))?;
+                        let emoji_id = raw["likes"].as_array().and_then(|arr| {
+                            arr.iter()
+                                .find(|l| l["count"].as_i64().unwrap_or(1) > 0)
+                                .and_then(|l| json_id_to_string(&l["emoji_id"]))
+                        });
+                        if emoji_id.is_none() {
+                            return Err(SeamError::Adapter(
+                                "ignoring zero-count group_msg_emoji_like".to_string(),
+                            ));
+                        }
+                        Ok(InboundEvent {
+                            event_id: format!("qq-react-{target_id}-{user_id}-{ts}"),
+                            seq: None,
+                            ts,
+                            platform: "qq".to_string(),
+                            scope: ActiveScope::group("qq", &gid)
+                                .map_err(|e| SeamError::Adapter(e.to_string()))?,
+                            channel_id: gid,
+                            actor_id: user_id.clone(),
+                            actor_name: user_id,
+                            trust_tier: self.cfg.default_group_member_tier,
+                            kind: InboundEventKind::Reaction,
+                            text: emoji_id,
+                            reply_to_event_id: None,
+                            target_event_id: Some(target_id),
+                            mentions_bot: false,
+                            attachments: vec![],
+                            reply_context: None,
+                            forward_context: None,
+                            media_group_id: None,
+                        })
+                    }
                     "group_recall" => {
                         let gid = json_id_to_string(&raw["group_id"])
                             .ok_or_else(|| SeamError::Adapter("missing group_id".to_string()))?;
@@ -1548,6 +1638,22 @@ fn json_u64(v: &serde_json::Value) -> Option<u64> {
         .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
 }
 
+/// Extracts the QQ account's underlying `sender.nickname` whenever a group card (`sender.card`)
+/// overrides `actor_name`, so both the group card and account nickname bind to the same `actor_id`.
+pub fn extract_onebot_secondary_alias(raw: &serde_json::Value) -> Option<String> {
+    if raw["post_type"].as_str() != Some("message") {
+        return None;
+    }
+    let sender = &raw["sender"];
+    let card = sender["card"].as_str().map(str::trim).unwrap_or("");
+    let nickname = sender["nickname"].as_str().map(str::trim).unwrap_or("");
+    if !card.is_empty() && !nickname.is_empty() && !card.eq_ignore_ascii_case(nickname) {
+        Some(nickname.to_string())
+    } else {
+        None
+    }
+}
+
 fn json_id_to_string(v: &serde_json::Value) -> Option<String> {
     v.as_i64()
         .map(|i| i.to_string())
@@ -1945,5 +2051,58 @@ mod tests {
         assert!(contains_at_alias("嘿@马丁帮我", "马丁"));
         assert!(!contains_at_alias("contact a@martin.io please", "martin"));
         assert!(!contains_at_alias("@martinez hello", "martin"));
+
+        // NapCat / Lagrange `group_msg_emoji_like` notice parses into `InboundEventKind::Reaction`
+        let like_raw = serde_json::json!({
+            "post_type": "notice",
+            "notice_type": "group_msg_emoji_like",
+            "time": 1_700_000_300,
+            "group_id": 88888,
+            "user_id": 10001,
+            "message_id": 3001,
+            "likes": [{ "emoji_id": "128514", "count": 1 }]
+        });
+        let like_ev = adapter.parse_inbound(like_raw).unwrap();
+        assert_eq!(like_ev.kind, InboundEventKind::Reaction);
+        assert_eq!(like_ev.target_event_id.as_deref(), Some("3001"));
+        assert_eq!(like_ev.text.as_deref(), Some("128514"));
+
+        // Self-reactions and `is_add: false` unlikes MUST be rejected!
+        let unlike_raw = serde_json::json!({
+            "post_type": "notice",
+            "notice_type": "group_msg_emoji_like",
+            "time": 1_700_000_301,
+            "group_id": 88888,
+            "user_id": 10001,
+            "message_id": 3001,
+            "is_add": false,
+            "likes": [{ "emoji_id": "128514", "count": 1 }]
+        });
+        assert!(adapter.parse_inbound(unlike_raw).is_err());
+        let self_like_raw = serde_json::json!({
+            "post_type": "notice",
+            "notice_type": "group_msg_emoji_like",
+            "time": 1_700_000_302,
+            "group_id": 88888,
+            "user_id": 99999,
+            "message_id": 3001,
+            "likes": [{ "emoji_id": "128514", "count": 1 }]
+        });
+        assert!(adapter.parse_inbound(self_like_raw).is_err());
+
+        // Secondary alias extraction captures QQ `sender.nickname` whenever `sender.card` overrides it
+        let with_card = serde_json::json!({
+            "post_type": "message",
+            "sender": { "card": "群里叫阿强", "nickname": "原昵称老王" }
+        });
+        assert_eq!(
+            extract_onebot_secondary_alias(&with_card).as_deref(),
+            Some("原昵称老王")
+        );
+        let same_card = serde_json::json!({
+            "post_type": "message",
+            "sender": { "card": "老王", "nickname": "老王" }
+        });
+        assert!(extract_onebot_secondary_alias(&same_card).is_none());
     }
 }

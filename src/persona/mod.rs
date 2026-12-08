@@ -1,9 +1,11 @@
 use crate::core::types::{ActiveScope, RoomTempoTag};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::SystemTime;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PersonaSurface {
@@ -237,15 +239,110 @@ impl DriftReport {
 #[derive(Debug, Clone)]
 pub struct OutboundAuditResult {
     pub text: Option<String>,
+    /// Sanitized semantic sticker intent extracted from `<sticker vibe="..."/>` (casual turns only,
+    /// NEVER populated when `preserve_markdown == true` or `RoomTempoTag::Somber`).
+    pub sticker_vibe: Option<String>,
     pub blocked_reason: Option<OutboundBlockReason>,
     pub drift: DriftReport,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScopeVoicePolicyOverride {
+    #[serde(default)]
+    pub casual_max_chars: Option<usize>,
+    #[serde(default)]
+    pub reinforce_every_n_turns: Option<u32>,
+    #[serde(default)]
+    pub forbidden_slop_prefixes: Vec<String>,
+    #[serde(default)]
+    pub forbidden_slop_substrings: Vec<String>,
+    #[serde(default)]
+    pub extra_reinforce_rule: Option<String>,
+}
+
+fn deserialize_extends<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum OneOrMany {
+        One(String),
+        Many(Vec<String>),
+    }
+    Ok(match Option::<OneOrMany>::deserialize(deserializer)? {
+        None => Vec::new(),
+        Some(OneOrMany::One(s)) => vec![s],
+        Some(OneOrMany::Many(v)) => v,
+    })
+}
+
+/// Validates a reusable mask preset name under `data/persona/masks/presets/<name>.json`.
+pub fn is_safe_preset_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 48
+        && !name.starts_with('_')
+        && !name.starts_with('.')
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScopeMaskConfig {
+    /// Optional preset name or ordered list of presets (`data/persona/masks/presets/<name>.json`)
+    /// inherited before this scope's own overrides (supports nested inheritance up to depth 3).
+    #[serde(default, deserialize_with = "deserialize_extends")]
+    pub extends: Vec<String>,
+    #[serde(default)]
+    pub style_prompt: Option<String>,
+    #[serde(default)]
+    pub few_shots: Option<String>,
+    #[serde(default)]
+    pub knowledge_packs: Vec<String>,
+    #[serde(default)]
+    pub voice_policy: Option<ScopeVoicePolicyOverride>,
+    #[serde(default)]
+    pub sticker_enabled: Option<bool>,
+    #[serde(default)]
+    pub gate_bias: Option<f64>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ResolvedScopeMask {
+    /// Combined Zone 2 social mask text (inherited presets + `<stem>.md` + JSON `stylePrompt` + `fewShots`).
+    pub text: Option<String>,
+    /// Ordered preset inheritance chain resolved for this scope (base -> derived).
+    pub inherited_presets: Vec<String>,
+    /// Whether `<masks_dir>/<stem>.md` was present and non-empty.
+    pub has_scope_md: bool,
+    /// Whether `<masks_dir>/<stem>.json` was present and valid.
+    pub has_scope_json: bool,
+    /// Opt-in mounted shared read-only knowledge pack names (`data/knowledge/packs/<pack>/`).
+    pub knowledge_packs: Vec<String>,
+    /// Optional per-scope voice policy customizations (additive only; never weakens global security).
+    pub voice_policy: Option<ScopeVoicePolicyOverride>,
+    /// Optional per-scope sticker toggle (`Some(false)` disables stickers in this scope).
+    pub sticker_enabled: Option<bool>,
+    /// Optional per-scope Stage-1 gate bias strictly clamped to `[-1.5, 1.5]`.
+    pub gate_bias: Option<f64>,
+}
+
+#[derive(Debug, Clone)]
+struct CachedScopeMask {
+    /// All watched files (`<stem>.md`, `<stem>.json`, and every referenced preset's `.md`/`.json`).
+    watched_mtimes: Vec<(PathBuf, Option<SystemTime>)>,
+    resolved: ResolvedScopeMask,
 }
 
 /// Read-only compiled Persona Registry (`data/persona/`):
 /// - Physically isolated from `data/memory/` so Dreaming & chat tools can NEVER mutate core persona.
 /// - Pre-renders byte-for-byte deterministic Zone 1 static prefixes per surface (`GroupChat` / `DirectChat`)
 ///   with zero random shuffling (preserves 100% Prefix KV-Cache hit rate).
-/// - Preloads optional per-scope social masks (`masks/*.md`) into memory for O(1) zero-IO lookup.
+/// - Hot-reloads optional per-scope social masks (`masks/<stem>.md` + companion `masks/<stem>.json`)
+///   via `mtime` caching for Zone 2/Zone 4 injection without invalidating Zone 1 KV-cache.
 /// - Provides Depth-0 Tail A-Anchor (`reinforce.md` + targeted `[CORRECTIVE]`) for Zone 4,
 ///   and deterministic outbound leak/drift auditing.
 #[derive(Debug, Clone)]
@@ -255,7 +352,8 @@ pub struct PersonaRegistry {
     zone1_sha256_by_surface: HashMap<PersonaSurface, String>,
     reinforce_tail: String,
     soul_leak_needles: Vec<String>,
-    scope_masks: HashMap<String, String>,
+    masks_dir: Option<PathBuf>,
+    scope_masks: Arc<Mutex<HashMap<String, CachedScopeMask>>>,
 }
 
 impl PersonaRegistry {
@@ -305,43 +403,39 @@ impl PersonaRegistry {
             zone1_sha256_by_surface.insert(surface, sha);
         }
 
-        // Preload `masks/*.md` (ignoring template `_example.md`) for O(1) zero-IO lookup
-        let mut scope_masks = HashMap::new();
         let masks_dir = root.join("masks");
-        if masks_dir.is_dir()
-            && let Ok(entries) = fs::read_dir(&masks_dir)
-        {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.extension().and_then(|e| e.to_str()) != Some("md") {
-                    continue;
-                }
-                let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
-                    continue;
-                };
-                if stem.starts_with('_') {
-                    continue;
-                }
-                if let Ok(raw) = fs::read_to_string(&path) {
-                    let trimmed = raw.trim();
-                    if !trimmed.is_empty() {
-                        scope_masks.insert(
-                            stem.to_string(),
-                            truncate_chars(trimmed, manifest.budgets.max_mask_chars),
-                        );
-                    }
-                }
-            }
-        }
-
-        Ok(Self {
+        let reg = Self {
             manifest,
             zone1_by_surface,
             zone1_sha256_by_surface,
             reinforce_tail,
             soul_leak_needles,
-            scope_masks,
-        })
+            masks_dir: Some(masks_dir.clone()),
+            scope_masks: Arc::new(Mutex::new(HashMap::new())),
+        };
+        // Warm cache for any existing masks on boot (still hot-reloads on mtime change at runtime).
+        if masks_dir.is_dir()
+            && let Ok(entries) = fs::read_dir(&masks_dir)
+        {
+            let mut stems = HashSet::new();
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let ext = path.extension().and_then(|e| e.to_str());
+                if !matches!(ext, Some("md" | "json")) {
+                    continue;
+                }
+                if let Some(stem) = path.file_stem().and_then(|s| s.to_str())
+                    && !stem.starts_with('_')
+                {
+                    stems.insert(stem.to_string());
+                }
+            }
+            for stem in stems {
+                let _ = reg.load_scope_config_by_stem(&stem);
+            }
+        }
+
+        Ok(reg)
     }
 
     /// Loads `dir` if present, otherwise builds a clean neutral in-memory fallback from `fallback_text`.
@@ -377,7 +471,8 @@ impl PersonaRegistry {
             zone1_sha256_by_surface,
             reinforce_tail: "保持自然口语短句，去客服腔，无新证据不盲从道歉。".to_string(),
             soul_leak_needles,
-            scope_masks: HashMap::new(),
+            masks_dir: None,
+            scope_masks: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -399,11 +494,377 @@ impl PersonaRegistry {
             .unwrap_or("")
     }
 
-    /// O(1) lookup of an optional preloaded per-scope social mask (`data/persona/masks/<kind>__<platform>__<id>.md`)
-    /// for Zone 2 injection (never mutates Zone 1 prefix cache; zero disk IO on hot path).
-    pub fn load_scope_mask(&self, scope: &ActiveScope) -> Option<String> {
+    pub fn masks_dir(&self) -> Option<&Path> {
+        self.masks_dir.as_deref()
+    }
+
+    /// Lists all scope keys that currently have a `<stem>.md` or `<stem>.json` under `data/persona/masks/`.
+    pub fn list_configured_mask_scopes(&self) -> Vec<String> {
+        let Some(masks_dir) = &self.masks_dir else {
+            return Vec::new();
+        };
+        let mut keys = HashSet::new();
+        if let Ok(entries) = fs::read_dir(masks_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if !path.is_file() {
+                    continue;
+                }
+                let ext = path.extension().and_then(|e| e.to_str());
+                if !matches!(ext, Some("md" | "json")) {
+                    continue;
+                }
+                if let Some(stem) = path.file_stem().and_then(|s| s.to_str())
+                    && !stem.starts_with('_')
+                {
+                    keys.insert(stem.replace("__", "/"));
+                }
+            }
+        }
+        let mut sorted: Vec<String> = keys.into_iter().collect();
+        sorted.sort();
+        sorted
+    }
+
+    /// Hot-reloads optional per-scope social mask (`data/persona/masks/<kind>__<platform>__<id>.md`
+    /// and companion `.json`, including any `extends` preset chain under `masks/presets/`) using
+    /// `mtime` caching. Never mutates Zone 1 prefix KV-cache.
+    pub fn load_scope_config(&self, scope: &ActiveScope) -> ResolvedScopeMask {
         let stem = scope.to_key().replace('/', "__");
-        self.scope_masks.get(&stem).cloned()
+        self.load_scope_config_by_stem(&stem)
+    }
+
+    fn load_scope_config_by_stem(&self, stem: &str) -> ResolvedScopeMask {
+        if stem.is_empty()
+            || stem.starts_with('_')
+            || stem.contains("..")
+            || stem.contains('/')
+            || stem.contains('\\')
+        {
+            return ResolvedScopeMask::default();
+        }
+        let Some(masks_dir) = &self.masks_dir else {
+            return ResolvedScopeMask::default();
+        };
+
+        if let Ok(guard) = self.scope_masks.lock()
+            && let Some(cached) = guard.get(stem)
+            && !cached.watched_mtimes.is_empty()
+            && cached
+                .watched_mtimes
+                .iter()
+                .all(|(p, prev)| fs::metadata(p).ok().and_then(|m| m.modified().ok()) == *prev)
+        {
+            return cached.resolved.clone();
+        }
+
+        let md_path = masks_dir.join(format!("{stem}.md"));
+        let json_path = masks_dir.join(format!("{stem}.json"));
+        let (resolved, watched_mtimes) =
+            self.read_scope_config_from_disk(masks_dir, &md_path, &json_path);
+        if let Ok(mut guard) = self.scope_masks.lock() {
+            guard.insert(
+                stem.to_string(),
+                CachedScopeMask {
+                    watched_mtimes,
+                    resolved: resolved.clone(),
+                },
+            );
+        }
+        resolved
+    }
+
+    fn read_scope_config_from_disk(
+        &self,
+        masks_dir: &Path,
+        md_path: &Path,
+        json_path: &Path,
+    ) -> (ResolvedScopeMask, Vec<(PathBuf, Option<SystemTime>)>) {
+        let mut watched: Vec<(PathBuf, Option<SystemTime>)> = Vec::new();
+        let mut watch = |p: &Path| {
+            if !watched.iter().any(|(existing, _)| existing == p) {
+                let mt = fs::metadata(p).ok().and_then(|m| m.modified().ok());
+                watched.push((p.to_path_buf(), mt));
+            }
+        };
+        watch(md_path);
+        watch(json_path);
+
+        let Ok(canon_dir) = fs::canonicalize(masks_dir) else {
+            return (ResolvedScopeMask::default(), watched);
+        };
+        let read_confined = |p: &Path, expected_root: &Path| -> Option<String> {
+            let canon = fs::canonicalize(p).ok()?;
+            if !canon.starts_with(expected_root) || !canon.is_file() {
+                tracing::warn!(
+                    path = %p.display(),
+                    "scope mask file escaped masks directory confinement; skipping"
+                );
+                return None;
+            }
+            fs::read_to_string(&canon).ok()
+        };
+
+        let scope_md = read_confined(md_path, &canon_dir)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        let scope_json_opt: Option<ScopeMaskConfig> = read_confined(json_path, &canon_dir)
+            .and_then(|raw| match serde_json::from_str::<ScopeMaskConfig>(&raw) {
+                Ok(cfg) => Some(cfg),
+                Err(e) => {
+                    tracing::warn!(
+                        path = %json_path.display(),
+                        error = %e,
+                        "invalid scope mask companion JSON; ignoring JSON overrides"
+                    );
+                    None
+                }
+            });
+        let has_scope_md = scope_md.is_some();
+        let has_scope_json = scope_json_opt.is_some();
+        let scope_cfg = scope_json_opt.unwrap_or_default();
+
+        // Resolve optional `extends` preset chain (`masks/presets/<preset>.json` + `.md`)
+        // with cycle detection, diamond dedup, and depth cap (<= 3).
+        let presets_dir = masks_dir.join("presets");
+        let canon_presets_dir = fs::canonicalize(&presets_dir)
+            .ok()
+            .filter(|p| p.starts_with(&canon_dir) && p.is_dir());
+        let mut inherited_presets: Vec<String> = Vec::new();
+        let mut layers: Vec<(Option<String>, ScopeMaskConfig)> = Vec::new();
+        let mut visiting: HashSet<String> = HashSet::new();
+        let mut loaded: HashSet<String> = HashSet::new();
+
+        #[allow(clippy::too_many_arguments)]
+        fn load_presets_recursive(
+            preset_names: &[String],
+            depth: usize,
+            presets_dir: &Path,
+            canon_presets_dir: Option<&Path>,
+            watched: &mut Vec<(PathBuf, Option<SystemTime>)>,
+            visiting: &mut HashSet<String>,
+            loaded: &mut HashSet<String>,
+            inherited_presets: &mut Vec<String>,
+            layers: &mut Vec<(Option<String>, ScopeMaskConfig)>,
+        ) {
+            const MAX_PRESET_DEPTH: usize = 3;
+            if depth >= MAX_PRESET_DEPTH {
+                return;
+            }
+            for raw_name in preset_names {
+                let name = raw_name.trim();
+                if !is_safe_preset_name(name) || loaded.contains(name) {
+                    continue;
+                }
+                if !visiting.insert(name.to_string()) {
+                    tracing::warn!(preset = %name, "cyclic mask preset inheritance detected; skipping");
+                    continue;
+                }
+                let p_md = presets_dir.join(format!("{name}.md"));
+                let p_json = presets_dir.join(format!("{name}.json"));
+                for p in [&p_md, &p_json] {
+                    if !watched.iter().any(|(existing, _)| existing == p) {
+                        let mt = fs::metadata(p).ok().and_then(|m| m.modified().ok());
+                        watched.push((p.clone(), mt));
+                    }
+                }
+                if let Some(canon_root) = canon_presets_dir {
+                    let read_preset = |p: &Path| -> Option<String> {
+                        let c = fs::canonicalize(p).ok()?;
+                        if !c.starts_with(canon_root) || !c.is_file() {
+                            return None;
+                        }
+                        fs::read_to_string(&c).ok()
+                    };
+                    let md = read_preset(&p_md)
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty());
+                    let cfg_opt: Option<ScopeMaskConfig> = read_preset(&p_json).and_then(|raw| {
+                        match serde_json::from_str::<ScopeMaskConfig>(&raw) {
+                            Ok(cfg) => Some(cfg),
+                            Err(e) => {
+                                tracing::warn!(
+                                    preset = %name,
+                                    error = %e,
+                                    "invalid mask preset JSON; ignoring preset"
+                                );
+                                None
+                            }
+                        }
+                    });
+                    if md.is_some() || cfg_opt.is_some() {
+                        let cfg = cfg_opt.unwrap_or_default();
+                        if !cfg.extends.is_empty() {
+                            load_presets_recursive(
+                                &cfg.extends,
+                                depth + 1,
+                                presets_dir,
+                                Some(canon_root),
+                                watched,
+                                visiting,
+                                loaded,
+                                inherited_presets,
+                                layers,
+                            );
+                        }
+                        if loaded.insert(name.to_string()) {
+                            inherited_presets.push(name.to_string());
+                            layers.push((md, cfg));
+                        }
+                    }
+                }
+                visiting.remove(name);
+            }
+        }
+
+        if !scope_cfg.extends.is_empty() {
+            load_presets_recursive(
+                &scope_cfg.extends,
+                0,
+                &presets_dir,
+                canon_presets_dir.as_deref(),
+                &mut watched,
+                &mut visiting,
+                &mut loaded,
+                &mut inherited_presets,
+                &mut layers,
+            );
+        }
+        layers.push((scope_md, scope_cfg));
+
+        // Merge ordered layers (base presets -> scope own overrides)
+        let style_cap = self.manifest.budgets.max_mask_chars.max(200);
+        let total_cap = style_cap.saturating_mul(2).max(1_600);
+        let mut style_parts: Vec<String> = Vec::new();
+        let mut merged_few_shots: Option<String> = None;
+        let mut knowledge_packs: Vec<String> = Vec::new();
+        let mut seen_packs: HashSet<String> = HashSet::new();
+        let mut sticker_enabled: Option<bool> = None;
+        let mut gate_bias: Option<f64> = None;
+        let mut merged_vp: Option<ScopeVoicePolicyOverride> = None;
+
+        for (md_opt, cfg) in layers {
+            if let Some(md) = md_opt {
+                style_parts.push(truncate_chars(&md, style_cap));
+            }
+            if let Some(style) = cfg
+                .style_prompt
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                style_parts.push(truncate_chars(style, style_cap));
+            }
+            if let Some(fs_text) = cfg
+                .few_shots
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                merged_few_shots = Some(truncate_chars(fs_text, style_cap));
+            }
+            for pack in cfg.knowledge_packs {
+                let trimmed = pack.trim();
+                if crate::memory::v2_store::is_safe_knowledge_pack_name(trimmed)
+                    && seen_packs.insert(trimmed.to_string())
+                    && knowledge_packs.len() < 8
+                {
+                    knowledge_packs.push(trimmed.to_string());
+                }
+            }
+            if cfg.sticker_enabled.is_some() {
+                sticker_enabled = cfg.sticker_enabled;
+            }
+            if let Some(b) = cfg.gate_bias.filter(|b| b.is_finite()) {
+                gate_bias = Some(b.clamp(-1.5, 1.5));
+            }
+            if let Some(ov) = cfg.voice_policy {
+                let dst = merged_vp.get_or_insert_with(ScopeVoicePolicyOverride::default);
+                if ov.casual_max_chars.is_some() {
+                    dst.casual_max_chars = ov.casual_max_chars;
+                }
+                if ov.reinforce_every_n_turns.is_some() {
+                    dst.reinforce_every_n_turns = ov.reinforce_every_n_turns;
+                }
+                if let Some(rule) = ov
+                    .extra_reinforce_rule
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    dst.extra_reinforce_rule = Some(rule.to_string());
+                }
+                for p in ov.forbidden_slop_prefixes {
+                    let t = p.trim();
+                    if !t.is_empty() && !dst.forbidden_slop_prefixes.iter().any(|x| x == t) {
+                        dst.forbidden_slop_prefixes.push(t.to_string());
+                    }
+                }
+                for s in ov.forbidden_slop_substrings {
+                    let t = s.trim();
+                    if !t.is_empty() && !dst.forbidden_slop_substrings.iter().any(|x| x == t) {
+                        dst.forbidden_slop_substrings.push(t.to_string());
+                    }
+                }
+            }
+        }
+
+        if let Some(fs_text) = merged_few_shots {
+            style_parts.push(format!("#### Few-Shot Examples\n{fs_text}"));
+        }
+        let text = if style_parts.is_empty() {
+            None
+        } else {
+            Some(truncate_chars(&style_parts.join("\n\n"), total_cap))
+        };
+
+        (
+            ResolvedScopeMask {
+                text,
+                inherited_presets,
+                has_scope_md,
+                has_scope_json,
+                knowledge_packs,
+                voice_policy: merged_vp,
+                sticker_enabled,
+                gate_bias,
+            },
+            watched,
+        )
+    }
+
+    /// Hot-reloaded lookup of an optional per-scope social mask text for Zone 2 injection.
+    pub fn load_scope_mask(&self, scope: &ActiveScope) -> Option<String> {
+        self.load_scope_config(scope).text
+    }
+
+    /// Computes effective per-scope `VoicePolicy` by layering optional companion JSON overrides
+    /// on top of global `persona.json`. Global security invariants (`strip_thought_tags`,
+    /// `soul_leak_ngram_chars`, `forbidden_ooc_phrases`) are NEVER weakened.
+    pub fn effective_voice_policy(&self, scope: &ActiveScope) -> VoicePolicy {
+        let mut policy = self.manifest.voice_policy.clone();
+        if let Some(ov) = self.load_scope_config(scope).voice_policy {
+            if let Some(max_c) = ov.casual_max_chars {
+                policy.casual_max_chars = max_c.clamp(60, 1_200);
+            }
+            if let Some(n) = ov.reinforce_every_n_turns {
+                policy.reinforce_every_n_turns = n.clamp(1, 30);
+            }
+            for p in ov.forbidden_slop_prefixes {
+                let t = p.trim();
+                if !t.is_empty() && !policy.forbidden_slop_prefixes.iter().any(|x| x == t) {
+                    policy.forbidden_slop_prefixes.push(t.to_string());
+                }
+            }
+            for s in ov.forbidden_slop_substrings {
+                let t = s.trim();
+                if !t.is_empty() && !policy.forbidden_slop_substrings.iter().any(|x| x == t) {
+                    policy.forbidden_slop_substrings.push(t.to_string());
+                }
+            }
+        }
+        policy
     }
 
     /// Builds the Depth-0 Tail A-Anchor for Zone 4 (post-history, zero KV-cache invalidation):
@@ -414,11 +875,59 @@ impl PersonaRegistry {
         scope_turn_count: u32,
         corrective_hint: Option<&str>,
     ) -> Option<String> {
-        let interval = self.manifest.voice_policy.reinforce_every_n_turns.max(1);
+        self.build_zone4_tail_anchor(
+            self.manifest.voice_policy.reinforce_every_n_turns,
+            None,
+            scope_turn_count,
+            corrective_hint,
+        )
+    }
+
+    /// Scope-aware Depth-0 Tail A-Anchor incorporating per-scope `reinforceEveryNTurns` and
+    /// `extraReinforceRule` from hot-reloaded `masks/<scope>.json`.
+    pub fn zone4_tail_anchor_for_scope(
+        &self,
+        scope: &ActiveScope,
+        scope_turn_count: u32,
+        corrective_hint: Option<&str>,
+    ) -> Option<String> {
+        let cfg = self.load_scope_config(scope);
+        let interval = cfg
+            .voice_policy
+            .as_ref()
+            .and_then(|ov| ov.reinforce_every_n_turns)
+            .map(|n| n.clamp(1, 30))
+            .unwrap_or(self.manifest.voice_policy.reinforce_every_n_turns);
+        let extra = cfg
+            .voice_policy
+            .as_ref()
+            .and_then(|ov| ov.extra_reinforce_rule.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        self.build_zone4_tail_anchor(interval, extra, scope_turn_count, corrective_hint)
+    }
+
+    fn build_zone4_tail_anchor(
+        &self,
+        reinforce_interval: u32,
+        extra_rule: Option<&str>,
+        scope_turn_count: u32,
+        corrective_hint: Option<&str>,
+    ) -> Option<String> {
+        let interval = reinforce_interval.max(1);
         let periodic_due = scope_turn_count > 0 && scope_turn_count.is_multiple_of(interval);
         let mut parts = Vec::new();
-        if (periodic_due || corrective_hint.is_some()) && !self.reinforce_tail.is_empty() {
-            parts.push(format!("[VOICE_ANCHOR] {}", self.reinforce_tail));
+        if periodic_due || corrective_hint.is_some() {
+            let mut anchor_chunks = Vec::new();
+            if !self.reinforce_tail.is_empty() {
+                anchor_chunks.push(self.reinforce_tail.clone());
+            }
+            if let Some(ex) = extra_rule {
+                anchor_chunks.push(truncate_chars(ex, 200));
+            }
+            if !anchor_chunks.is_empty() {
+                parts.push(format!("[VOICE_ANCHOR] {}", anchor_chunks.join(" ")));
+            }
         }
         if let Some(hint) = corrective_hint
             && !hint.trim().is_empty()
@@ -441,7 +950,7 @@ impl PersonaRegistry {
         forbidden_canaries: &[String],
         preserve_markdown: bool,
     ) -> OutboundAuditResult {
-        let policy = &self.manifest.voice_policy;
+        let policy = self.effective_voice_policy(scope);
         let mut text = if policy.strip_thought_tags {
             strip_thought_blocks(raw, !preserve_markdown)
         } else {
@@ -460,6 +969,7 @@ impl PersonaRegistry {
                 {
                     return OutboundAuditResult {
                         text: None,
+                        sticker_vibe: None,
                         blocked_reason: Some(OutboundBlockReason::CanaryLeak),
                         drift: DriftReport::default(),
                     };
@@ -467,21 +977,34 @@ impl PersonaRegistry {
             }
         }
 
-        // 2. Verbatim `soul.md` / `protocol.md` prompt extraction tripwire
+        // 2. Verbatim `soul.md` / `protocol.md` prompt extraction tripwire (runs BEFORE `<sticker>` extraction
+        //    so attackers can NEVER smuggle secrets inside `<sticker vibe="..."/>`!)
         if self.contains_soul_prompt_leak(&text) {
             return OutboundAuditResult {
                 text: None,
+                sticker_vibe: None,
                 blocked_reason: Some(OutboundBlockReason::SoulPromptLeak),
                 drift: DriftReport::default(),
             };
         }
 
-        // 3. Somber mode sticker suppression (handles both self-closing `<sticker .../>` and `<sticker>...</sticker>`)
-        if tempo_tag == RoomTempoTag::Somber {
+        // 3. Sticker tag extraction & unconditional stripping (skipped for `preserve_markdown == true`
+        //    so code/JSX artifacts containing `<Sticker/>` are NEVER corrupted!).
+        let sticker_vibe = if preserve_markdown {
+            None
+        } else {
+            let extracted = if tempo_tag == RoomTempoTag::Somber {
+                None
+            } else {
+                extract_sticker_vibe(&text)
+            };
             text = strip_sticker_tags(&text);
-        }
+            text = strip_bot_sticker_literals(&text);
+            extracted
+        };
 
         // 4. Deterministic slop prefix stripping for casual turns:
+        //    - Runs AFTER `<sticker>` stripping so `"好的！<sticker vibe=.../>"` retains `"好的！"` if no sticker matches
         //    - Ignore empty entries (blocks infinite loop on malformed config!)
         //    - Only strip when trailing remainder is non-empty (never ghost standalone `"好的！"` / `"没问题！"`)
         if !preserve_markdown {
@@ -505,8 +1028,17 @@ impl PersonaRegistry {
 
         let cleaned = text.trim().to_string();
         if cleaned.is_empty() {
+            if sticker_vibe.is_some() {
+                return OutboundAuditResult {
+                    text: None,
+                    sticker_vibe,
+                    blocked_reason: None,
+                    drift: DriftReport::default(),
+                };
+            }
             return OutboundAuditResult {
                 text: None,
+                sticker_vibe: None,
                 blocked_reason: Some(OutboundBlockReason::EmptyAfterSanitize),
                 drift: DriftReport::default(),
             };
@@ -516,11 +1048,12 @@ impl PersonaRegistry {
         let drift = if preserve_markdown {
             DriftReport::default()
         } else {
-            self.detect_casual_drift(&cleaned, scope.is_group())
+            self.detect_casual_drift_with_policy(&cleaned, scope.is_group(), &policy)
         };
 
         OutboundAuditResult {
             text: Some(cleaned),
+            sticker_vibe,
             blocked_reason: None,
             drift,
         }
@@ -537,7 +1070,15 @@ impl PersonaRegistry {
     }
 
     pub fn detect_casual_drift(&self, text: &str, is_group: bool) -> DriftReport {
-        let policy = &self.manifest.voice_policy;
+        self.detect_casual_drift_with_policy(text, is_group, &self.manifest.voice_policy)
+    }
+
+    pub fn detect_casual_drift_with_policy(
+        &self,
+        text: &str,
+        is_group: bool,
+        policy: &VoicePolicy,
+    ) -> DriftReport {
         let lower = text.to_ascii_lowercase();
         let compact_lower = normalize_for_leak_check(text);
         let ooc_hit = policy.forbidden_ooc_phrases.iter().any(|p| {
@@ -676,15 +1217,78 @@ pub fn strip_thought_blocks(s: &str, truncate_leading_unclosed: bool) -> String 
     out
 }
 
+fn find_sticker_tag_start(lower: &str, from: usize) -> Option<usize> {
+    let mut cursor = from;
+    while let Some(rel) = lower[cursor..].find("<sticker") {
+        let start = cursor + rel;
+        let after_idx = start + "<sticker".len();
+        let next_byte = lower.as_bytes().get(after_idx).copied();
+        // Enforce strict tag-name boundary so `<stickers>` never matches!
+        if matches!(
+            next_byte,
+            None | Some(b'>') | Some(b'/') | Some(b' ') | Some(b'\t') | Some(b'\n') | Some(b'\r')
+        ) {
+            return Some(start);
+        }
+        cursor = after_idx;
+    }
+    None
+}
+
+/// Extracts the first `<sticker vibe="..."/>` (or `<sticker>vibe</sticker>`) intent string (<= 80 chars).
+pub fn extract_sticker_vibe(s: &str) -> Option<String> {
+    let lower = s.to_ascii_lowercase();
+    let start = find_sticker_tag_start(&lower, 0)?;
+    let open_end_rel = lower[start..].find('>')?;
+    let open_raw = &s[start..start + open_end_rel + 1];
+    let open_lower = &lower[start..start + open_end_rel + 1];
+
+    // Prefer `vibe="..."` or `vibe='...'` attribute
+    let extracted = if let Some(vpos) = open_lower.find("vibe=") {
+        let val_start = vpos + "vibe=".len();
+        let rest = open_raw[val_start..].trim_start();
+        if let Some(after_q) = rest.strip_prefix('"') {
+            after_q.split('"').next().map(str::to_string)
+        } else if let Some(after_q) = rest.strip_prefix('\'') {
+            after_q.split('\'').next().map(str::to_string)
+        } else {
+            rest.split(|c: char| c.is_whitespace() || c == '/' || c == '>')
+                .next()
+                .map(str::to_string)
+        }
+    } else if !open_lower.trim_end_matches('>').trim_end().ends_with('/') {
+        let body_start = start + open_end_rel + 1;
+        lower[body_start..]
+            .find("</sticker>")
+            .map(|close_rel| s[body_start..body_start + close_rel].to_string())
+    } else {
+        None
+    };
+
+    extracted
+        .map(|raw| {
+            raw.replace("&quot;", "\"")
+                .replace("&lt;", "<")
+                .replace("&gt;", ">")
+                .replace("&amp;", "&")
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .map(|clean| clean.chars().take(80).collect::<String>())
+        .filter(|clean| !clean.is_empty())
+}
+
 pub fn strip_sticker_tags(s: &str) -> String {
     let mut text = s.to_string();
+    let mut cursor = 0usize;
     loop {
         let lower = text.to_ascii_lowercase();
-        let Some(start) = lower.find("<sticker") else {
+        let Some(start) = find_sticker_tag_start(&lower, cursor) else {
             break;
         };
         let Some(open_end_rel) = lower[start..].find('>') else {
-            text.truncate(start);
+            // Unclosed `<sticker` without `>` -> leave remaining text intact to avoid truncating replies
             break;
         };
         let open_tag = &lower[start..start + open_end_rel + 1];
@@ -697,8 +1301,25 @@ pub fn strip_sticker_tags(s: &str) -> String {
         } else {
             text.replace_range(start..start + open_end_rel + 1, "");
         }
+        cursor = start;
     }
     text
+}
+
+/// Strips any hallucinated `[bot_sticker:...]` placeholders if a model imitates transcript stubs.
+pub fn strip_bot_sticker_literals(s: &str) -> String {
+    let mut out = s.to_string();
+    loop {
+        let lower = out.to_ascii_lowercase();
+        let Some(start) = lower.find("[bot_sticker:") else {
+            break;
+        };
+        let Some(end_rel) = lower[start..].find(']') else {
+            break;
+        };
+        out.replace_range(start..start + end_rel + 1, "");
+    }
+    out
 }
 
 fn compile_zone1_block(
@@ -987,5 +1608,190 @@ mod tests {
         assert!(!is_persona_override_directive(
             "- 老王最近在写 Rust 社交 Bot [fact | ev:1]"
         ));
+    }
+
+    #[test]
+    fn hot_reloads_scope_mask_md_and_companion_json_policy_overrides() {
+        let dir = tempdir().unwrap();
+        let masks_dir = dir.path().join("masks");
+        fs::create_dir_all(&masks_dir).unwrap();
+
+        let reg = PersonaRegistry::load_from_dir(dir.path()).unwrap();
+        let g555 = ActiveScope::group("qq", "555").unwrap();
+        let g666 = ActiveScope::group("qq", "666").unwrap();
+        assert!(reg.load_scope_mask(&g555).is_none());
+
+        // Add `.md` + companion `.json` AFTER startup -> must hot-reload without rebuilding `PersonaRegistry`!
+        fs::write(masks_dir.join("group__qq__555.md"), "- 技术群：直奔主题").unwrap();
+        fs::write(
+            masks_dir.join("group__qq__555.json"),
+            r#"{
+                "stylePrompt": "回答尽量简短犀利",
+                "fewShots": "群友: 报错了\nMartin: 贴下堆栈",
+                "knowledgePacks": ["rust_team", "../escape", "_example"],
+                "stickerEnabled": false,
+                "gateBias": 9.5,
+                "voicePolicy": {
+                    "casualMaxChars": 80,
+                    "reinforceEveryNTurns": 3,
+                    "forbiddenSlopPrefixes": ["亲爱的，"],
+                    "forbiddenSlopSubstrings": ["祝您生活愉快"],
+                    "extraReinforceRule": "本群结论先行。"
+                }
+            }"#,
+        )
+        .unwrap();
+
+        let cfg = reg.load_scope_config(&g555);
+        let text = cfg.text.as_deref().unwrap();
+        assert!(text.contains("直奔主题"));
+        assert!(text.contains("简短犀利"));
+        assert!(text.contains("Few-Shot Examples"));
+        assert_eq!(cfg.knowledge_packs, vec!["rust_team"]);
+        assert_eq!(cfg.sticker_enabled, Some(false));
+        assert_eq!(cfg.gate_bias, Some(1.5)); // strictly clamped!
+
+        // Per-scope VoicePolicy applies ONLY to Group 555 while preserving global OOC/canary floor
+        let long_100 = "这是一句用来测试群级字数上限覆盖是否生效的日常闲聊回复，它超过了八十个字符但是远小于全局两百八十个字符的默认限制，因此只在五五五群触发漂移提醒而不在六六六群触发。";
+        let audit_555 = reg.sanitize_and_audit_outbound(
+            &format!("亲爱的，{long_100}"),
+            &g555,
+            RoomTempoTag::Neutral,
+            &["CANARY_SECRET".to_string()],
+            false,
+        );
+        assert!(audit_555.text.as_deref().unwrap().starts_with("这是一句"));
+        assert!(audit_555.drift.too_long_for_casual);
+
+        let audit_666 = reg.sanitize_and_audit_outbound(
+            long_100,
+            &g666,
+            RoomTempoTag::Neutral,
+            &["CANARY_SECRET".to_string()],
+            false,
+        );
+        assert!(!audit_666.drift.too_long_for_casual);
+
+        // Global OOC and Canary protections remain unbreakable per scope
+        let ooc_555 = reg.sanitize_and_audit_outbound(
+            "作为一个AI，祝您生活愉快",
+            &g555,
+            RoomTempoTag::Neutral,
+            &[],
+            false,
+        );
+        assert!(ooc_555.drift.ooc_hit);
+        assert!(ooc_555.drift.slop_hit);
+
+        let anchor = reg.zone4_tail_anchor_for_scope(&g555, 3, None).unwrap();
+        assert!(anchor.contains("本群结论先行"));
+
+        // Removing files hot-reloads cleanly back to defaults
+        fs::remove_file(masks_dir.join("group__qq__555.md")).unwrap();
+        fs::remove_file(masks_dir.join("group__qq__555.json")).unwrap();
+        let cleared = reg.load_scope_config(&g555);
+        assert!(cleared.text.is_none());
+        assert!(cleared.knowledge_packs.is_empty());
+        assert!(cleared.sticker_enabled.is_none());
+    }
+
+    #[test]
+    fn preset_inheritance_merges_hot_reloads_and_blocks_cycles() {
+        let dir = tempdir().unwrap();
+        let masks_dir = dir.path().join("masks");
+        let presets_dir = masks_dir.join("presets");
+        fs::create_dir_all(&presets_dir).unwrap();
+
+        fs::write(
+            presets_dir.join("base.json"),
+            r#"{
+                "stylePrompt": "全局技术底座风格V1",
+                "knowledgePacks": ["core_docs"],
+                "stickerEnabled": false,
+                "gateBias": -0.3,
+                "voicePolicy": {
+                    "casualMaxChars": 180,
+                    "forbiddenSlopPrefixes": ["亲爱的，"],
+                    "extraReinforceRule": "底座规则。"
+                }
+            }"#,
+        )
+        .unwrap();
+        fs::write(
+            presets_dir.join("tech.json"),
+            r#"{
+                "extends": "base",
+                "stylePrompt": "Rust子模板补充",
+                "knowledgePacks": ["rust_team"],
+                "voicePolicy": {
+                    "forbiddenSlopSubstrings": ["祝您愉快"]
+                }
+            }"#,
+        )
+        .unwrap();
+        // Mutual cycle must terminate cleanly without stack overflow or infinite loop
+        fs::write(presets_dir.join("cyc_a.json"), r#"{ "extends": "cyc_b" }"#).unwrap();
+        fs::write(presets_dir.join("cyc_b.json"), r#"{ "extends": "cyc_a" }"#).unwrap();
+
+        fs::write(
+            masks_dir.join("group__qq__900.json"),
+            r#"{
+                "extends": ["tech", "cyc_a"],
+                "stylePrompt": "900群专属补充",
+                "knowledgePacks": ["ops_pack"],
+                "gateBias": 0.4,
+                "voicePolicy": {
+                    "casualMaxChars": 120
+                }
+            }"#,
+        )
+        .unwrap();
+
+        let reg = PersonaRegistry::load_from_dir(dir.path()).unwrap();
+        let g900 = ActiveScope::group("qq", "900").unwrap();
+        let cfg = reg.load_scope_config(&g900);
+        assert_eq!(
+            cfg.inherited_presets,
+            vec!["base", "tech", "cyc_b", "cyc_a"]
+        );
+        assert_eq!(
+            cfg.knowledge_packs,
+            vec!["core_docs", "rust_team", "ops_pack"]
+        );
+        assert_eq!(cfg.sticker_enabled, Some(false)); // inherited from `base`
+        assert_eq!(cfg.gate_bias, Some(0.4)); // overridden by `group__qq__900`
+        let txt = cfg.text.as_deref().unwrap();
+        assert!(txt.contains("全局技术底座风格V1"));
+        assert!(txt.contains("Rust子模板补充"));
+        assert!(txt.contains("900群专属补充"));
+        let eff = reg.effective_voice_policy(&g900);
+        assert_eq!(eff.casual_max_chars, 120);
+        assert!(eff.forbidden_slop_prefixes.iter().any(|p| p == "亲爱的，"));
+        assert!(
+            eff.forbidden_slop_substrings
+                .iter()
+                .any(|s| s == "祝您愉快")
+        );
+
+        // Editing inherited `presets/base.json` MUST hot-reload `group__qq__900`!
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        fs::write(
+            presets_dir.join("base.json"),
+            r#"{
+                "stylePrompt": "全局技术底座风格V2热更新",
+                "knowledgePacks": ["core_docs"],
+                "stickerEnabled": true
+            }"#,
+        )
+        .unwrap();
+        let reloaded = reg.load_scope_config(&g900);
+        assert!(
+            reloaded
+                .text
+                .as_deref()
+                .unwrap()
+                .contains("全局技术底座风格V2热更新")
+        );
+        assert_eq!(reloaded.sticker_enabled, Some(true));
     }
 }

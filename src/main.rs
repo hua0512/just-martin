@@ -11,12 +11,14 @@ use just_martin::config::{
 use just_martin::core::seams::{
     AsrSeam, DecisionSeam, EmbeddingSeam, LlmSeam, SearchDepth, SearchSeam,
 };
-use just_martin::core::types::LlmTier;
+use just_martin::core::types::{ActiveScope, LlmTier};
 use just_martin::decision::{
     DecisionRouter, JevApiProvider, LlmAsJevProvider, OpenAiDecisionsProvider, System0RulesProvider,
 };
 use just_martin::eval::gate::GateReport;
+use just_martin::eval::mcp::run_mcp_eval;
 use just_martin::eval::retrieval::run_retrieval_eval;
+use just_martin::eval::sticker::run_sticker_eval;
 use just_martin::eval::{EvalProbe, PromptCapturingLlm, run_golden_snapshots};
 use just_martin::harness::firewall::ScopeFirewall;
 use just_martin::memory::dreaming::DreamingRunner;
@@ -27,9 +29,13 @@ use just_martin::memory::store::{GateDecisionSample, ScopedMemoryStore};
 use just_martin::persona::PersonaRegistry;
 use just_martin::runtime::{AgentRuntime, RuntimeConfig};
 use just_martin::skills::asr::{ChatAudioAsr, FallbackAsrRouter, OpenAiAudioTranscribeAsr};
+use just_martin::skills::mcp::McpGateway;
 use just_martin::skills::search::{
     BraveSearchProvider, FallbackSearchRouter, PerplexityAgentSearchProvider,
     SearxngSearchProvider, TavilySearchProvider,
+};
+use just_martin::stickers::{
+    StickerEngine, StickerEngineConfig, StickerIntakeMode, StickerSelectorMode,
 };
 use std::collections::HashMap;
 use std::env;
@@ -957,11 +963,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         eval_tmp_guard = Some(EvalTempDirGuard(tmp_dir));
         store
     } else {
-        let store = Arc::new(ScopedMemoryStore::open(
-            "data/events.db",
-            "data/memory",
-            firewall.clone(),
-        )?);
+        let mut raw_store =
+            ScopedMemoryStore::open("data/events.db", "data/memory", firewall.clone())?;
+        if let Some(kb_root) = env_non_empty("KNOWLEDGE_ROOT") {
+            raw_store = raw_store.with_knowledge_root(kb_root);
+        }
+        let store = Arc::new(raw_store);
         // Crash recovery: mark stale RUNNING worker_tasks from previous process as FAILED
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -1001,6 +1008,81 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         build_embedding(quirks_cfg.as_ref(), is_example_fallback)
     };
 
+    let mcp_config_path = env_non_empty("JUST_MARTIN_MCP_CONFIG").or_else(|| {
+        let default_path = std::path::Path::new("config/mcp-servers.json");
+        default_path
+            .exists()
+            .then(|| default_path.display().to_string())
+    });
+    let mcp_gateway: Option<Arc<McpGateway>> = if mode == "eval" || mode == "scope" {
+        None
+    } else if let Some(ref cfg_path) = mcp_config_path {
+        match McpGateway::from_file(
+            cfg_path,
+            Arc::clone(&memory),
+            firewall.clone(),
+            embedding_seam.clone(),
+        ) {
+            Ok(gw) => {
+                let gw = Arc::new(gw);
+                if mode != "mcp" {
+                    let gw_init = Arc::clone(&gw);
+                    let _ =
+                        tokio::time::timeout(Duration::from_secs(2), gw_init.sync_servers(false))
+                            .await;
+                }
+                tracing::info!(path = %cfg_path, servers = ?gw.server_ids(), "loaded MCP gateway config");
+                Some(gw)
+            }
+            Err(e) => {
+                tracing::warn!(path = %cfg_path, error = %e, "failed to load MCP gateway config");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    let stickers_root = env_non_empty("STICKERS_ROOT")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from("data/stickers"));
+    let sticker_engine: Option<Arc<StickerEngine>> =
+        if mode == "eval" || mode == "mcp" || mode == "scope" {
+            None
+        } else {
+            let mut st_cfg = StickerEngineConfig {
+                stickers_root: stickers_root.clone(),
+                ..Default::default()
+            };
+            if let Some(raw_max) = env_non_empty("STICKER_MAX_PER_SCOPE") {
+                if raw_max.eq_ignore_ascii_case("unlimited") || raw_max == "0" {
+                    st_cfg.max_active_per_scope = None;
+                } else if let Ok(n) = raw_max.parse::<usize>() {
+                    st_cfg.max_active_per_scope = Some(n.max(10));
+                }
+            }
+            if env_non_empty("STICKER_INTAKE_MODE")
+                .is_some_and(|v| v.eq_ignore_ascii_case("stickers_only"))
+            {
+                st_cfg.intake_mode = StickerIntakeMode::StickersOnly;
+            }
+            if env_non_empty("STICKER_SELECTOR_MODE")
+                .is_some_and(|v| v.eq_ignore_ascii_case("hybrid_plus_llm_rerank"))
+            {
+                st_cfg.selector_mode = StickerSelectorMode::HybridPlusLlmRerank;
+            }
+            if env_non_empty("STICKER_ALLOW_CURATED_DM").is_some_and(|v| v == "1" || v == "true") {
+                st_cfg.allow_curated_in_dm = true;
+            }
+            Some(Arc::new(StickerEngine::new(
+                st_cfg,
+                Arc::clone(&memory),
+                firewall.clone(),
+                Arc::clone(&llm),
+                embedding_seam.clone(),
+            )))
+        };
+
     let mut engine = SocialEngine::new(
         firewall,
         Arc::clone(&memory),
@@ -1010,7 +1092,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     )
     .with_persona(persona)
     .with_search_seam(search_seam)
-    .with_embedding_seam(embedding_seam.clone());
+    .with_embedding_seam(embedding_seam.clone())
+    .with_mcp_gateway(mcp_gateway.clone())
+    .with_sticker_engine(sticker_engine);
 
     if let Some(cfg) = quirks_cfg.as_ref() {
         engine = engine
@@ -1092,13 +1176,291 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             }
             let retrieval_summary = run_retrieval_eval().await?;
             println!("{}", retrieval_summary.format_report());
+            let mcp_summary = run_mcp_eval().await?;
+            println!("{}", mcp_summary.format_report());
+            let sticker_summary = run_sticker_eval().await?;
+            println!("{}", sticker_summary.format_report());
             drop(eval_tmp_guard.take());
             if summary.passed != summary.total
                 || summary.privacy_leaks > 0
                 || summary.prompt_leaks > 0
                 || retrieval_summary.hybrid_passed != retrieval_summary.total
+                || mcp_summary.passed != mcp_summary.total
+                || sticker_summary.passed != sticker_summary.total
+                || sticker_summary.privacy_leaks > 0
+                || sticker_summary.ghost_stickers > 0
+                || sticker_summary.somber_stickers_sent > 0
             {
                 std::process::exit(1);
+            }
+        }
+        "mcp" => {
+            let sub = env::args().nth(2).unwrap_or_else(|| "list".to_string());
+            match sub.as_str() {
+                "list" => {
+                    let pins = memory.load_mcp_tool_pins()?;
+                    if let Some(gw) = mcp_gateway.as_ref() {
+                        println!("Configured MCP servers: {:?}", gw.server_ids());
+                    } else {
+                        println!(
+                            "No MCP config loaded (set JUST_MARTIN_MCP_CONFIG or create config/mcp-servers.json)."
+                        );
+                    }
+                    if pins.is_empty() {
+                        println!("No pinned MCP tools in SQLite yet. Run `just-martin mcp sync`.");
+                    } else {
+                        for p in pins {
+                            let reason = p.quarantine_reason.as_deref().unwrap_or("-");
+                            println!(
+                                "  [{}] {}:{} -> {} (sha256={}..., reason={reason})",
+                                p.status.as_str(),
+                                p.server_id,
+                                p.tool_name,
+                                p.canonical_id,
+                                &p.schema_sha256[..p.schema_sha256.len().min(12)]
+                            );
+                        }
+                    }
+                }
+                "sync" => {
+                    let Some(gw) = mcp_gateway.as_ref() else {
+                        eprintln!(
+                            "No MCP config found (set JUST_MARTIN_MCP_CONFIG or create config/mcp-servers.json)."
+                        );
+                        std::process::exit(2);
+                    };
+                    let summaries = gw.sync_servers(true).await;
+                    for s in summaries {
+                        if let Some(err) = s.error {
+                            println!("  [ERROR] {}: {err}", s.server_id);
+                        } else {
+                            println!(
+                                "  [OK] {}: approved={}, pending={}, quarantined={}",
+                                s.server_id, s.approved, s.pending, s.quarantined
+                            );
+                        }
+                    }
+                    gw.shutdown().await;
+                }
+                "approve" => {
+                    let Some(server_id) = env::args().nth(3) else {
+                        eprintln!(
+                            "Usage: just-martin mcp approve <server_id> [tool_name|--all] [--reapprove-quarantined]"
+                        );
+                        std::process::exit(2);
+                    };
+                    let extra_args: Vec<String> = env::args().skip(4).collect();
+                    let allow_reapprove_quarantined =
+                        extra_args.iter().any(|a| a == "--reapprove-quarantined");
+                    let tool_opt = extra_args
+                        .iter()
+                        .map(String::as_str)
+                        .find(|a| *a != "--all" && *a != "--reapprove-quarantined");
+                    let changed = if let Some(gw) = mcp_gateway.as_ref() {
+                        gw.approve_pins(&server_id, tool_opt, allow_reapprove_quarantined)?
+                    } else {
+                        let now = SystemTime::now()
+                            .duration_since(UNIX_EPOCH)
+                            .unwrap_or_default()
+                            .as_millis() as i64;
+                        memory.set_mcp_tool_pin_status(
+                            &server_id,
+                            tool_opt,
+                            just_martin::memory::v2_store::McpPinStatus::Approved,
+                            None,
+                            now,
+                            allow_reapprove_quarantined,
+                        )?
+                    };
+                    println!("Approved {changed} MCP tool pin(s) for `{server_id}`.");
+                }
+                "revoke" => {
+                    let Some(server_id) = env::args().nth(3) else {
+                        eprintln!("Usage: just-martin mcp revoke <server_id> [tool_name|--all]");
+                        std::process::exit(2);
+                    };
+                    let tool_arg = env::args().nth(4);
+                    let tool_opt = tool_arg.as_deref().filter(|t| *t != "--all");
+                    let changed = if let Some(gw) = mcp_gateway.as_ref() {
+                        gw.revoke_pins(&server_id, tool_opt)?
+                    } else {
+                        let now = SystemTime::now()
+                            .duration_since(UNIX_EPOCH)
+                            .unwrap_or_default()
+                            .as_millis() as i64;
+                        memory.set_mcp_tool_pin_status(
+                            &server_id,
+                            tool_opt,
+                            just_martin::memory::v2_store::McpPinStatus::Quarantined,
+                            Some("operator_revoked"),
+                            now,
+                            false,
+                        )?
+                    };
+                    println!("Quarantined {changed} MCP tool pin(s) for `{server_id}`.");
+                }
+                other => {
+                    eprintln!(
+                        "Usage: just-martin mcp <list|sync|approve|revoke> (unknown: {other})"
+                    );
+                    std::process::exit(2);
+                }
+            }
+        }
+        "scope" => {
+            let sub = env::args().nth(2).unwrap_or_else(|| "list".to_string());
+            match sub.as_str() {
+                "list" => {
+                    let mut all_scopes = std::collections::BTreeSet::new();
+                    for s in memory.list_known_scopes()? {
+                        all_scopes.insert(s);
+                    }
+                    for s in engine.persona.list_configured_mask_scopes() {
+                        all_scopes.insert(s);
+                    }
+                    if all_scopes.is_empty() {
+                        println!("No scopes recorded in SQLite or `data/persona/masks/` yet.");
+                    } else {
+                        println!("Known scopes ({}):", all_scopes.len());
+                        for s in all_scopes {
+                            if let Ok(scope) = ActiveScope::try_from(s.clone()) {
+                                let cfg = engine.persona.load_scope_config(&scope);
+                                let mask_tag = if cfg.has_scope_md || cfg.has_scope_json {
+                                    "mask"
+                                } else {
+                                    "default"
+                                };
+                                let packs_tag = if cfg.knowledge_packs.is_empty() {
+                                    String::new()
+                                } else {
+                                    format!(" packs={:?}", cfg.knowledge_packs)
+                                };
+                                let presets_tag = if cfg.inherited_presets.is_empty() {
+                                    String::new()
+                                } else {
+                                    format!(" extends={:?}", cfg.inherited_presets)
+                                };
+                                println!("  - {s} [{mask_tag}{presets_tag}{packs_tag}]");
+                            } else {
+                                println!("  - {s}");
+                            }
+                        }
+                    }
+                }
+                "inspect" => {
+                    let Some(raw_scope) = env::args().nth(3) else {
+                        eprintln!(
+                            "Usage: just-martin scope inspect <group/<platform>/<id> | private/<platform>/<id>>"
+                        );
+                        std::process::exit(2);
+                    };
+                    let normalized = raw_scope.trim().replace("__", "/");
+                    let scope = match ActiveScope::try_from(normalized.clone()) {
+                        Ok(s) => s,
+                        Err(e) => {
+                            eprintln!("Invalid scope `{raw_scope}`: {e}");
+                            std::process::exit(2);
+                        }
+                    };
+                    let cfg = engine.persona.load_scope_config(&scope);
+                    let eff_policy = engine.persona.effective_voice_policy(&scope);
+                    let data =
+                        memory.inspect_scope_knowledge_and_aliases(&scope, &cfg.knowledge_packs)?;
+                    let stem = scope.to_key().replace('/', "__");
+
+                    println!("Scope: {}", scope.to_key());
+                    println!(
+                        "Mask files: {stem}.md={}, {stem}.json={}",
+                        if cfg.has_scope_md {
+                            "present"
+                        } else {
+                            "absent"
+                        },
+                        if cfg.has_scope_json {
+                            "present"
+                        } else {
+                            "absent"
+                        }
+                    );
+                    println!(
+                        "Inherited presets: {}",
+                        if cfg.inherited_presets.is_empty() {
+                            "(none)".to_string()
+                        } else {
+                            cfg.inherited_presets.join(" -> ")
+                        }
+                    );
+                    println!(
+                        "Mask text chars: {}",
+                        cfg.text.as_deref().map(|s| s.chars().count()).unwrap_or(0)
+                    );
+                    println!(
+                        "Policy overrides: casualMaxChars={}, reinforceEveryNTurns={}, stickerEnabled={}, gateBias={}",
+                        eff_policy.casual_max_chars,
+                        eff_policy.reinforce_every_n_turns,
+                        cfg.sticker_enabled
+                            .map(|b| b.to_string())
+                            .unwrap_or_else(|| "default(true)".to_string()),
+                        cfg.gate_bias
+                            .map(|b| format!("{b:+.2}"))
+                            .unwrap_or_else(|| "0.00".to_string()),
+                    );
+                    if let Some(extra) = cfg
+                        .voice_policy
+                        .as_ref()
+                        .and_then(|v| v.extra_reinforce_rule.as_deref())
+                    {
+                        println!("Extra reinforce rule: {extra}");
+                    }
+                    println!(
+                        "Mounted knowledge packs: {}",
+                        if cfg.knowledge_packs.is_empty() {
+                            "(none)".to_string()
+                        } else {
+                            cfg.knowledge_packs
+                                .iter()
+                                .map(|p| {
+                                    let exists =
+                                        memory.knowledge_root().join("packs").join(p).is_dir();
+                                    format!("{p}({})", if exists { "ok" } else { "missing" })
+                                })
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        }
+                    );
+                    println!(
+                        "Static knowledge ALWAYS chars: {} (knowledge_root={})",
+                        data.always_chars,
+                        memory.knowledge_root().display()
+                    );
+                    for (ks, chunks, embedded) in &data.knowledge_chunks_by_scope {
+                        println!("  - {ks}: {chunks} chunks ({embedded} embedded)");
+                    }
+                    if !data.lorebook_entries.is_empty() {
+                        println!(
+                            "Lorebook frontmatter entries ({}):",
+                            data.lorebook_entries.len()
+                        );
+                        for e in &data.lorebook_entries {
+                            println!(
+                                "  - {} [always={}, sticky={}, triggers={:?}, secondary={:?}]",
+                                e.display_filename,
+                                e.always,
+                                e.sticky_turns,
+                                e.triggers,
+                                e.secondary_triggers
+                            );
+                        }
+                    }
+                    println!("Tracked actor aliases (top {}):", data.actor_aliases.len());
+                    for (aid, aliases) in &data.actor_aliases {
+                        println!("  - @{aid}: {}", aliases.join(" / "));
+                    }
+                }
+                other => {
+                    eprintln!("Usage: just-martin scope <list|inspect <scope>> (unknown: {other})");
+                    std::process::exit(2);
+                }
             }
         }
         "gate-report" => {
@@ -1239,6 +1601,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                     let mut tg_cfg = TelegramConfig::new(token, username);
                     tg_cfg.api_base = api_base;
                     tg_cfg.asr = asr_seam;
+                    tg_cfg.stickers_root = stickers_root.clone();
                     let adapter = Arc::new(TelegramAdapter::new(tg_cfg));
                     let (runtime, handle) = AgentRuntime::new(engine_arc, adapter.clone(), rt_cfg);
                     let poller = tokio::spawn(adapter.run_polling_loop(handle, shutdown.clone()));
@@ -1253,6 +1616,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                     ob_cfg.ws_url = env::var("ONEBOT_WS_URL").ok();
                     ob_cfg.access_token = env::var("ONEBOT_ACCESS_TOKEN").ok();
                     ob_cfg.asr = asr_seam;
+                    ob_cfg.stickers_root = stickers_root.clone();
                     let adapter = Arc::new(OneBotV11Adapter::new(ob_cfg));
                     let (runtime, handle) = AgentRuntime::new(engine_arc, adapter.clone(), rt_cfg);
                     let ws_shutdown = shutdown.clone();
@@ -1275,7 +1639,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         }
         other => {
             eprintln!(
-                "Usage: just-martin [sim|eval|dream|serve <telegram|onebot> [--shadow]|gate-report|gate-export <file>|gate-import <file>] (unknown command: {other})"
+                "Usage: just-martin [sim|eval|dream|scope <list|inspect <scope>>|mcp <list|sync|approve|revoke>|serve <telegram|onebot> [--shadow]|gate-report|gate-export <file>|gate-import <file>] (unknown command: {other})"
             );
             std::process::exit(2);
         }

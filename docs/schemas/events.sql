@@ -147,7 +147,7 @@ CREATE INDEX IF NOT EXISTS idx_wiki_chunks_scope_hash ON wiki_chunks(scope, chun
 -- deleted atomically in the same SQLite transaction.
 CREATE TABLE IF NOT EXISTS memory_embeddings (
   scope             TEXT NOT NULL,
-  source_kind       TEXT NOT NULL CHECK (source_kind IN ('wiki', 'event')),
+  source_kind       TEXT NOT NULL CHECK (source_kind IN ('wiki', 'event', 'sticker', 'mcp_tool', 'knowledge')),
   source_key        TEXT NOT NULL,
   source_sha256     TEXT NOT NULL,
   model_fingerprint TEXT NOT NULL,
@@ -307,19 +307,240 @@ CREATE INDEX IF NOT EXISTS idx_gate_decisions_scope_ts ON gate_decisions(scope, 
 CREATE INDEX IF NOT EXISTS idx_gate_decisions_unlabeled ON gate_decisions(final_action) WHERE label IS NULL;
 
 -- ============================================================================
--- 6. Sticker / Meme Bank (Strictly Group-Scoped, NEVER Private)
+-- 6. Sticker / Meme Bank (Strictly Group-Scoped + Read-Only Curated Packs)
 -- ============================================================================
 CREATE TABLE IF NOT EXISTS sticker_bank (
-  scope            TEXT NOT NULL CHECK (scope LIKE 'group/%/%'),
-  phash            TEXT NOT NULL,
-  file_path        TEXT NOT NULL,
-  visual_desc      TEXT,
-  vibe_tags_seg    TEXT NOT NULL DEFAULT '',
-  usage_example    TEXT,
-  seen_count       INTEGER NOT NULL DEFAULT 1,
-  sent_count       INTEGER NOT NULL DEFAULT 0,
-  last_seen_at     INTEGER NOT NULL,
-  PRIMARY KEY (scope, phash)
+  sticker_id             INTEGER PRIMARY KEY AUTOINCREMENT,
+  scope                  TEXT NOT NULL CHECK (
+                           scope LIKE 'group/%/%' OR scope LIKE 'pack/%'
+                         ),
+  phash                  TEXT NOT NULL,
+  sha256                 TEXT NOT NULL,
+  status                 TEXT NOT NULL DEFAULT 'CANDIDATE'
+                           CHECK (status IN ('CANDIDATE', 'ACTIVE', 'REJECTED')),
+  reject_reason          TEXT,
+  file_path              TEXT NOT NULL DEFAULT '',
+  platform_ref           TEXT,
+  platform_unique_id     TEXT,
+  media_kind             TEXT NOT NULL DEFAULT 'sticker'
+                           CHECK (media_kind IN ('sticker', 'animation', 'photo')),
+  mime_type              TEXT NOT NULL DEFAULT 'image/webp',
+  is_animated            INTEGER NOT NULL DEFAULT 0,
+  visual_desc            TEXT,
+  ocr_text               TEXT,
+  vibe_tags_seg          TEXT NOT NULL DEFAULT '',
+  usage_example          TEXT,
+  emotion_fit_json       TEXT NOT NULL DEFAULT '["playful","neutral"]',
+  forbidden_tempos_json  TEXT NOT NULL DEFAULT '["somber"]',
+  seen_count             INTEGER NOT NULL DEFAULT 1,
+  distinct_senders       INTEGER NOT NULL DEFAULT 1,
+  sent_count             INTEGER NOT NULL DEFAULT 0,
+  feedback_score         REAL NOT NULL DEFAULT 0.0,
+  pinned                 INTEGER NOT NULL DEFAULT 0,
+  created_at             INTEGER NOT NULL,
+  last_seen_at           INTEGER NOT NULL,
+  last_sent_at           INTEGER NOT NULL DEFAULT 0,
+  UNIQUE (scope, phash)
 );
 
 CREATE INDEX IF NOT EXISTS idx_sticker_scope_lru ON sticker_bank(scope, last_seen_at DESC);
+CREATE INDEX IF NOT EXISTS idx_sticker_scope_sha256 ON sticker_bank(scope, sha256);
+CREATE INDEX IF NOT EXISTS idx_sticker_scope_status ON sticker_bank(scope, status, last_seen_at DESC);
+CREATE INDEX IF NOT EXISTS idx_sticker_scope_unique_id
+  ON sticker_bank(scope, platform_unique_id)
+  WHERE platform_unique_id IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS sticker_sightings (
+  scope                  TEXT NOT NULL,
+  phash                  TEXT NOT NULL,
+  event_id               TEXT NOT NULL,
+  actor_id               TEXT NOT NULL,
+  seen_at                INTEGER NOT NULL,
+  PRIMARY KEY (scope, phash, event_id),
+  FOREIGN KEY (scope, phash) REFERENCES sticker_bank(scope, phash) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_sticker_sightings_event ON sticker_sightings(scope, event_id);
+
+-- External-content FTS5 bound to explicit `sticker_id` (VACUUM-safe).
+-- Never use `INSERT OR REPLACE` on `sticker_bank`; always use `ON CONFLICT(scope, phash) DO UPDATE`.
+CREATE VIRTUAL TABLE IF NOT EXISTS sticker_bank_fts USING fts5(
+  vibe_tags_seg,
+  scope UNINDEXED,
+  phash UNINDEXED,
+  content='sticker_bank',
+  content_rowid='sticker_id',
+  tokenize='unicode61'
+);
+
+CREATE TRIGGER IF NOT EXISTS trg_sticker_ai AFTER INSERT ON sticker_bank
+WHEN NEW.status = 'ACTIVE' AND NEW.vibe_tags_seg != ''
+BEGIN
+  INSERT INTO sticker_bank_fts(rowid, vibe_tags_seg, scope, phash)
+  VALUES (NEW.sticker_id, NEW.vibe_tags_seg, NEW.scope, NEW.phash);
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_sticker_bu BEFORE UPDATE OF status, vibe_tags_seg ON sticker_bank
+WHEN OLD.status = 'ACTIVE' AND OLD.vibe_tags_seg != ''
+BEGIN
+  INSERT INTO sticker_bank_fts(sticker_bank_fts, rowid, vibe_tags_seg, scope, phash)
+  VALUES ('delete', OLD.sticker_id, OLD.vibe_tags_seg, OLD.scope, OLD.phash);
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_sticker_au AFTER UPDATE OF status, vibe_tags_seg ON sticker_bank
+WHEN NEW.status = 'ACTIVE' AND NEW.vibe_tags_seg != ''
+BEGIN
+  INSERT INTO sticker_bank_fts(rowid, vibe_tags_seg, scope, phash)
+  VALUES (NEW.sticker_id, NEW.vibe_tags_seg, NEW.scope, NEW.phash);
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_sticker_bd BEFORE DELETE ON sticker_bank
+WHEN OLD.status = 'ACTIVE' AND OLD.vibe_tags_seg != ''
+BEGIN
+  INSERT INTO sticker_bank_fts(sticker_bank_fts, rowid, vibe_tags_seg, scope, phash)
+  VALUES ('delete', OLD.sticker_id, OLD.vibe_tags_seg, OLD.scope, OLD.phash);
+END;
+
+-- Per-chat-scope sticker send/feedback isolation (prevents cross-scope timing side-channels
+-- and feedback poisoning across shared read-only `pack/*` curated sticker packs).
+CREATE TABLE IF NOT EXISTS sticker_scope_stats (
+  chat_scope             TEXT NOT NULL CHECK (
+                           chat_scope LIKE 'group/%/%' OR chat_scope LIKE 'private/%/%'
+                         ),
+  sticker_scope          TEXT NOT NULL CHECK (
+                           sticker_scope LIKE 'group/%/%' OR sticker_scope LIKE 'pack/%'
+                         ),
+  phash                  TEXT NOT NULL,
+  sent_count             INTEGER NOT NULL DEFAULT 0,
+  feedback_score         REAL NOT NULL DEFAULT 0.0,
+  last_sent_at           INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (chat_scope, sticker_scope, phash),
+  FOREIGN KEY (sticker_scope, phash) REFERENCES sticker_bank(scope, phash) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_sticker_scope_stats_recent
+  ON sticker_scope_stats(chat_scope, last_sent_at DESC);
+
+-- ============================================================================
+-- 7. Scoped Image & Vision Understanding Cache (Zero Redundant Downloads/Parses)
+-- ============================================================================
+CREATE TABLE IF NOT EXISTS media_understanding_cache (
+  scope                  TEXT NOT NULL CHECK (
+                           scope LIKE 'group/%/%' OR scope LIKE 'private/%/%'
+                         ),
+  sha256                 TEXT NOT NULL,
+  platform_unique_id     TEXT,
+  phash                  TEXT,
+  mime_type              TEXT NOT NULL DEFAULT 'image/jpeg',
+  summary_text           TEXT NOT NULL,
+  is_complex_detail      INTEGER NOT NULL DEFAULT 0,
+  cached_thumb_path      TEXT,
+  created_at             INTEGER NOT NULL,
+  last_hit_at            INTEGER NOT NULL,
+  PRIMARY KEY (scope, sha256)
+);
+
+CREATE INDEX IF NOT EXISTS idx_media_cache_unique_id
+  ON media_understanding_cache(scope, platform_unique_id)
+  WHERE platform_unique_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_media_cache_lru
+  ON media_understanding_cache(scope, last_hit_at DESC);
+
+CREATE TABLE IF NOT EXISTS media_cache_sightings (
+  scope                  TEXT NOT NULL,
+  sha256                 TEXT NOT NULL,
+  event_id               TEXT NOT NULL,
+  PRIMARY KEY (scope, sha256, event_id),
+  FOREIGN KEY (scope, sha256) REFERENCES media_understanding_cache(scope, sha256) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_media_cache_sightings_event
+  ON media_cache_sightings(scope, event_id);
+
+-- ============================================================================
+-- 8. Cryptographic MCP Tool Pins (Anti-Rug-Pull & Cross-Process Revoke)
+-- ============================================================================
+CREATE TABLE IF NOT EXISTS mcp_tool_pins (
+  server_id         TEXT NOT NULL,
+  tool_name         TEXT NOT NULL,
+  canonical_id      TEXT NOT NULL UNIQUE,
+  schema_sha256     TEXT NOT NULL,
+  status            TEXT NOT NULL CHECK (status IN ('PENDING', 'APPROVED', 'QUARANTINED')),
+  quarantine_reason TEXT,
+  description       TEXT NOT NULL DEFAULT '',
+  input_schema_json TEXT NOT NULL DEFAULT '{"type":"object","properties":{}}',
+  destructive_hint  INTEGER NOT NULL DEFAULT 0,
+  first_seen_at     INTEGER NOT NULL,
+  approved_at       INTEGER,
+  last_seen_at      INTEGER NOT NULL,
+  PRIMARY KEY (server_id, tool_name)
+);
+
+-- ============================================================================
+-- 9. Scoped Actor Nickname / Alias History (Nickname-Proof Identity)
+-- ============================================================================
+-- Strictly isolated per scope (`group/*` or `private/*`), bounded to latest 5
+-- distinct sanitized aliases per `(scope, actor_id)` so frequent nickname changes
+-- never break speaker or third-person recall.
+CREATE TABLE IF NOT EXISTS actor_aliases (
+  scope        TEXT NOT NULL CHECK (
+                 scope LIKE 'group/%/%' OR scope LIKE 'private/%/%'
+               ),
+  actor_id     TEXT NOT NULL,
+  alias        TEXT NOT NULL,
+  alias_norm   TEXT NOT NULL,
+  last_seen_at INTEGER NOT NULL,
+  PRIMARY KEY (scope, actor_id, alias_norm)
+);
+
+CREATE INDEX IF NOT EXISTS idx_actor_aliases_lookup
+  ON actor_aliases(scope, alias_norm);
+CREATE INDEX IF NOT EXISTS idx_actor_aliases_recent
+  ON actor_aliases(scope, actor_id, last_seen_at DESC);
+
+-- ============================================================================
+-- 10. Read-Only Custom Static Knowledge Projection (`data/knowledge/`)
+-- ============================================================================
+-- Physically decoupled from Dreaming-owned `data/memory/` (`wiki_chunks`):
+-- supports per-group (`group/<p>/<id>`), per-contact (`private/<p>/<id>`),
+-- and opt-in mounted shared read-only packs (`kb/<pack_name>`).
+CREATE TABLE IF NOT EXISTS knowledge_chunks (
+  chunk_id       INTEGER PRIMARY KEY AUTOINCREMENT,
+  scope          TEXT NOT NULL CHECK (
+                   scope LIKE 'group/%/%'
+                   OR scope LIKE 'private/%/%'
+                   OR scope LIKE 'kb/%'
+                 ),
+  filename       TEXT NOT NULL,
+  heading        TEXT NOT NULL,
+  raw_excerpt    TEXT NOT NULL,
+  text_segmented TEXT NOT NULL,
+  source_sha256  TEXT NOT NULL,
+  chunk_hash     TEXT NOT NULL,
+  section_prior  REAL NOT NULL DEFAULT 1.05
+);
+
+CREATE INDEX IF NOT EXISTS idx_knowledge_chunks_scope_file
+  ON knowledge_chunks(scope, filename);
+CREATE INDEX IF NOT EXISTS idx_knowledge_chunks_scope_hash
+  ON knowledge_chunks(scope, chunk_hash);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS knowledge_chunks_fts USING fts5(
+  heading,
+  text_segmented,
+  scope UNINDEXED,
+  filename UNINDEXED,
+  content='knowledge_chunks',
+  content_rowid='chunk_id',
+  tokenize='unicode61'
+);
+
+CREATE TRIGGER IF NOT EXISTS trg_knowledge_chunks_ai AFTER INSERT ON knowledge_chunks BEGIN
+  INSERT INTO knowledge_chunks_fts(rowid, heading, text_segmented, scope, filename)
+  VALUES (NEW.chunk_id, NEW.heading, NEW.text_segmented, NEW.scope, NEW.filename);
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_knowledge_chunks_bd BEFORE DELETE ON knowledge_chunks BEGIN
+  INSERT INTO knowledge_chunks_fts(knowledge_chunks_fts, rowid, heading, text_segmented, scope, filename)
+  VALUES ('delete', OLD.chunk_id, OLD.heading, OLD.text_segmented, OLD.scope, OLD.filename);
+END;

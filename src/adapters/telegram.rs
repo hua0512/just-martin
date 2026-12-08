@@ -1,7 +1,7 @@
 //! Production Telegram Bot API Adapter (`AdapterSeam` + resilient `getUpdates` long-polling loop).
 //! Uses pure HTTPS via `reqwest` (`rustls-tls`) with zero external dependencies.
 
-use crate::core::seams::{AdapterSeam, AsrInput, AsrSeam, SeamError};
+use crate::core::seams::{AdapterSeam, AsrInput, AsrSeam, SeamError, SendReceipt};
 use crate::core::types::{
     ActiveScope, AttachmentKind, AttachmentRef, ForwardContext, InboundEvent, InboundEventKind,
     OutboundAction, ReplyContext, TrustTier,
@@ -14,9 +14,12 @@ use crate::skills::web_read::{
     MAX_AUDIO_BYTES, MAX_AUDIO_DURATION_SECS, MAX_IMAGE_BYTES, SttConfig, encode_base64,
     sniff_image_mime,
 };
+use crate::stickers::hash::{convert_image_bytes_to_png, read_confined_sticker_bytes};
 use async_trait::async_trait;
 use futures_util::future::join_all;
-use std::sync::Arc;
+use std::collections::{HashMap, VecDeque};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
@@ -34,6 +37,7 @@ pub struct TelegramConfig {
     pub default_group_member_tier: TrustTier,
     pub stt: Option<SttConfig>,
     pub asr: Option<Arc<dyn AsrSeam>>,
+    pub stickers_root: PathBuf,
 }
 
 impl std::fmt::Debug for TelegramConfig {
@@ -59,6 +63,7 @@ impl TelegramConfig {
             default_group_member_tier: TrustTier::Member,
             stt: None,
             asr: None,
+            stickers_root: PathBuf::from("data/stickers"),
         }
     }
 
@@ -72,9 +77,14 @@ impl TelegramConfig {
     }
 }
 
+type ForumTopicKey = (String, String);
+type ForumTopicCache = (VecDeque<ForumTopicKey>, HashMap<ForumTopicKey, i64>);
+
 pub struct TelegramAdapter {
     client: reqwest::Client,
     cfg: TelegramConfig,
+    /// Bounded FIFO `(channel_id, message_id) -> message_thread_id` cache for Forum Supergroup topics.
+    recent_forum_topics: Mutex<ForumTopicCache>,
 }
 
 impl TelegramAdapter {
@@ -85,7 +95,40 @@ impl TelegramAdapter {
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
-        Self { client, cfg }
+        Self {
+            client,
+            cfg,
+            recent_forum_topics: Mutex::new((VecDeque::new(), HashMap::new())),
+        }
+    }
+
+    fn record_forum_topic(&self, channel_id: &str, event_id: &str, thread_id: i64) {
+        let mut guard = self
+            .recent_forum_topics
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let (order, map) = &mut *guard;
+        let key = (channel_id.to_string(), event_id.to_string());
+        if !map.contains_key(&key) {
+            while map.len() >= 256 {
+                let Some(oldest) = order.pop_front() else {
+                    break;
+                };
+                map.remove(&oldest);
+            }
+            order.push_back(key.clone());
+        }
+        map.insert(key, thread_id);
+    }
+
+    fn lookup_forum_topic(&self, channel_id: &str, event_id: Option<&str>) -> Option<i64> {
+        let eid = event_id?;
+        self.recent_forum_topics
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .1
+            .get(&(channel_id.to_string(), eid.to_string()))
+            .copied()
     }
 
     fn endpoint(&self, method: &str) -> String {
@@ -349,7 +392,7 @@ impl TelegramAdapter {
                 .json(&serde_json::json!({
                     "offset": offset,
                     "timeout": 25,
-                    "allowed_updates": ["message", "edited_message"],
+                    "allowed_updates": ["message", "edited_message", "message_reaction"],
                 }));
 
             let resp_res = tokio::select! {
@@ -368,8 +411,21 @@ impl TelegramAdapter {
                                     if let Some(uid) = upd["update_id"].as_i64() {
                                         offset = offset.max(uid + 1);
                                     }
+                                    let secondary_alias = extract_telegram_secondary_alias(upd);
                                     match self.parse_inbound(upd.clone()) {
-                                        Ok(ev) => parsed_batch.push(ev),
+                                        Ok(ev) => {
+                                            if ev.kind == InboundEventKind::Message
+                                                && let Some(alias) = secondary_alias
+                                            {
+                                                handle.record_actor_alias(
+                                                    ev.scope.clone(),
+                                                    ev.actor_id.clone(),
+                                                    alias,
+                                                    ev.ts.saturating_sub(1),
+                                                );
+                                            }
+                                            parsed_batch.push(ev);
+                                        }
                                         Err(e) => {
                                             tracing::debug!(error = %e, "skipping Telegram update");
                                         }
@@ -411,6 +467,32 @@ impl TelegramAdapter {
                                         if should_hydrate && let Ok(_permit) = sem_c.acquire().await
                                         {
                                             for att in ev.attachments.iter_mut().take(4) {
+                                                // L0 Zero-Download check BEFORE calling `getFile`!
+                                                if matches!(
+                                                    att.kind,
+                                                    AttachmentKind::Sticker
+                                                        | AttachmentKind::Image
+                                                        | AttachmentKind::Animation
+                                                ) && let Some(uid) = att
+                                                    .file_unique_id
+                                                    .as_deref()
+                                                    .map(str::trim)
+                                                    .filter(|s| !s.is_empty())
+                                                    && let Some(hint) = handle_c
+                                                        .lookup_l0_media_hint(
+                                                            ev.scope.clone(),
+                                                            uid.to_string(),
+                                                        )
+                                                        .await
+                                                {
+                                                    att.summary = Some(hint.summary_text);
+                                                    if hint.is_known_active_sticker {
+                                                        att.kind = AttachmentKind::Sticker;
+                                                    }
+                                                    if !hint.is_complex_detail {
+                                                        continue;
+                                                    }
+                                                }
                                                 adapter_c
                                                     .hydrate_attachment(
                                                         att,
@@ -423,6 +505,31 @@ impl TelegramAdapter {
                                                 && !rc.unavailable_or_recalled
                                             {
                                                 for att in rc.media.iter_mut().take(2) {
+                                                    if matches!(
+                                                        att.kind,
+                                                        AttachmentKind::Sticker
+                                                            | AttachmentKind::Image
+                                                            | AttachmentKind::Animation
+                                                    ) && let Some(uid) = att
+                                                        .file_unique_id
+                                                        .as_deref()
+                                                        .map(str::trim)
+                                                        .filter(|s| !s.is_empty())
+                                                        && let Some(hint) = handle_c
+                                                            .lookup_l0_media_hint(
+                                                                ev.scope.clone(),
+                                                                uid.to_string(),
+                                                            )
+                                                            .await
+                                                    {
+                                                        att.summary = Some(hint.summary_text);
+                                                        if hint.is_known_active_sticker {
+                                                            att.kind = AttachmentKind::Sticker;
+                                                        }
+                                                        if !hint.is_complex_detail {
+                                                            continue;
+                                                        }
+                                                    }
                                                     adapter_c
                                                         .hydrate_attachment(
                                                             att,
@@ -469,6 +576,10 @@ impl AdapterSeam for TelegramAdapter {
     }
 
     async fn send(&self, action: OutboundAction) -> Result<Option<String>, SeamError> {
+        Ok(self.send_with_receipt(action).await?.message_id)
+    }
+
+    async fn send_with_receipt(&self, action: OutboundAction) -> Result<SendReceipt, SeamError> {
         match action {
             OutboundAction::Text {
                 channel_id,
@@ -506,7 +617,10 @@ impl AdapterSeam for TelegramAdapter {
                 let sent_id = json["result"]["message_id"]
                     .as_i64()
                     .map(|id| id.to_string());
-                Ok(sent_id)
+                Ok(SendReceipt {
+                    message_id: sent_id,
+                    new_platform_ref: None,
+                })
             }
             OutboundAction::Reaction {
                 channel_id,
@@ -535,42 +649,168 @@ impl AdapterSeam for TelegramAdapter {
                         resp.status()
                     )));
                 }
-                Ok(None)
+                Ok(SendReceipt::default())
             }
             OutboundAction::Sticker {
+                scope,
                 channel_id,
+                sticker_scope,
                 file_path,
+                platform_ref,
+                media_kind,
                 reply_to_event_id,
+                topic_anchor_event_id,
                 ..
             } => {
-                let mut payload = serde_json::json!({
-                    "chat_id": parse_tg_id(&channel_id),
-                    "sticker": file_path,
-                });
-                if let Some(rid) = reply_to_event_id
-                    .as_deref()
-                    .and_then(|s| s.parse::<i64>().ok())
-                {
-                    payload["reply_parameters"] = serde_json::json!({ "message_id": rid });
+                if !sticker_scope.starts_with("pack/") && sticker_scope != scope.to_key() {
+                    return Err(SeamError::Adapter(
+                        "sticker scope isolation violation".to_string(),
+                    ));
                 }
-                let resp = self
+                if scope.is_private() && !sticker_scope.starts_with("pack/") {
+                    return Err(SeamError::Adapter(
+                        "group stickers are forbidden in private DMs".to_string(),
+                    ));
+                }
+                let thread_id = self
+                    .lookup_forum_topic(&channel_id, topic_anchor_event_id.as_deref())
+                    .or_else(|| self.lookup_forum_topic(&channel_id, reply_to_event_id.as_deref()));
+                let reply_msg_id = reply_to_event_id
+                    .as_deref()
+                    .and_then(|s| s.parse::<i64>().ok());
+
+                // 1. Prefer zero-upload Telegram native `file_id` dispatched by `media_kind`
+                if let Some(fid) = platform_ref
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let (method, field) = match media_kind.as_str() {
+                        "animation" => ("sendAnimation", "animation"),
+                        "photo" => ("sendPhoto", "photo"),
+                        _ => ("sendSticker", "sticker"),
+                    };
+                    let mut payload = serde_json::json!({
+                        "chat_id": parse_tg_id(&channel_id),
+                        field: fid,
+                    });
+                    if let Some(tid) = thread_id {
+                        payload["message_thread_id"] = serde_json::json!(tid);
+                    }
+                    if let Some(rid) = reply_msg_id {
+                        payload["reply_parameters"] = serde_json::json!({ "message_id": rid });
+                    }
+                    let resp = self
+                        .client
+                        .post(self.endpoint(method))
+                        .json(&payload)
+                        .send()
+                        .await
+                        .map_err(|e| SeamError::Adapter(e.to_string()))?;
+                    if resp.status().is_success() {
+                        let body = resp.json::<serde_json::Value>().await.ok();
+                        let msg_id = body
+                            .as_ref()
+                            .and_then(|v| v["result"]["message_id"].as_i64())
+                            .map(|id| id.to_string());
+                        return Ok(SendReceipt {
+                            message_id: msg_id,
+                            new_platform_ref: None,
+                        });
+                    }
+                    // On HTTP 400 (e.g. rotated bot token), fall through to multipart upload whenever
+                    // a valid local raster/GIF file exists (even if `is_animated` for `.gif`!).
+                    if resp.status() != reqwest::StatusCode::BAD_REQUEST || file_path.is_empty() {
+                        return Err(SeamError::Adapter(format!(
+                            "Telegram {method} HTTP {}",
+                            resp.status()
+                        )));
+                    }
+                }
+
+                // 2. Confined local file multipart upload (runs off Tokio worker; blocks `../../.env` traversal!)
+                let fp_owned = PathBuf::from(&file_path);
+                let root_owned = self.cfg.stickers_root.clone();
+                let (bytes, mime) = tokio::task::spawn_blocking(move || {
+                    read_confined_sticker_bytes(&fp_owned, &root_owned, MAX_IMAGE_BYTES)
+                })
+                .await
+                .map_err(|e| SeamError::Adapter(format!("sticker read join error: {e}")))?
+                .map_err(SeamError::Adapter)?;
+                let (method, field, filename) = match mime {
+                    "image/webp" => ("sendSticker", "sticker", "sticker.webp"),
+                    "image/gif" => ("sendAnimation", "animation", "meme.gif"),
+                    "image/png" => ("sendPhoto", "photo", "meme.png"),
+                    _ => ("sendPhoto", "photo", "meme.jpg"),
+                };
+                let build_form = |field_name: &'static str,
+                                  fname: &'static str,
+                                  mime_str: &'static str,
+                                  raw: Vec<u8>| {
+                    let part = reqwest::multipart::Part::bytes(raw)
+                        .file_name(fname)
+                        .mime_str(mime_str)
+                        .unwrap_or_else(|_| reqwest::multipart::Part::bytes(Vec::new()));
+                    let mut form = reqwest::multipart::Form::new()
+                        .text("chat_id", channel_id.clone())
+                        .part(field_name, part);
+                    if let Some(tid) = thread_id {
+                        form = form.text("message_thread_id", tid.to_string());
+                    }
+                    if let Some(rid) = reply_msg_id {
+                        form = form.text(
+                            "reply_parameters",
+                            serde_json::json!({ "message_id": rid }).to_string(),
+                        );
+                    }
+                    form
+                };
+                let mut resp = self
                     .client
-                    .post(self.endpoint("sendSticker"))
-                    .json(&payload)
+                    .post(self.endpoint(method))
+                    .multipart(build_form(field, filename, mime, bytes.clone()))
                     .send()
                     .await
                     .map_err(|e| SeamError::Adapter(e.to_string()))?;
+                // Fallback `sendSticker -> sendPhoto` on Telegram `STICKER_PNG_DIMENSIONS` HTTP 400:
+                // Telegram `sendPhoto` rejects WebP, so transcode WebP -> PNG off the async worker first!
+                if resp.status() == reqwest::StatusCode::BAD_REQUEST && method == "sendSticker" {
+                    let (photo_bytes, photo_fname, photo_mime) = if mime == "image/webp" {
+                        let png =
+                            tokio::task::spawn_blocking(move || convert_image_bytes_to_png(&bytes))
+                                .await
+                                .map_err(|e| {
+                                    SeamError::Adapter(format!("webp->png join error: {e}"))
+                                })?
+                                .map_err(SeamError::Adapter)?;
+                        (png, "meme.png", "image/png")
+                    } else {
+                        (bytes, filename, mime)
+                    };
+                    resp = self
+                        .client
+                        .post(self.endpoint("sendPhoto"))
+                        .multipart(build_form("photo", photo_fname, photo_mime, photo_bytes))
+                        .send()
+                        .await
+                        .map_err(|e| SeamError::Adapter(e.to_string()))?;
+                }
                 if !resp.status().is_success() {
                     return Err(SeamError::Adapter(format!(
-                        "Telegram sendSticker HTTP {}",
+                        "Telegram multipart {method} HTTP {}",
                         resp.status()
                     )));
                 }
                 let body = resp.json::<serde_json::Value>().await.ok();
                 let msg_id = body
+                    .as_ref()
                     .and_then(|v| v["result"]["message_id"].as_i64())
                     .map(|id| id.to_string());
-                Ok(msg_id)
+                let new_platform_ref = body.as_ref().and_then(extract_telegram_media_file_id);
+                Ok(SendReceipt {
+                    message_id: msg_id,
+                    new_platform_ref,
+                })
             }
         }
     }
@@ -590,6 +830,89 @@ impl AdapterSeam for TelegramAdapter {
     }
 
     fn parse_inbound(&self, raw: serde_json::Value) -> Result<InboundEvent, SeamError> {
+        if let Some(mr) = raw.get("message_reaction").filter(|v| v.is_object()) {
+            let chat = &mr["chat"];
+            let chat_id = chat["id"]
+                .as_i64()
+                .map(|i| i.to_string())
+                .or_else(|| chat["id"].as_str().map(str::to_string))
+                .ok_or_else(|| SeamError::Adapter("missing chat.id on message_reaction".into()))?;
+            let chat_type = chat["type"].as_str().unwrap_or("private");
+            let scope = if chat_type == "private" {
+                ActiveScope::private("telegram", &chat_id)
+            } else {
+                ActiveScope::group("telegram", &chat_id)
+            }
+            .map_err(|e| SeamError::Adapter(e.to_string()))?;
+            let target_id = mr["message_id"]
+                .as_i64()
+                .map(|i| i.to_string())
+                .ok_or_else(|| {
+                    SeamError::Adapter("missing message_id on message_reaction".into())
+                })?;
+            let user_obj = mr.get("user").filter(|v| v.is_object());
+            let (actor_id, actor_name, trust_tier) = if let Some(user) = user_obj {
+                let is_bot = user["is_bot"].as_bool().unwrap_or(false);
+                let aid = user["id"]
+                    .as_i64()
+                    .map(|i| i.to_string())
+                    .unwrap_or_else(|| "unknown".to_string());
+                let aname = user["first_name"]
+                    .as_str()
+                    .or_else(|| user["username"].as_str())
+                    .unwrap_or(&aid)
+                    .to_string();
+                let tier = if is_bot {
+                    TrustTier::Bot
+                } else if chat_type == "private" {
+                    TrustTier::Unknown
+                } else {
+                    self.cfg.default_group_member_tier
+                };
+                (aid, aname, tier)
+            } else {
+                // Anonymous admin / channel reaction: never elevate to Member!
+                (
+                    "unknown".to_string(),
+                    "unknown".to_string(),
+                    TrustTier::Unknown,
+                )
+            };
+            let emoji = mr["new_reaction"].as_array().and_then(|arr| {
+                arr.iter()
+                    .find_map(|r| r["emoji"].as_str().map(str::to_string))
+            });
+            if emoji.is_none() {
+                return Err(SeamError::Adapter(
+                    "ignoring empty Telegram message_reaction removal".into(),
+                ));
+            }
+            let ts = mr["date"]
+                .as_i64()
+                .map(|s| s.saturating_mul(1_000))
+                .unwrap_or_else(now_ms);
+            return Ok(InboundEvent {
+                event_id: format!("tg-react-{target_id}-{actor_id}-{ts}"),
+                seq: None,
+                ts,
+                platform: "telegram".to_string(),
+                scope,
+                channel_id: chat_id,
+                actor_id,
+                actor_name,
+                trust_tier,
+                kind: InboundEventKind::Reaction,
+                text: emoji,
+                reply_to_event_id: None,
+                target_event_id: Some(target_id),
+                mentions_bot: false,
+                attachments: Vec::new(),
+                reply_context: None,
+                forward_context: None,
+                media_group_id: None,
+            });
+        }
+
         let (kind, msg) = if let Some(m) = raw.get("message") {
             (InboundEventKind::Message, m)
         } else if let Some(m) = raw.get("edited_message") {
@@ -669,6 +992,12 @@ impl AdapterSeam for TelegramAdapter {
         let forward_context = parse_telegram_forward_context(msg);
 
         // Ignore implicit forum-topic creation reply (`reply_to_message` pointing to topic starter banner).
+        if msg["is_topic_message"].as_bool() == Some(true)
+            && let Some(tid) = msg["message_thread_id"].as_i64()
+            && let Some(mid) = msg["message_id"].as_i64()
+        {
+            self.record_forum_topic(&chat_id, &mid.to_string(), tid);
+        }
         let is_implicit_topic_reply = msg["is_topic_message"].as_bool() == Some(true)
             && msg["reply_to_message"]["message_id"].as_i64().is_some()
             && msg["reply_to_message"]["message_id"].as_i64() == msg["message_thread_id"].as_i64()
@@ -743,6 +1072,18 @@ impl AdapterSeam for TelegramAdapter {
     }
 }
 
+/// Extracts Telegram `@username` as a secondary alias whenever present so both display name
+/// (`first_name last_name`) and `@username` bind to the same immutable Telegram `user.id`.
+pub fn extract_telegram_secondary_alias(raw: &serde_json::Value) -> Option<String> {
+    let msg = raw.get("message").or_else(|| raw.get("edited_message"))?;
+    let username = msg["from"]["username"].as_str()?.trim();
+    if username.is_empty() {
+        None
+    } else {
+        Some(format!("@{}", username.trim_start_matches('@')))
+    }
+}
+
 fn format_tg_user_name(user: &serde_json::Value) -> String {
     let first = user["first_name"].as_str().unwrap_or("");
     let last = user["last_name"].as_str().unwrap_or("");
@@ -813,11 +1154,13 @@ fn parse_telegram_attachments(msg: &serde_json::Value) -> Vec<AttachmentRef> {
         att.file_size = st["file_size"].as_u64();
         att.caption = emoji.map(str::to_string);
         att.summary = label;
+        // Always preserve `file_id` in `local_path` (even for `.tgs`/`.webm` animated stickers!)
+        // so `StickerEngine` can store `platform_ref` for zero-upload `sendSticker` playback.
+        // (`hydrate_attachment` checks `!att.is_animated` so `.tgs`/`.webm` bytes are never sent to static VLMs.)
+        att.local_path = Some(fid.to_string());
         if is_animated {
-            // Do NOT send .tgs (Lottie JSON) or .webm as static image; hydrate static thumbnail instead!
             att.thumbnail_url = st["thumbnail"]["file_id"].as_str().map(str::to_string);
         } else {
-            att.local_path = Some(fid.to_string());
             att.mime_type = Some("image/webp".to_string());
         }
         attachments.push(att);
@@ -1179,6 +1522,22 @@ fn now_ms() -> i64 {
         .as_millis() as i64
 }
 
+fn extract_telegram_media_file_id(resp_json: &serde_json::Value) -> Option<String> {
+    let result = &resp_json["result"];
+    result["sticker"]["file_id"]
+        .as_str()
+        .or_else(|| result["animation"]["file_id"].as_str())
+        .or_else(|| {
+            result["photo"]
+                .as_array()
+                .and_then(|arr| arr.last())
+                .and_then(|p| p["file_id"].as_str())
+        })
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
 fn parse_tg_id(s: &str) -> serde_json::Value {
     if let Ok(n) = s.parse::<i64>() {
         serde_json::json!(n)
@@ -1413,7 +1772,8 @@ mod tests {
         );
 
         // 3. Animation + duplicate `document` field produces ONLY 1 Animation attachment (not 2!)
-        //    and animated `.tgs` sticker uses static `thumbnail` instead of raw file_id!
+        //    and animated `.tgs` sticker preserves `file_id` in `local_path` for `sendSticker` playback
+        //    while providing static `thumbnail_url` for Vision hydration!
         let anim_upd = serde_json::json!({
             "update_id": 2003,
             "message": {
@@ -1457,7 +1817,7 @@ mod tests {
                 .iter()
                 .any(|a| a.kind == AttachmentKind::Sticker
                     && a.is_animated
-                    && a.local_path.is_none()
+                    && a.local_path.as_deref() == Some("tgs-1")
                     && a.thumbnail_url.as_deref() == Some("tgs-thumb-1"))
         );
         assert!(
@@ -1524,5 +1884,80 @@ mod tests {
             }
         });
         assert!(adapter.parse_inbound(live_loc_edit).is_err());
+
+        // 5. Telegram `message_reaction` update parses into `InboundEventKind::Reaction`
+        //    for passive sticker feedback loop.
+        let reaction_upd = serde_json::json!({
+            "update_id": 2006,
+            "message_reaction": {
+                "chat": { "id": -1001234567890_i64, "type": "supergroup" },
+                "message_id": 88,
+                "user": { "id": 777, "is_bot": false, "first_name": "老王" },
+                "date": 1_700_000_200,
+                "old_reaction": [],
+                "new_reaction": [{ "type": "emoji", "emoji": "😂" }]
+            }
+        });
+        let react_ev = adapter.parse_inbound(reaction_upd).unwrap();
+        assert_eq!(react_ev.kind, InboundEventKind::Reaction);
+        assert_eq!(react_ev.target_event_id.as_deref(), Some("88"));
+        assert_eq!(react_ev.text.as_deref(), Some("😂"));
+
+        // Bot reactions must be tagged `TrustTier::Bot`, anonymous reactions `TrustTier::Unknown`,
+        // and empty reaction removals must be ignored!
+        let bot_react = serde_json::json!({
+            "update_id": 2007,
+            "message_reaction": {
+                "chat": { "id": -1001234567890_i64, "type": "supergroup" },
+                "message_id": 88,
+                "user": { "id": 555, "is_bot": true, "first_name": "SpamBot" },
+                "date": 1_700_000_201,
+                "old_reaction": [],
+                "new_reaction": [{ "type": "emoji", "emoji": "😂" }]
+            }
+        });
+        assert_eq!(
+            adapter.parse_inbound(bot_react).unwrap().trust_tier,
+            TrustTier::Bot
+        );
+        let anon_react = serde_json::json!({
+            "update_id": 2008,
+            "message_reaction": {
+                "chat": { "id": -1001234567890_i64, "type": "supergroup" },
+                "message_id": 88,
+                "date": 1_700_000_202,
+                "old_reaction": [],
+                "new_reaction": [{ "type": "emoji", "emoji": "😂" }]
+            }
+        });
+        assert_eq!(
+            adapter.parse_inbound(anon_react).unwrap().trust_tier,
+            TrustTier::Unknown
+        );
+        let empty_remove = serde_json::json!({
+            "update_id": 2009,
+            "message_reaction": {
+                "chat": { "id": -1001234567890_i64, "type": "supergroup" },
+                "message_id": 88,
+                "user": { "id": 777, "is_bot": false, "first_name": "老王" },
+                "date": 1_700_000_203,
+                "old_reaction": [{ "type": "emoji", "emoji": "😂" }],
+                "new_reaction": []
+            }
+        });
+        assert!(adapter.parse_inbound(empty_remove).is_err());
+
+        // Secondary alias extraction captures Telegram `@username`
+        let with_username = serde_json::json!({
+            "message": { "from": { "id": 777, "first_name": "老王", "username": "laowang_dev" } }
+        });
+        assert_eq!(
+            extract_telegram_secondary_alias(&with_username).as_deref(),
+            Some("@laowang_dev")
+        );
+        let without_username = serde_json::json!({
+            "message": { "from": { "id": 777, "first_name": "老王" } }
+        });
+        assert!(extract_telegram_secondary_alias(&without_username).is_none());
     }
 }

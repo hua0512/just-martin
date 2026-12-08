@@ -1,0 +1,54 @@
+{
+  "servers": {
+    "github-docs": {
+      "transport": "streamable-http",
+      "url": "https://api.example-mcp.dev/mcp",
+      "allowLocalhost": false,
+      "headerEnvs": {
+        "Authorization": "GITHUB_MCP_AUTH"
+      },
+      "pinPolicy": "strict",
+      "startup": "on_demand",
+      "idleTtlSecs": 600,
+      "sessionIsolation": "shared_stateless",
+      "scopePolicy": "all",
+      "minTrustTier": "MEMBER",
+      "defaultMutability": "side_effecting",
+      "maxInflight": 4,
+      "timeoutMs": 12000,
+      "domainLabel": "github",
+      "tools": {
+        "search_issues": {
+          "exposure": "hot",
+          "mutability": "read_only",
+          "cacheTtlSecs": 120,
+          "aliases": ["github", "issue", "工单"]
+        },
+        "create_issue": {
+          "exposure": "catalog",
+          "mutability": "side_effecting",
+          "minTrustTier": "OWNER",
+          "scopePolicy": "private_only",
+          "aliases": ["提issue", "新建issue", "create issue"]
+        }
+      }
+    },
+    "local-notes": {
+      "transport": "stdio",
+      "command": "node",
+      "args": ["./tools/notes-mcp/dist/index.js"],
+      "envPass": [],
+      "env": {
+        "NOTES_DIR": "./data/notes"
+      },
+      "pinPolicy": "tofu",
+      "startup": "on_demand",
+      "idleTtlSecs": 600,
+      "sessionIsolation": "per_scope",
+      "scopePolicy": "private_only",
+      "minTrustTier": "OWNER",
+      "defaultMutability": "side_effecting",
+      "domainLabel": "notes"
+    }
+  }
+}
