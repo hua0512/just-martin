@@ -16,12 +16,13 @@ use crate::skills::web_read::{
 };
 use crate::stickers::hash::read_confined_sticker_bytes;
 use async_trait::async_trait;
-use futures_util::StreamExt;
+use futures_util::{SinkExt, StreamExt};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tokio::sync::{Semaphore, mpsc};
+use tokio::sync::{Semaphore, mpsc, oneshot};
+use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tokio_util::sync::CancellationToken;
@@ -90,6 +91,11 @@ impl OneBotV11Config {
 pub struct OneBotV11Adapter {
     client: reqwest::Client,
     cfg: OneBotV11Config,
+    /// Outbound channel for sending OneBot v11 JSON action frames over the live WebSocket
+    /// when `cfg.http_base` is empty (supports WS-only NapCat deployments with zero HTTP server).
+    ws_tx: Mutex<Option<mpsc::Sender<String>>>,
+    /// Pending OneBot v11 WS action responses keyed by unique `echo` token.
+    ws_pending: Mutex<HashMap<String, oneshot::Sender<serde_json::Value>>>,
 }
 
 impl OneBotV11Adapter {
@@ -99,7 +105,62 @@ impl OneBotV11Adapter {
             .timeout(Duration::from_secs(15))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
-        Self { client, cfg }
+        Self {
+            client,
+            cfg,
+            ws_tx: Mutex::new(None),
+            ws_pending: Mutex::new(HashMap::new()),
+        }
+    }
+
+    async fn call_action_ws(
+        &self,
+        action: &str,
+        body: serde_json::Value,
+    ) -> Result<serde_json::Value, SeamError> {
+        let tx = {
+            let guard = self.ws_tx.lock().unwrap_or_else(|e| e.into_inner());
+            guard.clone()
+        }
+        .ok_or_else(|| SeamError::Adapter("OneBot v11 WebSocket is not connected".to_string()))?;
+
+        let echo = format!("jm-{}", uuid::Uuid::new_v4().simple());
+        let payload = serde_json::json!({
+            "action": action.trim_start_matches('/'),
+            "params": body,
+            "echo": echo,
+        })
+        .to_string();
+
+        let (resp_tx, resp_rx) = oneshot::channel();
+        {
+            let mut pending = self.ws_pending.lock().unwrap_or_else(|e| e.into_inner());
+            pending.insert(echo.clone(), resp_tx);
+        }
+
+        if let Err(e) = tx.send(payload).await {
+            let mut pending = self.ws_pending.lock().unwrap_or_else(|e| e.into_inner());
+            pending.remove(&echo);
+            return Err(SeamError::Adapter(format!(
+                "OneBot v11 WS send failed for `{action}`: {e}"
+            )));
+        }
+
+        let res = tokio::time::timeout(Duration::from_secs(15), resp_rx).await;
+        match res {
+            Ok(Ok(json)) => {
+                validate_onebot_action_response(action, &json)?;
+                Ok(json)
+            }
+            Ok(Err(_)) => Err(SeamError::Adapter(format!(
+                "OneBot v11 WS disconnected while awaiting `{action}`"
+            ))),
+            Err(_) => {
+                let mut pending = self.ws_pending.lock().unwrap_or_else(|e| e.into_inner());
+                pending.remove(&echo);
+                Err(SeamError::Timeout(15_000))
+            }
+        }
     }
 
     async fn call_action(
@@ -107,6 +168,9 @@ impl OneBotV11Adapter {
         action: &str,
         body: serde_json::Value,
     ) -> Result<serde_json::Value, SeamError> {
+        if self.cfg.http_base.trim().is_empty() {
+            return self.call_action_ws(action, body).await;
+        }
         let url = format!(
             "{}/{}",
             self.cfg.http_base.trim_end_matches('/'),
@@ -506,9 +570,31 @@ impl OneBotV11Adapter {
             };
 
             match connect_res {
-                Ok(Ok((mut ws_stream, _))) => {
+                Ok(Ok((ws_stream, _))) => {
                     tracing::info!("connected to OneBot v11 WebSocket");
                     backoff_secs = 1;
+                    let (mut ws_write, mut ws_read) = ws_stream.split();
+                    let (out_tx, mut out_rx) = mpsc::channel::<String>(64);
+                    {
+                        let mut guard = self.ws_tx.lock().unwrap_or_else(|e| e.into_inner());
+                        *guard = Some(out_tx);
+                    }
+                    let writer_shutdown = shutdown.clone();
+                    let writer_handle = tokio::spawn(async move {
+                        loop {
+                            tokio::select! {
+                                _ = writer_shutdown.cancelled() => break,
+                                msg = out_rx.recv() => match msg {
+                                    Some(payload) => {
+                                        if ws_write.send(WsMessage::Text(payload.into())).await.is_err() {
+                                            break;
+                                        }
+                                    }
+                                    None => break,
+                                }
+                            }
+                        }
+                    });
                     // Per-scope bounded FIFO hydrators keep WS reading completely non-blocking so slow
                     // ASR / `get_forward_msg` RPCs never freeze pings, stall other chats, or delay urgent `Recall`!
                     let hydrator_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_HYDRATIONS));
@@ -517,7 +603,7 @@ impl OneBotV11Adapter {
                     loop {
                         let next_msg = tokio::select! {
                             _ = shutdown.cancelled() => break,
-                            m = tokio::time::timeout(WS_READ_WATCHDOG_TIMEOUT, ws_stream.next()) => m,
+                            m = tokio::time::timeout(WS_READ_WATCHDOG_TIMEOUT, ws_read.next()) => m,
                         };
                         match next_msg {
                             Err(_) => {
@@ -530,10 +616,33 @@ impl OneBotV11Adapter {
                                 let Ok(txt) = msg.to_text() else {
                                     continue;
                                 };
+                                if txt.len() > MAX_ONEBOT_ACTION_RESPONSE_BYTES {
+                                    tracing::warn!(
+                                        bytes = txt.len(),
+                                        "dropping oversized OneBot v11 WS text frame"
+                                    );
+                                    continue;
+                                }
                                 let Ok(json) = serde_json::from_str::<serde_json::Value>(txt)
                                 else {
                                     continue;
                                 };
+                                // Deliver correlated WS action responses (`echo`) before inbound event parsing!
+                                if json.get("post_type").is_none()
+                                    && let Some(echo_id) = json.get("echo").and_then(|e| e.as_str())
+                                {
+                                    let tx_opt = {
+                                        let mut pending = self
+                                            .ws_pending
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner());
+                                        pending.remove(echo_id)
+                                    };
+                                    if let Some(resp_tx) = tx_opt {
+                                        let _ = resp_tx.send(json);
+                                    }
+                                    continue;
+                                }
                                 if json["post_type"].as_str() == Some("meta_event") {
                                     continue;
                                 }
@@ -618,6 +727,15 @@ impl OneBotV11Adapter {
                             }
                         }
                     }
+                    {
+                        let mut guard = self.ws_tx.lock().unwrap_or_else(|e| e.into_inner());
+                        *guard = None;
+                    }
+                    {
+                        let mut pending = self.ws_pending.lock().unwrap_or_else(|e| e.into_inner());
+                        pending.clear();
+                    }
+                    writer_handle.abort();
                 }
                 Ok(Err(e)) => {
                     tracing::warn!(error = %e, backoff_secs, "OneBot v11 WS connect failed");
@@ -2104,5 +2222,91 @@ mod tests {
             "sender": { "card": "老王", "nickname": "老王" }
         });
         assert!(extract_onebot_secondary_alias(&same_card).is_none());
+    }
+
+    #[tokio::test]
+    async fn onebot_v11_ws_echo_rpc_sends_actions_without_http_server() {
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            if let Some(Ok(WsMessage::Text(txt))) = ws.next().await {
+                let req: serde_json::Value = serde_json::from_str(&txt).unwrap();
+                assert_eq!(req["action"].as_str(), Some("send_group_msg"));
+                let echo = req["echo"].as_str().unwrap().to_string();
+                let resp = serde_json::json!({
+                    "status": "ok",
+                    "retcode": 0,
+                    "data": { "message_id": 424242 },
+                    "echo": echo,
+                });
+                ws.send(WsMessage::Text(resp.to_string().into()))
+                    .await
+                    .unwrap();
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        });
+
+        let mut cfg = OneBotV11Config::new(String::new(), "2107923973".into());
+        cfg.ws_url = Some(format!("ws://{addr}"));
+        let adapter = Arc::new(OneBotV11Adapter::new(cfg));
+
+        let fw = crate::harness::firewall::ScopeFirewall::default();
+        let dir = tempfile::tempdir().unwrap();
+        let mem = Arc::new(
+            crate::memory::store::ScopedMemoryStore::open_in_memory(dir.path(), fw.clone())
+                .unwrap(),
+        );
+        let router = Arc::new(crate::decision::DecisionRouter::new(
+            vec![Arc::new(crate::decision::System0RulesProvider::new())],
+            Duration::from_millis(500),
+        ));
+        let engine = Arc::new(crate::cognition::SocialEngine::new(
+            fw,
+            mem,
+            router,
+            Arc::new(crate::cognition::MockFastLlm),
+            "test".into(),
+        ));
+        let (_rt, handle) = crate::runtime::AgentRuntime::new(
+            engine,
+            Arc::clone(&adapter) as Arc<dyn AdapterSeam>,
+            crate::runtime::RuntimeConfig::default(),
+        );
+
+        let shutdown = CancellationToken::new();
+        let loop_adapter = Arc::clone(&adapter);
+        let loop_shutdown = shutdown.clone();
+        let ws_task = tokio::spawn(async move {
+            let _ = loop_adapter.run_ws_loop(handle, loop_shutdown).await;
+        });
+
+        // Wait briefly for WS connection to register `ws_tx`
+        for _ in 0..40 {
+            if adapter.ws_tx.lock().unwrap().is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+
+        let receipt = adapter
+            .send_with_receipt(OutboundAction::Text {
+                scope: ActiveScope::group("qq", "591789178").unwrap(),
+                channel_id: "591789178".into(),
+                text: "hello over ws".into(),
+                reply_to_event_id: None,
+                typing_delay_ms: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(receipt.message_id.as_deref(), Some("424242"));
+
+        shutdown.cancel();
+        let _ = ws_task.await;
+        let _ = server.await;
     }
 }

@@ -998,7 +998,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         Some(capture) => Arc::clone(capture) as Arc<dyn LlmSeam>,
         None => llm,
     };
-    let persona = PersonaRegistry::load_or_fallback("data/persona", DEFAULT_PERSONA);
+    let persona_dir = env_non_empty("PERSONA_DIR").unwrap_or_else(|| "data/persona".to_string());
+    let persona = PersonaRegistry::load_or_fallback(&persona_dir, DEFAULT_PERSONA);
 
     let search_seam = build_search(quirks_cfg.as_ref());
     // Never fire live network embedding calls inside deterministic Golden Snapshot `eval` runs.
@@ -1563,11 +1564,25 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                     "SHADOW MODE: gate decisions are logged, nothing will be sent to the chat"
                 );
             }
+            let live_allow_scopes: Option<std::collections::HashSet<String>> =
+                env_non_empty("JUST_MARTIN_ALLOW_SCOPES").map(|raw| {
+                    raw.split(',')
+                        .map(|s| s.trim().replace("__", "/"))
+                        .filter(|s| !s.is_empty())
+                        .collect()
+                });
+            if let Some(ref allow) = live_allow_scopes {
+                tracing::info!(
+                    allow_scopes = ?allow,
+                    "scope allowlist active: all other scopes will run in shadow mode"
+                );
+            }
             let rt_cfg = RuntimeConfig {
                 reminder_poll_interval: (reminder_secs > 0)
                     .then(|| Duration::from_secs(reminder_secs)),
                 dream_interval: (dream_secs > 0).then(|| Duration::from_secs(dream_secs)),
                 shadow,
+                live_allow_scopes,
                 max_concurrent_frames: env::var("MAX_CONCURRENT_FRAMES")
                     .ok()
                     .and_then(|v| v.parse().ok())
@@ -1609,12 +1624,31 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                     let _ = poller.await;
                 }
                 "onebot" | "qq" => {
-                    let http_base = env::var("ONEBOT_HTTP_URL")
-                        .unwrap_or_else(|_| "http://127.0.0.1:3000".to_string());
+                    let ws_url = env_non_empty("ONEBOT_WS_URL");
+                    let http_base = env_non_empty("ONEBOT_HTTP_URL").unwrap_or_else(|| {
+                        if ws_url.is_some() {
+                            String::new()
+                        } else {
+                            "http://127.0.0.1:3000".to_string()
+                        }
+                    });
                     let self_id = env::var("ONEBOT_SELF_ID").unwrap_or_default();
                     let mut ob_cfg = OneBotV11Config::new(http_base, self_id);
-                    ob_cfg.ws_url = env::var("ONEBOT_WS_URL").ok();
-                    ob_cfg.access_token = env::var("ONEBOT_ACCESS_TOKEN").ok();
+                    ob_cfg.ws_url = ws_url;
+                    ob_cfg.access_token = env_non_empty("ONEBOT_ACCESS_TOKEN");
+                    if let Some(raw_aliases) = env_non_empty("ONEBOT_ALIASES") {
+                        let parsed: Vec<String> = raw_aliases
+                            .split(',')
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                            .collect();
+                        if !parsed.is_empty() {
+                            ob_cfg.aliases = parsed;
+                        }
+                    } else if !engine_arc.persona.manifest.identity.aliases.is_empty() {
+                        ob_cfg.aliases = engine_arc.persona.manifest.identity.aliases.clone();
+                    }
                     ob_cfg.asr = asr_seam;
                     ob_cfg.stickers_root = stickers_root.clone();
                     let adapter = Arc::new(OneBotV11Adapter::new(ob_cfg));

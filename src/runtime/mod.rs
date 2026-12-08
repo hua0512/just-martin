@@ -15,7 +15,7 @@ use crate::harness::scheduler::{ChannelScheduler, DebounceConfig, ScheduledFrame
 use crate::memory::dreaming::DreamingRunner;
 use crate::memory::embedding::EmbeddingIndexer;
 use crate::memory::store::{ReplyLookup, ScopedMemoryStore};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::{Semaphore, mpsc};
@@ -33,6 +33,9 @@ pub struct RuntimeConfig {
     pub defer_slow_worker: bool,
     /// Observe-only: classify and log every frame but never reply, react, delegate or remind.
     pub shadow: bool,
+    /// Optional live-speaking scope allowlist (`group/<platform>/<id>` or `private/<platform>/<id>`).
+    /// When `Some`, scopes outside this set run in shadow mode automatically (safe co-deployment alongside other bots).
+    pub live_allow_scopes: Option<HashSet<String>>,
     /// How many frames may run the pipeline (classifier + voice model) at once across all chats.
     /// Further frames wait their turn, so a burst across many chats shows up as latency instead
     /// of a stampede of provider calls and rate-limit failures. Recalls never wait.
@@ -48,6 +51,7 @@ impl Default for RuntimeConfig {
             send_max_retries: 2,
             defer_slow_worker: true,
             shadow: false,
+            live_allow_scopes: None,
             max_concurrent_frames: 16,
         }
     }
@@ -205,6 +209,7 @@ impl AgentRuntime {
             let adapter = Arc::clone(&self.adapter);
             let cancel = shutdown.clone();
             let retries = self.cfg.send_max_retries;
+            let live_allow = self.cfg.live_allow_scopes.clone();
             tokio::spawn(async move {
                 let mut ticker = tokio::time::interval(period);
                 ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -212,7 +217,7 @@ impl AgentRuntime {
                     tokio::select! {
                         _ = cancel.cancelled() => break,
                         _ = ticker.tick() => {
-                            if let Err(e) = dispatch_due_reminders(&engine, &adapter, retries, &cancel).await {
+                            if let Err(e) = dispatch_due_reminders(&engine, &adapter, retries, live_allow.as_ref(), &cancel).await {
                                 tracing::warn!(error = %e, "reminder poll tick failed");
                             }
                         }
@@ -313,7 +318,12 @@ impl AgentRuntime {
             let adapter = Arc::clone(&self.adapter);
             let slow_map = Arc::clone(&self.active_slow_cancels);
             let defer_slow = self.cfg.defer_slow_worker;
-            let shadow = self.cfg.shadow;
+            let scope_allowed_live = self
+                .cfg
+                .live_allow_scopes
+                .as_ref()
+                .is_none_or(|allow| allow.contains(&scheduled.frame.scope.to_key()));
+            let shadow = self.cfg.shadow || !scope_allowed_live;
             let retries = self.cfg.send_max_retries;
             let global_shutdown = shutdown.clone();
             let frame_slots = Arc::clone(&frame_slots);
@@ -837,6 +847,7 @@ async fn dispatch_due_reminders(
     engine: &Arc<SocialEngine>,
     adapter: &Arc<dyn AdapterSeam>,
     max_retries: usize,
+    live_allow_scopes: Option<&HashSet<String>>,
     cancel: &CancellationToken,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let now = now_ms();
@@ -847,6 +858,9 @@ async fn dispatch_due_reminders(
     })
     .await??;
     for rem in due {
+        if live_allow_scopes.is_some_and(|allow| !allow.contains(&rem.scope.to_key())) {
+            continue;
+        }
         let channel_id = if !rem.channel_id.is_empty() {
             rem.channel_id.clone()
         } else {
@@ -1044,6 +1058,7 @@ mod tests {
             send_max_retries: 1,
             defer_slow_worker: true,
             shadow: false,
+            live_allow_scopes: None,
             max_concurrent_frames: 16,
         };
 
@@ -1235,6 +1250,7 @@ mod tests {
             send_max_retries: 0,
             defer_slow_worker: true,
             shadow: false,
+            live_allow_scopes: None,
             max_concurrent_frames: 16,
         };
         let (runtime, handle) = AgentRuntime::new(engine, adapter, cfg);
@@ -1370,6 +1386,7 @@ mod tests {
             send_max_retries: 0,
             defer_slow_worker: true,
             shadow: false,
+            live_allow_scopes: None,
             max_concurrent_frames: 16,
         };
         let (runtime, handle) = AgentRuntime::new(engine, adapter, cfg);
@@ -1477,6 +1494,7 @@ mod tests {
             send_max_retries: 0,
             defer_slow_worker: true,
             shadow: false,
+            live_allow_scopes: None,
             max_concurrent_frames: 2,
         };
         let (runtime, handle) = AgentRuntime::new(engine, adapter, cfg);
@@ -1616,6 +1634,7 @@ mod tests {
             send_max_retries: 1,
             defer_slow_worker: true,
             shadow: false,
+            live_allow_scopes: None,
             max_concurrent_frames: 4,
         };
 
