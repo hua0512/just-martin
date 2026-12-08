@@ -2,11 +2,10 @@ use crate::core::seams::{
     GenerateTextInput, GenerateTextOutput, LlmSeam, SeamError, ToolCallContext, ToolLoopInput,
     ToolLoopOutput,
 };
-use crate::core::types::{DecisionMediaPart, LlmTier, TokenUsage};
+use crate::core::types::{DecisionMediaPart, TokenUsage};
 use crate::harness::firewall::escape_xml_text;
 use async_trait::async_trait;
 use serde::Deserialize;
-use std::sync::Arc;
 use std::time::Duration;
 
 /// Configuration for `AnthropicCompatibleLlm` (`/v1/messages` with explicit KV-Cache breakpoints).
@@ -17,6 +16,33 @@ pub struct AnthropicConfig {
     pub model: String,
     pub temperature: f64,
     pub cache_breakpoints: Vec<String>,
+    /// Optional custom HTTP headers (e.g. `anthropic-beta`, custom gateway auth headers).
+    pub extra_headers: Vec<(String, String)>,
+    /// Optional extra top-level JSON fields merged into outbound request bodies.
+    pub extra_body: Option<serde_json::Map<String, serde_json::Value>>,
+    /// Optional per-profile request timeout override.
+    pub timeout: Option<Duration>,
+}
+
+impl AnthropicConfig {
+    pub fn new(
+        endpoint: String,
+        api_key: String,
+        model: String,
+        temperature: f64,
+        cache_breakpoints: Vec<String>,
+    ) -> Self {
+        Self {
+            endpoint,
+            api_key,
+            model,
+            temperature,
+            cache_breakpoints,
+            extra_headers: Vec::new(),
+            extra_body: None,
+            timeout: None,
+        }
+    }
 }
 
 /// Anthropic Messages API client supporting:
@@ -31,9 +57,10 @@ pub struct AnthropicCompatibleLlm {
 
 impl AnthropicCompatibleLlm {
     pub fn new(cfg: AnthropicConfig) -> Self {
+        let timeout = cfg.timeout.unwrap_or(Duration::from_secs(90));
         let client = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(8))
-            .timeout(Duration::from_secs(90))
+            .timeout(timeout)
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
         Self { client, cfg }
@@ -192,6 +219,15 @@ pub fn build_anthropic_payload(
     if !system_blocks.is_empty() {
         body["system"] = serde_json::Value::Array(system_blocks);
     }
+    if let Some(extra) = cfg.extra_body.as_ref()
+        && let Some(obj) = body.as_object_mut()
+    {
+        for (k, v) in extra {
+            if !matches!(k.as_str(), "model" | "messages" | "system") {
+                obj.insert(k.clone(), v.clone());
+            }
+        }
+    }
     body
 }
 
@@ -236,12 +272,17 @@ impl LlmSeam for AnthropicCompatibleLlm {
         input: GenerateTextInput,
     ) -> Result<GenerateTextOutput, SeamError> {
         let body = build_anthropic_payload(&self.cfg, &input);
-        let req = self
+        let mut req = self
             .client
             .post(&self.cfg.endpoint)
-            .header("x-api-key", &self.cfg.api_key)
-            .header("anthropic-version", "2023-06-01")
-            .json(&body);
+            .header("anthropic-version", "2023-06-01");
+        if !self.cfg.api_key.is_empty() {
+            req = req.header("x-api-key", &self.cfg.api_key);
+        }
+        for (hk, hv) in &self.cfg.extra_headers {
+            req = req.header(hk, hv);
+        }
+        let req = req.json(&body);
 
         let parsed: AnthropicResp = tokio::select! {
             _ = input.cancel.cancelled() => return Err(SeamError::Cancelled),
@@ -302,17 +343,25 @@ impl LlmSeam for AnthropicCompatibleLlm {
             vec![system_block]
         };
 
+        let mut initial_blocks = vec![serde_json::json!({ "type": "text", "text": input.goal })];
+        for media in &input.media {
+            if let Some(img_block) = media_to_anthropic_block(media) {
+                initial_blocks.push(img_block);
+            }
+        }
         let mut messages: Vec<serde_json::Value> = vec![serde_json::json!({
             "role": "user",
-            "content": [{ "type": "text", "text": input.goal }],
+            "content": initial_blocks,
         })];
 
         let ctx = ToolCallContext {
             active_scope: input.active_scope,
             channel_id: input.channel_id,
             trigger_event_id: input.trigger_event_id,
+            source_event_ids: input.source_event_ids,
             requester_id: input.requester_id,
             effective_tier: input.effective_tier,
+            search_depth: input.search_depth,
         };
 
         let max_steps = input.max_steps.clamp(1, 12);
@@ -347,12 +396,30 @@ impl LlmSeam for AnthropicCompatibleLlm {
                 }
             }
 
-            let req = self
+            if let Some(extra) = self.cfg.extra_body.as_ref()
+                && let Some(obj) = body.as_object_mut()
+            {
+                for (k, v) in extra {
+                    if !matches!(
+                        k.as_str(),
+                        "model" | "messages" | "system" | "tools" | "tool_choice"
+                    ) {
+                        obj.insert(k.clone(), v.clone());
+                    }
+                }
+            }
+
+            let mut req = self
                 .client
                 .post(&self.cfg.endpoint)
-                .header("x-api-key", &self.cfg.api_key)
-                .header("anthropic-version", "2023-06-01")
-                .json(&body);
+                .header("anthropic-version", "2023-06-01");
+            if !self.cfg.api_key.is_empty() {
+                req = req.header("x-api-key", &self.cfg.api_key);
+            }
+            for (hk, hv) in &self.cfg.extra_headers {
+                req = req.header(hk, hv);
+            }
+            let req = req.json(&body);
 
             let parsed: AnthropicResp = tokio::select! {
                 _ = input.cancel.cancelled() => return Err(SeamError::Cancelled),
@@ -472,58 +539,22 @@ impl LlmSeam for AnthropicCompatibleLlm {
     }
 }
 
-/// Multi-provider `LlmSeam` router pairing heterogeneous Fast (`VoiceFast`), Strong (`WorkerStrong`),
-/// and Vision (`LlmTier::Vision`) backends behind the single Seam 3 trait
-/// (e.g., DeepSeek `OpenAiCompatibleLlm` for Fast + Claude `AnthropicCompatibleLlm` for Strong/Vision).
-pub struct TieredLlmRouter {
-    fast: Arc<dyn LlmSeam>,
-    strong: Arc<dyn LlmSeam>,
-    vision: Arc<dyn LlmSeam>,
-}
-
-impl TieredLlmRouter {
-    pub fn new(fast: Arc<dyn LlmSeam>, strong: Arc<dyn LlmSeam>, vision: Arc<dyn LlmSeam>) -> Self {
-        Self {
-            fast,
-            strong,
-            vision,
-        }
-    }
-}
-
-#[async_trait]
-impl LlmSeam for TieredLlmRouter {
-    async fn generate_text(
-        &self,
-        input: GenerateTextInput,
-    ) -> Result<GenerateTextOutput, SeamError> {
-        match input.tier {
-            LlmTier::Fast => self.fast.generate_text(input).await,
-            LlmTier::Strong => self.strong.generate_text(input).await,
-            LlmTier::Vision => self.vision.generate_text(input).await,
-        }
-    }
-
-    async fn run_tool_loop(&self, input: ToolLoopInput) -> Result<ToolLoopOutput, SeamError> {
-        self.strong.run_tool_loop(input).await
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::types::{ChatTurn, FourZonePrompt};
+    use crate::core::types::{ChatTurn, FourZonePrompt, LlmTier};
+    use std::sync::Arc;
     use tokio_util::sync::CancellationToken;
 
     #[test]
     fn anthropic_payload_places_cache_control_breakpoints_on_zones_1_2_3_and_media() {
-        let cfg = AnthropicConfig {
-            endpoint: "https://api.anthropic.com/v1/messages".into(),
-            api_key: "test".into(),
-            model: "claude-sonnet-4-5".into(),
-            temperature: 0.4,
-            cache_breakpoints: vec!["zone1".into(), "zone2".into(), "zone3".into()],
-        };
+        let cfg = AnthropicConfig::new(
+            "https://api.anthropic.com/v1/messages".into(),
+            "test".into(),
+            "claude-sonnet-5-5".into(),
+            0.4,
+            vec!["zone1".into(), "zone2".into(), "zone3".into()],
+        );
         let input = GenerateTextInput {
             tier: LlmTier::Vision,
             prompt: FourZonePrompt {
@@ -688,22 +719,26 @@ mod tests {
             }
         });
 
-        let llm = AnthropicCompatibleLlm::new(AnthropicConfig {
-            endpoint: format!("http://{addr}/v1/messages"),
-            api_key: "test-key".into(),
-            model: "claude-sonnet-4-5".into(),
-            temperature: 0.2,
-            cache_breakpoints: vec!["zone1".into()],
-        });
+        let llm = AnthropicCompatibleLlm::new(AnthropicConfig::new(
+            format!("http://{addr}/v1/messages"),
+            "test-key".into(),
+            "claude-sonnet-5-5".into(),
+            0.2,
+            vec!["zone1".into()],
+        ));
         let out = llm
             .run_tool_loop(ToolLoopInput {
+                tier: LlmTier::Strong,
                 system_prompt: "SYS".into(),
                 goal: "run echo".into(),
+                media: vec![],
                 active_scope: ActiveScope::group("qq", "1").unwrap(),
                 channel_id: "1".into(),
                 trigger_event_id: "e1".into(),
+                source_event_ids: vec!["e1".into()],
                 requester_id: "u1".into(),
                 effective_tier: TrustTier::Member,
+                search_depth: crate::core::seams::SearchDepth::Basic,
                 executor: Arc::new(EchoTool),
                 max_steps: 2,
                 max_tokens: 200,

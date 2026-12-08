@@ -180,6 +180,63 @@ impl Default for System0RulesProvider {
     }
 }
 
+/// Shared EN/ZH bilingual memory-intent heuristic used by `System0RulesProvider` and as a fallback
+/// when `LlmAsJev`'s auxiliary `use_memory` predicate degrades (e.g. single-question timeout or
+/// high `unassigned_mass`), so colloquial recall questions don't silently lock out Stage A/B recall.
+pub fn has_memory_recall_intent(text: &str) -> bool {
+    const ZH_PATTERNS: &[&str] = &[
+        "记得",
+        "印象",
+        "上次",
+        "之前",
+        "以前",
+        "那次",
+        "刚才",
+        "来着",
+        "谁是",
+        "过敏",
+        "忌口",
+        "喜欢",
+        "讨厌",
+        "约定",
+        "约好",
+        "哪家",
+        "叫啥",
+        "叫什么",
+        "还记",
+        "忘了",
+        "提过",
+        "说过",
+        "聊过",
+        "发过",
+        "换工作",
+        "辞职",
+        "住哪",
+        "生日",
+    ];
+    if ZH_PATTERNS.iter().any(|p| text.contains(p)) {
+        return true;
+    }
+    let lower = text.to_ascii_lowercase();
+    const EN_PATTERNS: &[&str] = &[
+        "remember",
+        "recall",
+        "last time",
+        "earlier",
+        "before",
+        "allergic",
+        "allergy",
+        "favorite",
+        "favourite",
+        "promised",
+        "used to",
+        "who is",
+        "what did i",
+        "what did we",
+    ];
+    EN_PATTERNS.iter().any(|p| lower.contains(p))
+}
+
 impl System0RulesProvider {
     pub fn new() -> Self {
         Self {
@@ -207,15 +264,22 @@ impl DecisionSeam for System0RulesProvider {
     async fn evaluate(&self, input: DecisionEvalInput) -> Result<DecisionEvalOutput, SeamError> {
         let start = Instant::now();
         let is_private = input.context.scope.is_private();
+        let all_auto_forward = !input.context.untrusted_events.is_empty()
+            && input
+                .context
+                .untrusted_events
+                .iter()
+                .all(|e| e.is_automatic_forward);
         let any_mention_or_reply = input
             .context
             .untrusted_events
             .iter()
-            .any(|e| e.mentions_bot || e.reply_to_bot);
+            .any(|e| !e.is_automatic_forward && (e.mentions_bot || e.reply_to_bot));
         let joined_text: String = input
             .context
             .untrusted_events
             .iter()
+            .filter(|e| !e.is_automatic_forward)
             .filter_map(|e| e.text.as_deref())
             .collect::<Vec<_>>()
             .join(" ");
@@ -237,7 +301,10 @@ impl DecisionSeam for System0RulesProvider {
                         options.iter().map(|o| (o.clone(), 0.05)).collect();
                     let chosen = if name == "gate_action" {
                         // System 0 fallback is Fail-Closed on DELEGATE_TASK / DELEGATE_ARTIFACT
-                        if is_private || any_mention_or_reply || is_grief {
+                        // and strictly ignores automatic channel forwards in discussion groups.
+                        if all_auto_forward && !is_private {
+                            "IGNORE"
+                        } else if is_private || any_mention_or_reply || is_grief {
                             "REPLY_FAST"
                         } else {
                             "IGNORE"
@@ -267,7 +334,7 @@ impl DecisionSeam for System0RulesProvider {
                     let p = match name.as_str() {
                         "inspect_vision" => 0.0, // Fail-Closed
                         "use_memory" => {
-                            if joined_text.contains("记得") || joined_text.contains("上次") {
+                            if has_memory_recall_intent(&joined_text) {
                                 0.85
                             } else {
                                 0.2

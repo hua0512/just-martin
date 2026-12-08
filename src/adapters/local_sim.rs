@@ -296,6 +296,9 @@ pub async fn run_local_sim(
             target_event_id: None,
             mentions_bot,
             attachments: vec![],
+            reply_context: None,
+            forward_context: None,
+            media_group_id: None,
         };
         let frame = EventFrame {
             frame_id: format!("frame-{ev_id}"),

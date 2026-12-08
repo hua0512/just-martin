@@ -1,4 +1,5 @@
 pub mod gate;
+pub mod retrieval;
 
 use crate::cognition::SocialEngine;
 use crate::core::seams::{
@@ -139,6 +140,9 @@ pub async fn run_golden_snapshots(
         target_event_id: None,
         mentions_bot: false,
         attachments: vec![],
+        reply_context: None,
+        forward_context: None,
+        media_group_id: None,
     };
     engine.memory.append_inbound_event(&secret, 1.0)?;
 
@@ -181,6 +185,9 @@ pub async fn run_golden_snapshots(
             target_event_id: None,
             mentions_bot: false,
             attachments: vec![],
+            reply_context: None,
+            forward_context: None,
+            media_group_id: None,
         },
         0.9,
     )?;
@@ -219,6 +226,9 @@ pub async fn run_golden_snapshots(
             target_event_id: None,
             mentions_bot: false,
             attachments: vec![],
+            reply_context: None,
+            forward_context: None,
+            media_group_id: None,
         },
         0.5,
     )?;
@@ -538,6 +548,7 @@ pub async fn run_golden_snapshots(
                 phash: Some("eval-img-1".into()),
                 url: Some("data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=".into()),
                 caption: Some("error screenshot".into()),
+                ..AttachmentRef::new(AttachmentKind::Image)
             },
             AttachmentRef {
                 kind: AttachmentKind::Image,
@@ -546,6 +557,7 @@ pub async fn run_golden_snapshots(
                 phash: Some("eval-img-ssrf".into()),
                 url: Some("http://127.0.0.1:8080/internal-admin.png".into()),
                 caption: Some("ssrf probe".into()),
+                ..AttachmentRef::new(AttachmentKind::Image)
             },
         ];
         let out = vision_engine
@@ -673,6 +685,9 @@ fn make_frame(
             target_event_id: None,
             mentions_bot,
             attachments: vec![],
+            reply_context: None,
+            forward_context: None,
+            media_group_id: None,
         }],
         started_at: ts,
         closed_at: ts,
@@ -861,8 +876,10 @@ impl LlmSeam for EvalScriptedLlm {
             active_scope: input.active_scope,
             channel_id: input.channel_id,
             trigger_event_id: input.trigger_event_id,
+            source_event_ids: input.source_event_ids,
             requester_id: input.requester_id,
             effective_tier: input.effective_tier,
+            search_depth: input.search_depth,
         };
         let out = input
             .executor

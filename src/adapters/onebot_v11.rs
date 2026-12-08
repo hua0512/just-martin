@@ -2,24 +2,39 @@
 //! Supports OneBot v11 array-segment messages & CQ-code fallback, recall/poke/member_join notices,
 //! group/private HTTP action APIs, and rustls-backed WebSocket connections (zero OpenSSL).
 
-use crate::core::seams::{AdapterSeam, SeamError};
+use crate::core::seams::{AdapterSeam, AsrInput, AsrSeam, SeamError};
 use crate::core::types::{
-    ActiveScope, AttachmentKind, AttachmentRef, InboundEvent, InboundEventKind, OutboundAction,
-    TrustTier,
+    ActiveScope, AttachmentKind, AttachmentRef, ForwardContext, ForwardedItem, InboundEvent,
+    InboundEventKind, OutboundAction, ReplyContext, TrustTier,
 };
+use crate::harness::firewall::compact_snippet;
+use crate::memory::store::ReplyLookup;
 use crate::runtime::RuntimeHandle;
+use crate::skills::asr::OpenAiAudioTranscribeAsr;
+use crate::skills::web_read::{
+    MAX_AUDIO_BYTES, MAX_IMAGE_BYTES, SttConfig, decode_base64, encode_base64, sniff_image_mime,
+};
 use async_trait::async_trait;
 use futures_util::StreamExt;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::sync::{Semaphore, mpsc};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tokio_util::sync::CancellationToken;
 
 const WS_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const WS_READ_WATCHDOG_TIMEOUT: Duration = Duration::from_secs(90);
+const MAX_ONEBOT_ACTION_RESPONSE_BYTES: usize = 16 * 1024 * 1024; // Covers <=10 MiB base64 audio while preventing OOM
+const MAX_CONCURRENT_HYDRATIONS: usize = 12;
+const PER_SCOPE_HYDRATION_QUEUE: usize = 32;
+const SCOPE_HYDRATOR_IDLE_TTL: Duration = Duration::from_secs(60);
+const MAX_FORWARD_DEPTH: usize = 2;
+const MAX_FORWARD_ITEMS: usize = 20;
+const MAX_FORWARD_TOTAL_CHARS: usize = 3_000;
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct OneBotV11Config {
     pub http_base: String,
     pub ws_url: Option<String>,
@@ -27,6 +42,21 @@ pub struct OneBotV11Config {
     pub self_id: String,
     pub aliases: Vec<String>,
     pub default_group_member_tier: TrustTier,
+    pub stt: Option<SttConfig>,
+    pub asr: Option<Arc<dyn AsrSeam>>,
+}
+
+impl std::fmt::Debug for OneBotV11Config {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OneBotV11Config")
+            .field("http_base", &self.http_base)
+            .field("ws_url", &self.ws_url)
+            .field("self_id", &self.self_id)
+            .field("aliases", &self.aliases)
+            .field("default_group_member_tier", &self.default_group_member_tier)
+            .field("asr", &self.asr.as_ref().map(|a| a.provider_id()))
+            .finish()
+    }
 }
 
 impl OneBotV11Config {
@@ -38,7 +68,18 @@ impl OneBotV11Config {
             self_id,
             aliases: vec!["martin".to_string(), "马丁".to_string()],
             default_group_member_tier: TrustTier::Member,
+            stt: None,
+            asr: None,
         }
+    }
+
+    pub fn effective_asr(&self) -> Option<Arc<dyn AsrSeam>> {
+        if let Some(asr) = &self.asr {
+            return Some(Arc::clone(asr));
+        }
+        self.stt
+            .as_ref()
+            .map(|s| Arc::new(OpenAiAudioTranscribeAsr::from_stt_config(s)) as Arc<dyn AsrSeam>)
     }
 }
 
@@ -71,7 +112,7 @@ impl OneBotV11Adapter {
         if let Some(tok) = self.cfg.access_token.as_deref().filter(|t| !t.is_empty()) {
             req = req.bearer_auth(tok);
         }
-        let resp = req
+        let mut resp = req
             .send()
             .await
             .map_err(|e| SeamError::Adapter(e.to_string()))?;
@@ -81,12 +122,349 @@ impl OneBotV11Adapter {
                 resp.status()
             )));
         }
-        let json: serde_json::Value = resp
-            .json()
+        let mut buf = Vec::new();
+        while let Some(chunk) = resp
+            .chunk()
             .await
-            .map_err(|e| SeamError::Adapter(e.to_string()))?;
+            .map_err(|e| SeamError::Adapter(e.to_string()))?
+        {
+            if buf.len().saturating_add(chunk.len()) > MAX_ONEBOT_ACTION_RESPONSE_BYTES {
+                return Err(SeamError::Adapter(format!(
+                    "OneBot v11 `{action}` response exceeded {MAX_ONEBOT_ACTION_RESPONSE_BYTES}-byte cap"
+                )));
+            }
+            buf.extend_from_slice(&chunk);
+        }
+        let json: serde_json::Value =
+            serde_json::from_slice(&buf).map_err(|e| SeamError::Adapter(e.to_string()))?;
         validate_onebot_action_response(action, &json)?;
         Ok(json)
+    }
+
+    async fn call_action_bounded(
+        &self,
+        action: &str,
+        body: serde_json::Value,
+        timeout: Duration,
+        cancel: &CancellationToken,
+    ) -> Result<serde_json::Value, SeamError> {
+        tokio::select! {
+            _ = cancel.cancelled() => Err(SeamError::Cancelled),
+            res = tokio::time::timeout(timeout, self.call_action(action, body)) => match res {
+                Ok(inner) => inner,
+                Err(_) => Err(SeamError::Timeout(timeout.as_millis() as u64)),
+            }
+        }
+    }
+
+    /// Hydrates reply context (via local SQLite first, `get_msg` fallback on cache miss),
+    /// bounded recursive `get_forward_msg` expansion, `get_image` base64 fallback, and optional
+    /// `get_record` voice STT — strictly gated to `>= Member` to prevent low-trust DoS.
+    pub async fn hydrate_inbound_event(
+        &self,
+        ev: &mut InboundEvent,
+        handle: &RuntimeHandle,
+        cancel: &CancellationToken,
+    ) {
+        if ev.kind != InboundEventKind::Message {
+            return;
+        }
+        let eff_tier = handle.resolve_effective_tier(ev);
+
+        // 1. Reply target lookup: ALWAYS check local SQLite first (0 RPCs + recall tombstone enforcement!).
+        if let Some(rid) = ev.reply_to_event_id.clone()
+            && ev.reply_context.is_none()
+        {
+            match handle
+                .lookup_reply_target(ev.scope.clone(), rid.clone())
+                .await
+            {
+                Some(ReplyLookup::Recalled) => {
+                    ev.reply_context = Some(ReplyContext {
+                        target_event_id: rid,
+                        unavailable_or_recalled: true,
+                        ..Default::default()
+                    });
+                }
+                Some(ReplyLookup::Found { actor_id, .. }) => {
+                    // Mark quote-reply to bot BEFORE `ChannelScheduler` so QQ quote-replies without `@bot`
+                    // can also trigger safe barge-in cleanly (even when attaching a merged forward bundle!).
+                    if actor_id == "just-martin"
+                        && !ev.is_single_message_forward()
+                        && !ev.is_automatic_forward()
+                    {
+                        ev.mentions_bot = true;
+                    }
+                }
+                Some(ReplyLookup::NotFound) | None => {
+                    if eff_tier >= TrustTier::Member {
+                        self.hydrate_missing_reply_via_get_msg(ev, &rid, cancel)
+                            .await;
+                    }
+                }
+            }
+        }
+
+        if eff_tier < TrustTier::Member {
+            return;
+        }
+
+        // 2. Merged forward expansion (`get_forward_msg`) with strict depth/count/char/cycle caps.
+        if let Some(fc) = ev.forward_context.as_mut()
+            && fc.origin_kind == "merged_forward"
+            && fc.items.is_empty()
+            && let Some(fid) = fc.forward_id.clone()
+        {
+            let mut visited = HashSet::new();
+            let mut total_chars = 0_usize;
+            let mut items = Vec::new();
+            let mut truncated = false;
+            self.expand_forward_chain(
+                &fid,
+                0,
+                &mut visited,
+                &mut items,
+                &mut total_chars,
+                &mut truncated,
+                cancel,
+            )
+            .await;
+            if !items.is_empty() {
+                fc.origin_label = format!("合并转发({}条)", items.len());
+                fc.items = items;
+                fc.truncated = truncated;
+            } else {
+                fc.truncated = true;
+            }
+        }
+
+        // 3. `get_image` base64 fallback for URL-less local QQ images + optional `get_record` STT.
+        for att in ev.attachments.iter_mut().take(4) {
+            self.hydrate_onebot_attachment(att, cancel).await;
+        }
+        if let Some(rc) = ev.reply_context.as_mut()
+            && !rc.unavailable_or_recalled
+        {
+            for att in rc.media.iter_mut().take(2) {
+                self.hydrate_onebot_attachment(att, cancel).await;
+            }
+        }
+    }
+
+    async fn hydrate_missing_reply_via_get_msg(
+        &self,
+        ev: &mut InboundEvent,
+        rid: &str,
+        cancel: &CancellationToken,
+    ) {
+        let res = self
+            .call_action_bounded(
+                "get_msg",
+                serde_json::json!({ "message_id": parse_qq_id(rid) }),
+                Duration::from_secs(4),
+                cancel,
+            )
+            .await;
+        match res {
+            Ok(json) => {
+                let data = &json["data"];
+                let sender = &data["sender"];
+                let author_id = json_id_to_string(&sender["user_id"])
+                    .or_else(|| json_id_to_string(&data["user_id"]));
+                let is_bot_author = !self.cfg.self_id.is_empty()
+                    && author_id.as_deref() == Some(self.cfg.self_id.as_str());
+                if is_bot_author && !ev.is_single_message_forward() && !ev.is_automatic_forward() {
+                    ev.mentions_bot = true;
+                }
+                let author_name = sender["card"]
+                    .as_str()
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| sender["nickname"].as_str().filter(|s| !s.trim().is_empty()))
+                    .map(str::to_string)
+                    .or_else(|| author_id.clone());
+                let parsed = parse_onebot_message_body(
+                    &data["message"],
+                    data["raw_message"].as_str(),
+                    &self.cfg.self_id,
+                    &self.cfg.aliases,
+                );
+                let snippet = if parsed.text.is_empty() {
+                    None
+                } else {
+                    Some(compact_snippet(&parsed.text, 240))
+                };
+                ev.reply_context = Some(ReplyContext {
+                    target_event_id: rid.to_string(),
+                    author_id,
+                    author_name,
+                    author_tier: None,
+                    quote_text: None,
+                    snippet,
+                    is_external: false,
+                    unavailable_or_recalled: false,
+                    media: parsed.attachments,
+                });
+            }
+            Err(_) => {
+                // Target recalled or evicted from NTQQ cache -> fail soft to unavailable marker.
+                ev.reply_context = Some(ReplyContext {
+                    target_event_id: rid.to_string(),
+                    unavailable_or_recalled: true,
+                    ..Default::default()
+                });
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn expand_forward_chain<'a>(
+        &'a self,
+        forward_id: &'a str,
+        depth: usize,
+        visited: &'a mut HashSet<String>,
+        items: &'a mut Vec<ForwardedItem>,
+        total_chars: &'a mut usize,
+        truncated: &'a mut bool,
+        cancel: &'a CancellationToken,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
+        Box::pin(async move {
+            if depth >= MAX_FORWARD_DEPTH
+                || items.len() >= MAX_FORWARD_ITEMS
+                || *total_chars >= MAX_FORWARD_TOTAL_CHARS
+                || !visited.insert(forward_id.to_string())
+            {
+                *truncated = true;
+                return;
+            }
+            let Ok(json) = self
+                .call_action_bounded(
+                    "get_forward_msg",
+                    serde_json::json!({
+                        "message_id": forward_id,
+                        "id": forward_id,
+                    }),
+                    Duration::from_secs(5),
+                    cancel,
+                )
+                .await
+            else {
+                *truncated = true;
+                return;
+            };
+            let nodes = json["data"]["messages"]
+                .as_array()
+                .or_else(|| json["data"]["message"].as_array());
+            let Some(nodes) = nodes else {
+                *truncated = true;
+                return;
+            };
+            for node in nodes {
+                if items.len() >= MAX_FORWARD_ITEMS || *total_chars >= MAX_FORWARD_TOTAL_CHARS {
+                    *truncated = true;
+                    break;
+                }
+                let (item, nested_ids) =
+                    parse_forward_node(node, &self.cfg.self_id, &self.cfg.aliases);
+                if let Some(mut item) = item {
+                    let remaining = MAX_FORWARD_TOTAL_CHARS.saturating_sub(*total_chars);
+                    if let Some(ref t) = item.text {
+                        let clipped = compact_snippet(t, remaining.min(360));
+                        *total_chars += clipped.chars().count();
+                        item.text = Some(clipped);
+                    }
+                    *total_chars += item.author_name.chars().count() + 8;
+                    items.push(item);
+                }
+                for nid in nested_ids {
+                    self.expand_forward_chain(
+                        &nid,
+                        depth + 1,
+                        visited,
+                        items,
+                        total_chars,
+                        truncated,
+                        cancel,
+                    )
+                    .await;
+                }
+            }
+        })
+    }
+
+    async fn hydrate_onebot_attachment(&self, att: &mut AttachmentRef, cancel: &CancellationToken) {
+        // 1. Image/Sticker with missing URL -> try NapCat `get_image` (prefers `data.base64` with magic-byte check!)
+        if att.url.is_none()
+            && matches!(att.kind, AttachmentKind::Image | AttachmentKind::Sticker)
+            && let Some(file) = att
+                .local_path
+                .as_deref()
+                .filter(|f| is_safe_onebot_file_id(f))
+            && let Ok(json) = self
+                .call_action_bounded(
+                    "get_image",
+                    serde_json::json!({ "file": file }),
+                    Duration::from_secs(5),
+                    cancel,
+                )
+                .await
+        {
+            if let Some(b64) = json["data"]["base64"].as_str()
+                && let Some(bytes) = decode_base64(b64)
+                && !bytes.is_empty()
+                && bytes.len() <= MAX_IMAGE_BYTES
+                && let Some(mime) = sniff_image_mime(&bytes)
+            {
+                att.mime_type = Some(mime.to_string());
+                att.url = Some(format!("data:{mime};base64,{}", encode_base64(&bytes)));
+                return;
+            }
+            if let Some(url) = json["data"]["url"]
+                .as_str()
+                .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
+            {
+                att.url = Some(url.to_string());
+            }
+        }
+
+        // 2. Voice (`record`) -> optional pluggable `AsrSeam` via NapCat `get_record(out_format="mp3")`
+        if let Some(asr) = self.cfg.effective_asr()
+            && att.kind == AttachmentKind::Voice
+            && att.summary.is_none()
+            && att.file_size.is_none_or(|s| s as usize <= MAX_AUDIO_BYTES)
+            && let Some(file) = att
+                .local_path
+                .as_deref()
+                .filter(|f| is_safe_onebot_file_id(f))
+            && let Ok(json) = self
+                .call_action_bounded(
+                    "get_record",
+                    serde_json::json!({ "file": file, "out_format": "mp3" }),
+                    Duration::from_secs(8),
+                    cancel,
+                )
+                .await
+            && let Some(b64) = json["data"]["base64"].as_str()
+            && let Some(bytes) = decode_base64(b64)
+            && !bytes.is_empty()
+            && bytes.len() <= MAX_AUDIO_BYTES
+        {
+            match asr
+                .transcribe(AsrInput {
+                    bytes,
+                    filename: "qq_voice.mp3".to_string(),
+                    mime_type: "audio/mpeg".to_string(),
+                    language_hint: None,
+                    prompt_hint: None,
+                    cancel: cancel.clone(),
+                })
+                .await
+            {
+                Ok(out) => att.summary = Some(out.render_summary()),
+                Err(err) => {
+                    tracing::debug!(error = %err, "OneBot voice ASR failed; keeping placeholder");
+                }
+            }
+        }
     }
 
     /// Runs an auto-reconnecting forward WebSocket client against NapCat OneBot v11 (`ws://` or `wss://`),
@@ -127,6 +505,11 @@ impl OneBotV11Adapter {
                 Ok(Ok((mut ws_stream, _))) => {
                     tracing::info!("connected to OneBot v11 WebSocket");
                     backoff_secs = 1;
+                    // Per-scope bounded FIFO hydrators keep WS reading completely non-blocking so slow
+                    // ASR / `get_forward_msg` RPCs never freeze pings, stall other chats, or delay urgent `Recall`!
+                    let hydrator_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_HYDRATIONS));
+                    let mut scope_hydrators: HashMap<String, mpsc::Sender<InboundEvent>> =
+                        HashMap::new();
                     loop {
                         let next_msg = tokio::select! {
                             _ = shutdown.cancelled() => break,
@@ -151,7 +534,55 @@ impl OneBotV11Adapter {
                                     continue;
                                 }
                                 match self.parse_inbound(json) {
-                                    Ok(ev) => handle.ingest(ev),
+                                    Ok(ev) => {
+                                        // Non-message events (`Recall`, `Edit`, `Poke`, `Reaction`) and
+                                        // plain text messages bypass hydration and ingest at 0ms!
+                                        if ev.kind != InboundEventKind::Message
+                                            || !needs_onebot_hydration(&ev)
+                                        {
+                                            handle.ingest(ev);
+                                            continue;
+                                        }
+                                        scope_hydrators.retain(|_, tx| !tx.is_closed());
+                                        let scope_key = ev.scope.to_key();
+                                        let tx = scope_hydrators
+                                            .entry(scope_key)
+                                            .or_insert_with(|| {
+                                                let (tx, mut rx) =
+                                                    mpsc::channel::<InboundEvent>(PER_SCOPE_HYDRATION_QUEUE);
+                                                let adapter_c = Arc::clone(&self);
+                                                let handle_c = handle.clone();
+                                                let sem_c = Arc::clone(&hydrator_sem);
+                                                let cancel_c = shutdown.clone();
+                                                tokio::spawn(async move {
+                                                    loop {
+                                                        let next_ev = tokio::select! {
+                                                            _ = cancel_c.cancelled() => break,
+                                                            res = tokio::time::timeout(SCOPE_HYDRATOR_IDLE_TTL, rx.recv()) => match res {
+                                                                Ok(Some(e)) => e,
+                                                                _ => break,
+                                                            }
+                                                        };
+                                                        let mut ev = next_ev;
+                                                        if let Ok(_permit) = sem_c.acquire().await {
+                                                            adapter_c
+                                                                .hydrate_inbound_event(
+                                                                    &mut ev, &handle_c, &cancel_c,
+                                                                )
+                                                                .await;
+                                                        }
+                                                        if !cancel_c.is_cancelled() {
+                                                            handle_c.ingest(ev);
+                                                        }
+                                                    }
+                                                });
+                                                tx
+                                            });
+                                        if let Err(err) = tx.try_send(ev) {
+                                            // Backpressure fallback: ingest unhydrated rather than blocking WS!
+                                            handle.ingest(err.into_inner());
+                                        }
+                                    }
                                     Err(e) => {
                                         tracing::debug!(error = %e, "ignoring OneBot event");
                                     }
@@ -288,7 +719,10 @@ impl AdapterSeam for OneBotV11Adapter {
                         }),
                     )
                     .await?;
-                let msg_id = resp["data"]["message_id"].as_i64().map(|i| i.to_string());
+                let msg_id = resp["data"]["message_id"]
+                    .as_i64()
+                    .map(|i| i.to_string())
+                    .or_else(|| resp["data"]["message_id"].as_str().map(str::to_string));
                 Ok(msg_id)
             }
         }
@@ -335,13 +769,12 @@ impl AdapterSeam for OneBotV11Adapter {
                     .map(str::to_string)
                     .unwrap_or_else(|| user_id.clone());
 
-                let (text, mentions_bot, reply_to_event_id, attachments) =
-                    parse_onebot_message_body(
-                        &raw["message"],
-                        raw["raw_message"].as_str(),
-                        &self.cfg.self_id,
-                        &self.cfg.aliases,
-                    );
+                let parsed = parse_onebot_message_body(
+                    &raw["message"],
+                    raw["raw_message"].as_str(),
+                    &self.cfg.self_id,
+                    &self.cfg.aliases,
+                );
 
                 Ok(InboundEvent {
                     event_id: msg_id,
@@ -358,11 +791,18 @@ impl AdapterSeam for OneBotV11Adapter {
                         TrustTier::Unknown
                     },
                     kind: InboundEventKind::Message,
-                    text: if text.is_empty() { None } else { Some(text) },
-                    reply_to_event_id,
+                    text: if parsed.text.is_empty() {
+                        None
+                    } else {
+                        Some(parsed.text)
+                    },
+                    reply_to_event_id: parsed.reply_to_event_id,
                     target_event_id: None,
-                    mentions_bot,
-                    attachments,
+                    mentions_bot: parsed.mentions_bot,
+                    attachments: parsed.attachments,
+                    reply_context: None,
+                    forward_context: parsed.forward_context,
+                    media_group_id: None,
                 })
             }
             "notice" => {
@@ -402,6 +842,9 @@ impl AdapterSeam for OneBotV11Adapter {
                             target_event_id: Some(target_id),
                             mentions_bot: false,
                             attachments: vec![],
+                            reply_context: None,
+                            forward_context: None,
+                            media_group_id: None,
                         })
                     }
                     "friend_recall" => {
@@ -424,6 +867,70 @@ impl AdapterSeam for OneBotV11Adapter {
                             target_event_id: Some(target_id),
                             mentions_bot: false,
                             attachments: vec![],
+                            reply_context: None,
+                            forward_context: None,
+                            media_group_id: None,
+                        })
+                    }
+                    "group_upload" => {
+                        let gid = json_id_to_string(&raw["group_id"])
+                            .ok_or_else(|| SeamError::Adapter("missing group_id".to_string()))?;
+                        let f = &raw["file"];
+                        let mut att = AttachmentRef::new(AttachmentKind::File);
+                        att.local_path = json_id_to_string(&f["id"]);
+                        att.file_name = f["name"].as_str().map(str::to_string);
+                        att.file_size = json_u64(&f["size"]);
+                        Ok(InboundEvent {
+                            event_id: format!(
+                                "upload-{gid}-{}-{ts}",
+                                att.local_path.as_deref().unwrap_or("file")
+                            ),
+                            seq: None,
+                            ts,
+                            platform: "qq".to_string(),
+                            scope: ActiveScope::group("qq", &gid)
+                                .map_err(|e| SeamError::Adapter(e.to_string()))?,
+                            channel_id: gid,
+                            actor_id: user_id.clone(),
+                            actor_name: user_id,
+                            trust_tier: self.cfg.default_group_member_tier,
+                            kind: InboundEventKind::Message,
+                            text: None,
+                            reply_to_event_id: None,
+                            target_event_id: None,
+                            mentions_bot: false,
+                            attachments: vec![att],
+                            reply_context: None,
+                            forward_context: None,
+                            media_group_id: None,
+                        })
+                    }
+                    "offline_file" => {
+                        let f = &raw["file"];
+                        let mut att = AttachmentRef::new(AttachmentKind::File);
+                        att.file_name = f["name"].as_str().map(str::to_string);
+                        att.file_size = json_u64(&f["size"]);
+                        att.url = f["url"].as_str().map(str::to_string);
+                        Ok(InboundEvent {
+                            event_id: format!("offline-file-{user_id}-{ts}"),
+                            seq: None,
+                            ts,
+                            platform: "qq".to_string(),
+                            scope: ActiveScope::private("qq", &user_id)
+                                .map_err(|e| SeamError::Adapter(e.to_string()))?,
+                            channel_id: user_id.clone(),
+                            actor_id: user_id.clone(),
+                            actor_name: user_id,
+                            trust_tier: TrustTier::Unknown,
+                            kind: InboundEventKind::Message,
+                            text: None,
+                            reply_to_event_id: None,
+                            target_event_id: None,
+                            mentions_bot: false,
+                            attachments: vec![att],
+                            reply_context: None,
+                            forward_context: None,
+                            media_group_id: None,
                         })
                     }
                     "notify" if raw["sub_type"].as_str() == Some("poke") => {
@@ -461,6 +968,9 @@ impl AdapterSeam for OneBotV11Adapter {
                             target_event_id: None,
                             mentions_bot: target_is_bot,
                             attachments: vec![],
+                            reply_context: None,
+                            forward_context: None,
+                            media_group_id: None,
                         })
                     }
                     "group_increase" => {
@@ -483,6 +993,9 @@ impl AdapterSeam for OneBotV11Adapter {
                             target_event_id: None,
                             mentions_bot: false,
                             attachments: vec![],
+                            reply_context: None,
+                            forward_context: None,
+                            media_group_id: None,
                         })
                     }
                     other => Err(SeamError::Adapter(format!(
@@ -497,100 +1010,542 @@ impl AdapterSeam for OneBotV11Adapter {
     }
 }
 
+struct ParsedOneBotBody {
+    text: String,
+    mentions_bot: bool,
+    reply_to_event_id: Option<String>,
+    attachments: Vec<AttachmentRef>,
+    forward_context: Option<ForwardContext>,
+    nested_forward_ids: Vec<String>,
+}
+
 fn parse_onebot_message_body(
     message: &serde_json::Value,
     raw_message: Option<&str>,
     self_id: &str,
     aliases: &[String],
-) -> (String, bool, Option<String>, Vec<AttachmentRef>) {
+) -> ParsedOneBotBody {
     let mut text_parts = Vec::new();
     let mut mentions_bot = false;
     let mut reply_to_event_id = None;
     let mut attachments = Vec::new();
+    let mut forward_context: Option<ForwardContext> = None;
+    let mut nested_forward_ids = Vec::new();
 
     if let Some(arr) = message.as_array() {
         for seg in arr {
             let seg_type = seg["type"].as_str().unwrap_or("");
             let data = &seg["data"];
-            match seg_type {
-                "text" => {
-                    if let Some(t) = data["text"].as_str() {
-                        text_parts.push(t.to_string());
-                    }
-                }
-                "at" => {
-                    if let Some(qq) = json_id_to_string(&data["qq"]) {
-                        if !self_id.is_empty() && qq == self_id {
-                            mentions_bot = true;
-                        }
-                        text_parts.push(format!("@{qq} "));
-                    }
-                }
-                "reply" => {
-                    if reply_to_event_id.is_none() {
-                        reply_to_event_id = json_id_to_string(&data["id"]);
-                    }
-                }
-                "image" => {
-                    let url = data["url"].as_str().map(str::to_string);
-                    let file = data["file"].as_str().map(str::to_string);
-                    let is_sticker = data["subType"].as_i64() == Some(1)
-                        || data["summary"].as_str().is_some_and(|s| s.contains("表情"));
-                    attachments.push(AttachmentRef {
-                        kind: if is_sticker {
-                            AttachmentKind::Sticker
-                        } else {
-                            AttachmentKind::Image
-                        },
-                        local_path: file,
-                        url,
-                        phash: None,
-                        mime_type: Some("image/jpeg".to_string()),
-                        caption: data["summary"].as_str().map(str::to_string),
-                    });
-                }
-                _ => {}
-            }
+            apply_onebot_segment(
+                seg_type,
+                data,
+                self_id,
+                &mut text_parts,
+                &mut mentions_bot,
+                &mut reply_to_event_id,
+                &mut attachments,
+                &mut forward_context,
+                &mut nested_forward_ids,
+            );
         }
     } else if let Some(raw_str) = message.as_str().or(raw_message) {
-        // CQ-code string fallback
-        if !self_id.is_empty() && raw_str.contains(&format!("[CQ:at,qq={self_id}]")) {
-            mentions_bot = true;
-        }
-        if let Some(idx) = raw_str.find("[CQ:reply,id=") {
-            let after = &raw_str[idx + "[CQ:reply,id=".len()..];
-            if let Some(end) = after.find([',', ']']) {
-                reply_to_event_id = Some(after[..end].to_string());
-            }
-        }
-        text_parts.push(strip_cq_codes(raw_str));
+        // Structured CQ-code fallback parsing ALL media/reply/forward/json/face codes
+        // with strict unescaping (`&amp;` LAST!).
+        parse_cq_code_string(
+            raw_str,
+            self_id,
+            &mut text_parts,
+            &mut mentions_bot,
+            &mut reply_to_event_id,
+            &mut attachments,
+            &mut forward_context,
+            &mut nested_forward_ids,
+        );
     }
 
-    let joined = text_parts.join("").trim().to_string();
+    let joined = text_parts
+        .join("")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
     let lower = joined.to_ascii_lowercase();
     for alias in aliases {
-        if !alias.is_empty() && lower.contains(&format!("@{}", alias.to_ascii_lowercase())) {
+        if contains_at_alias(&lower, alias) {
             mentions_bot = true;
         }
     }
 
-    (joined, mentions_bot, reply_to_event_id, attachments)
+    ParsedOneBotBody {
+        text: joined,
+        mentions_bot,
+        reply_to_event_id,
+        attachments,
+        forward_context,
+        nested_forward_ids,
+    }
 }
 
-fn strip_cq_codes(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut rest = s;
-    while let Some(start) = rest.find("[CQ:") {
-        out.push_str(&rest[..start]);
-        let after = &rest[start..];
-        if let Some(end) = after.find(']') {
-            rest = &after[end + 1..];
-        } else {
-            break;
+#[allow(clippy::too_many_arguments)]
+fn apply_onebot_segment(
+    seg_type: &str,
+    data: &serde_json::Value,
+    self_id: &str,
+    text_parts: &mut Vec<String>,
+    mentions_bot: &mut bool,
+    reply_to_event_id: &mut Option<String>,
+    attachments: &mut Vec<AttachmentRef>,
+    forward_context: &mut Option<ForwardContext>,
+    nested_forward_ids: &mut Vec<String>,
+) {
+    match seg_type {
+        "text" => {
+            if let Some(t) = data["text"].as_str() {
+                text_parts.push(t.to_string());
+            }
         }
+        "at" => {
+            if let Some(qq) = json_id_to_string(&data["qq"]) {
+                if !self_id.is_empty() && qq == self_id {
+                    *mentions_bot = true;
+                }
+                text_parts.push(format!("@{qq} "));
+            }
+        }
+        "reply" => {
+            if reply_to_event_id.is_none() {
+                *reply_to_event_id = json_id_to_string(&data["id"]);
+            }
+        }
+        "face" => {
+            if let Some(fid) = json_id_to_string(&data["id"]) {
+                text_parts.push(format_qq_face_tag(&fid));
+            }
+        }
+        "image" => {
+            let url = data["url"].as_str().map(str::to_string);
+            let file = data["file"].as_str().map(str::to_string);
+            let summary = data["summary"].as_str().map(str::to_string);
+            let sub_type = json_u64(&data["subType"]).or_else(|| json_u64(&data["sub_type"]));
+            let has_emoji_id = data.get("emoji_id").is_some_and(|v| !v.is_null());
+            let is_sticker = sub_type == Some(1)
+                || has_emoji_id
+                || summary.as_deref().is_some_and(|s| s.contains("表情"));
+            let mut att = AttachmentRef::new(if is_sticker {
+                AttachmentKind::Sticker
+            } else {
+                AttachmentKind::Image
+            });
+            att.local_path = file;
+            att.url = url;
+            att.file_unique_id = json_id_to_string(&data["file_unique"])
+                .or_else(|| json_id_to_string(&data["emoji_id"]));
+            att.file_size = json_u64(&data["file_size"]);
+            att.mime_type = Some("image/jpeg".to_string());
+            att.caption = summary.clone();
+            att.summary = summary;
+            attachments.push(att);
+        }
+        "mface" => {
+            let mut att = AttachmentRef::new(AttachmentKind::Sticker);
+            att.url = data["url"].as_str().map(str::to_string);
+            att.file_unique_id = json_id_to_string(&data["emoji_id"]);
+            let summary = data["summary"].as_str().map(str::to_string);
+            att.caption = summary.clone();
+            att.summary = summary;
+            attachments.push(att);
+        }
+        "record" => {
+            let mut att = AttachmentRef::new(AttachmentKind::Voice);
+            att.local_path = data["file"].as_str().map(str::to_string);
+            att.url = data["url"].as_str().map(str::to_string);
+            att.file_size = json_u64(&data["file_size"]);
+            attachments.push(att);
+        }
+        "video" => {
+            let mut att = AttachmentRef::new(AttachmentKind::Video);
+            att.local_path = data["file"].as_str().map(str::to_string);
+            att.url = data["url"].as_str().map(str::to_string);
+            att.file_size = json_u64(&data["file_size"]);
+            attachments.push(att);
+        }
+        "file" => {
+            let mut att = AttachmentRef::new(AttachmentKind::File);
+            att.local_path = json_id_to_string(&data["file_id"])
+                .or_else(|| data["file"].as_str().map(str::to_string));
+            att.file_name = data["name"]
+                .as_str()
+                .or_else(|| data["file"].as_str())
+                .map(str::to_string);
+            att.file_size = json_u64(&data["file_size"]);
+            attachments.push(att);
+        }
+        "forward" => {
+            let fid = json_id_to_string(&data["id"]);
+            if let Some(ref id) = fid {
+                nested_forward_ids.push(id.clone());
+            }
+            // Some NapCat builds inline `data.content` directly as an array of nodes!
+            let mut inline_items = Vec::new();
+            if let Some(inline_arr) = data["content"].as_array() {
+                for node in inline_arr.iter().take(MAX_FORWARD_ITEMS) {
+                    let (item, child_ids) = parse_forward_node(node, self_id, &[]);
+                    if let Some(it) = item {
+                        inline_items.push(it);
+                    }
+                    nested_forward_ids.extend(child_ids);
+                }
+            }
+            if forward_context.is_none() {
+                let label = if inline_items.is_empty() {
+                    "合并转发".to_string()
+                } else {
+                    format!("合并转发({}条)", inline_items.len())
+                };
+                *forward_context = Some(ForwardContext {
+                    origin_label: label,
+                    origin_kind: "merged_forward".to_string(),
+                    is_automatic_forward: false,
+                    truncated: false,
+                    forward_id: fid,
+                    items: inline_items,
+                });
+            }
+        }
+        "json" => {
+            if let Some(raw_json) = data["data"].as_str()
+                && let Some(card_att) = parse_qq_json_card(raw_json)
+            {
+                attachments.push(card_att);
+            }
+        }
+        "xml" => {
+            if let Some(raw_xml) = data["data"].as_str()
+                && let Some(card_att) = parse_qq_xml_card(raw_xml)
+            {
+                attachments.push(card_att);
+            }
+        }
+        _ => {}
     }
-    out.push_str(rest);
-    out.trim().to_string()
+}
+
+/// Parses one forward item handling BOTH NapCat's flat message objects in `data.messages[]`
+/// AND strict OneBot v11 wrapped `{"type": "node", "data": {...}}` items.
+fn parse_forward_node(
+    node: &serde_json::Value,
+    self_id: &str,
+    aliases: &[String],
+) -> (Option<ForwardedItem>, Vec<String>) {
+    let inner = if node["type"].as_str() == Some("node") && node["data"].is_object() {
+        &node["data"]
+    } else {
+        node
+    };
+    let sender = &inner["sender"];
+    let author_id = json_id_to_string(&sender["user_id"])
+        .or_else(|| json_id_to_string(&inner["user_id"]))
+        .or_else(|| json_id_to_string(&inner["uin"]));
+    let author_name = sender["card"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| sender["nickname"].as_str().filter(|s| !s.trim().is_empty()))
+        .or_else(|| inner["nickname"].as_str().filter(|s| !s.trim().is_empty()))
+        .or_else(|| inner["name"].as_str().filter(|s| !s.trim().is_empty()))
+        .map(str::to_string)
+        .or_else(|| author_id.clone())
+        .unwrap_or_else(|| "未知成员".to_string());
+    let ts = inner["time"].as_i64().map(|t| t.saturating_mul(1_000));
+
+    // Probe payload order: `inner.message` -> `inner.content` -> `node.message` -> `node.content`
+    let payload = [
+        inner.get("message"),
+        inner.get("content"),
+        node.get("message"),
+        node.get("content"),
+    ]
+    .into_iter()
+    .flatten()
+    .find(|v| !v.is_null());
+
+    let Some(payload) = payload else {
+        return (None, Vec::new());
+    };
+    let parsed =
+        parse_onebot_message_body(payload, inner["raw_message"].as_str(), self_id, aliases);
+    let has_content = !parsed.text.is_empty() || !parsed.attachments.is_empty();
+    let item = has_content.then(|| ForwardedItem {
+        author_name,
+        author_id,
+        ts,
+        text: (!parsed.text.is_empty()).then_some(parsed.text),
+        attachments: parsed.attachments,
+    });
+    (item, parsed.nested_forward_ids)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn parse_cq_code_string(
+    raw_str: &str,
+    self_id: &str,
+    text_parts: &mut Vec<String>,
+    mentions_bot: &mut bool,
+    reply_to_event_id: &mut Option<String>,
+    attachments: &mut Vec<AttachmentRef>,
+    forward_context: &mut Option<ForwardContext>,
+    nested_forward_ids: &mut Vec<String>,
+) {
+    let mut rest = raw_str;
+    while let Some(start) = rest.find("[CQ:") {
+        if start > 0 {
+            text_parts.push(unescape_cq_value(&rest[..start]));
+        }
+        let after = &rest[start + 4..];
+        let Some(end) = after.find(']') else {
+            text_parts.push(unescape_cq_value(&rest[start..]));
+            return;
+        };
+        let body = &after[..end];
+        let mut parts = body.split(',');
+        let cq_type = parts.next().unwrap_or("").trim();
+        let mut map = serde_json::Map::new();
+        for kv in parts {
+            if let Some((k, v)) = kv.split_once('=') {
+                map.insert(
+                    k.trim().to_string(),
+                    serde_json::Value::String(unescape_cq_value(v)),
+                );
+            }
+        }
+        let data = serde_json::Value::Object(map);
+        apply_onebot_segment(
+            cq_type,
+            &data,
+            self_id,
+            text_parts,
+            mentions_bot,
+            reply_to_event_id,
+            attachments,
+            forward_context,
+            nested_forward_ids,
+        );
+        rest = &after[end + 1..];
+    }
+    if !rest.is_empty() {
+        text_parts.push(unescape_cq_value(rest));
+    }
+}
+
+/// Unescapes CQ-code entities in strict order with `&amp;` LAST so `&amp;#91;` is never corrupted!
+fn unescape_cq_value(s: &str) -> String {
+    s.replace("&#91;", "[")
+        .replace("&#93;", "]")
+        .replace("&#44;", ",")
+        .replace("&amp;", "&")
+}
+
+fn parse_qq_json_card(raw_json: &str) -> Option<AttachmentRef> {
+    let unescaped = unescape_cq_value(raw_json);
+    let parsed: serde_json::Value = serde_json::from_str(&unescaped).ok()?;
+    let app = parsed["app"].as_str().unwrap_or("");
+    let prompt = parsed["prompt"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let root_desc = parsed["desc"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    // Multi-message forward preview wrapper (`com.tencent.multimsg`)
+    if app == "com.tencent.multimsg" {
+        let mut lines = Vec::new();
+        if let Some(news) = parsed["meta"]["detail"]["news"].as_array() {
+            for item in news.iter().take(4) {
+                if let Some(t) = item["text"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    lines.push(compact_snippet(t, 80));
+                }
+            }
+        }
+        let summary = if !lines.is_empty() {
+            format!("聊天记录预览: {}", lines.join(" / "))
+        } else {
+            prompt.unwrap_or("[聊天记录]").to_string()
+        };
+        let mut att = AttachmentRef::new(AttachmentKind::Link);
+        att.summary = Some(summary);
+        return Some(att);
+    }
+
+    let meta = &parsed["meta"];
+    let card = meta
+        .get("detail_1")
+        .or_else(|| meta.get("news"))
+        .or_else(|| meta.get("music"))
+        .or_else(|| {
+            meta.as_object()
+                .and_then(|obj| obj.values().find(|v| v.is_object()))
+        });
+
+    let title = card
+        .and_then(|c| c["title"].as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let desc = card
+        .and_then(|c| c["desc"].as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or(root_desc);
+    let url = card
+        .and_then(|c| {
+            c["qqdocurl"]
+                .as_str()
+                .or_else(|| c["jumpUrl"].as_str())
+                .or_else(|| c["url"].as_str())
+        })
+        .map(str::trim)
+        .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
+        .map(str::to_string);
+
+    let summary = match (title, desc) {
+        (Some(t), Some(d)) if t != d => format!("{t} - {}", compact_snippet(d, 100)),
+        (Some(t), _) => compact_snippet(t, 120),
+        (None, Some(d)) => compact_snippet(d, 120),
+        (None, None) => prompt.map(|p| compact_snippet(p, 120))?,
+    };
+
+    let mut att = AttachmentRef::new(AttachmentKind::Link);
+    att.summary = Some(summary);
+    att.url = url;
+    Some(att)
+}
+
+fn parse_qq_xml_card(raw_xml: &str) -> Option<AttachmentRef> {
+    let unescaped = unescape_cq_value(raw_xml);
+    let extract_attr = |attr: &str| -> Option<String> {
+        let pat = format!("{attr}=\"");
+        let start = unescaped.find(&pat)? + pat.len();
+        let end = unescaped[start..].find('"')?;
+        let v = unescaped[start..start + end].trim();
+        (!v.is_empty()).then(|| v.to_string())
+    };
+    let extract_tag = |tag: &str| -> Option<String> {
+        let open = format!("<{tag}>");
+        let close = format!("</{tag}>");
+        let start = unescaped.find(&open)? + open.len();
+        let end = unescaped[start..].find(&close)?;
+        let v = unescaped[start..start + end].trim();
+        (!v.is_empty()).then(|| v.to_string())
+    };
+    let title = extract_tag("title").or_else(|| extract_attr("brief"));
+    let summary = extract_tag("summary");
+    let url = extract_attr("url").filter(|u| u.starts_with("http://") || u.starts_with("https://"));
+    let label = match (title.as_deref(), summary.as_deref()) {
+        (Some(t), Some(s)) if t != s => format!("{t} - {}", compact_snippet(s, 100)),
+        (Some(t), _) => compact_snippet(t, 120),
+        (None, Some(s)) => compact_snippet(s, 120),
+        (None, None) => return None,
+    };
+    let mut att = AttachmentRef::new(AttachmentKind::Link);
+    att.summary = Some(label);
+    att.url = url;
+    Some(att)
+}
+
+fn needs_onebot_hydration(ev: &InboundEvent) -> bool {
+    ev.reply_to_event_id.is_some()
+        || ev.forward_context.as_ref().is_some_and(|fc| {
+            fc.origin_kind == "merged_forward" && fc.items.is_empty() && fc.forward_id.is_some()
+        })
+        || ev.attachments.iter().any(|a| {
+            (matches!(a.kind, AttachmentKind::Image | AttachmentKind::Sticker)
+                && a.url.is_none()
+                && a.local_path.is_some())
+                || (a.kind == AttachmentKind::Voice
+                    && a.summary.is_none()
+                    && a.local_path.is_some())
+        })
+}
+
+/// Validates inbound OneBot `data["file"]` identifiers before passing them to NapCat `get_image`
+/// / `get_record`, blocking host file paths (`file:///`, `/etc/...`, `C:\...`, `..`) and SSRF URLs.
+fn is_safe_onebot_file_id(file: &str) -> bool {
+    let trimmed = file.trim();
+    !trimmed.is_empty()
+        && trimmed.len() <= 256
+        && !trimmed.contains("://")
+        && !trimmed.contains("..")
+        && !trimmed.contains(':')
+        && !trimmed.starts_with('/')
+        && !trimmed.starts_with('\\')
+        && !trimmed.chars().any(char::is_control)
+}
+
+/// Word-boundary `@alias` matcher that avoids false positives on emails (`a@martin.io`) or
+/// longer handles (`@martinez`) while still matching CJK-adjacent mentions (`嘿@马丁帮我`).
+fn contains_at_alias(text_lower: &str, alias_raw: &str) -> bool {
+    let alias = alias_raw
+        .trim()
+        .trim_start_matches('@')
+        .to_ascii_lowercase();
+    if alias.is_empty() {
+        return false;
+    }
+    let needle = format!("@{alias}");
+    let mut start = 0;
+    while let Some(rel) = text_lower[start..].find(&needle) {
+        let idx = start + rel;
+        let before_ok = text_lower[..idx]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !(c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-')));
+        let after_idx = idx + needle.len();
+        let after_ok = text_lower[after_idx..]
+            .chars()
+            .next()
+            .is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '_'));
+        if before_ok && after_ok {
+            return true;
+        }
+        start = idx + 1;
+    }
+    false
+}
+
+fn format_qq_face_tag(id: &str) -> String {
+    let label = match id {
+        "0" => "惊讶",
+        "1" => "撇嘴",
+        "5" => "流泪",
+        "9" => "大哭",
+        "12" => "调皮",
+        "13" => "呲牙",
+        "14" => "微笑",
+        "20" => "偷笑",
+        "21" => "可爱",
+        "32" => "疑问",
+        "66" => "爱心",
+        "76" => "赞",
+        "176" => "小纠结",
+        "178" => "斜眼笑",
+        "179" => "doge",
+        "182" => "笑哭",
+        "277" => "汪汪",
+        "285" => "摸鱼",
+        "289" => "瞪眼",
+        "319" => "比心",
+        _ => return format!("[QQ表情:#{id}]"),
+    };
+    format!("[QQ表情:{label}]")
+}
+
+fn json_u64(v: &serde_json::Value) -> Option<u64> {
+    v.as_u64()
+        .or_else(|| v.as_i64().and_then(|i| u64::try_from(i).ok()))
+        .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
 }
 
 fn json_id_to_string(v: &serde_json::Value) -> Option<String> {
@@ -721,7 +1676,7 @@ mod tests {
         let cq_ev = adapter.parse_inbound(cq).unwrap();
         assert!(cq_ev.mentions_bot);
         assert_eq!(cq_ev.reply_to_event_id.as_deref(), Some("555"));
-        assert_eq!(cq_ev.text.as_deref(), Some("测试CQ码"));
+        assert_eq!(cq_ev.text.as_deref(), Some("@99999 测试CQ码"));
 
         // 5. OneBot HTTP 200 with retcode != 0, status != ok/async, or missing status MUST return Err!
         assert!(
@@ -745,5 +1700,250 @@ mod tests {
             )
             .is_ok()
         );
+    }
+
+    #[test]
+    fn onebot_v11_parses_voice_video_file_mface_face_cards_cq_entities_and_notices() {
+        let adapter = OneBotV11Adapter::new(OneBotV11Config::new(
+            "http://127.0.0.1:3000".into(),
+            "99999".into(),
+        ));
+
+        let rich_msg = serde_json::json!({
+            "post_type": "message",
+            "message_type": "group",
+            "time": 1_700_000_100,
+            "message_id": 2001,
+            "group_id": 88888,
+            "user_id": 10001,
+            "sender": { "nickname": "老王" },
+            "message": [
+                { "type": "face", "data": { "id": "179" } },
+                { "type": "record", "data": { "file": "voice1.silk", "file_size": "2048" } },
+                { "type": "video", "data": { "file": "clip.mp4", "file_size": 1048576 } },
+                { "type": "file", "data": { "file_id": "f-99", "name": "report.pdf", "file_size": "51200" } },
+                { "type": "mface", "data": { "emoji_id": "e-1", "summary": "[喝茶]", "url": "https://gxh.vip.qq.com/a.gif" } },
+                {
+                    "type": "json",
+                    "data": {
+                        "data": "{\"app\":\"com.tencent.miniapp_01\",\"meta\":{\"detail_1\":{\"title\":\"哔哩哔哩\",\"desc\":\"Rust 异步实战\",\"qqdocurl\":\"https://b23.tv/abc123\"}}}"
+                    }
+                }
+            ]
+        });
+        let ev = adapter.parse_inbound(rich_msg).unwrap();
+        assert_eq!(ev.text.as_deref(), Some("[QQ表情:doge]"));
+        assert_eq!(ev.attachments.len(), 5);
+        assert_eq!(ev.attachments[0].kind, AttachmentKind::Voice);
+        assert_eq!(ev.attachments[0].file_size, Some(2048));
+        assert_eq!(ev.attachments[1].kind, AttachmentKind::Video);
+        assert_eq!(ev.attachments[2].kind, AttachmentKind::File);
+        assert_eq!(ev.attachments[2].file_name.as_deref(), Some("report.pdf"));
+        assert_eq!(ev.attachments[3].kind, AttachmentKind::Sticker);
+        assert_eq!(ev.attachments[3].summary.as_deref(), Some("[喝茶]"));
+        assert_eq!(ev.attachments[4].kind, AttachmentKind::Link);
+        assert_eq!(
+            ev.attachments[4].url.as_deref(),
+            Some("https://b23.tv/abc123")
+        );
+        assert!(
+            ev.attachments[4]
+                .summary
+                .as_deref()
+                .unwrap()
+                .contains("Rust 异步实战")
+        );
+
+        // CQ-code fallback parses media/forward AND unescapes `&amp;` LAST (`&amp;#91;` -> `&#91;`, NOT `[`)!
+        let cq = serde_json::json!({
+            "post_type": "message",
+            "message_type": "group",
+            "time": 1_700_000_110,
+            "message_id": 2002,
+            "group_id": 88888,
+            "user_id": 10002,
+            "message": "[CQ:image,file=a.png,url=https://example.com/a.png][CQ:forward,id=fwd-42] 字面量 &amp;#91;ok&#93;"
+        });
+        let cq_ev = adapter.parse_inbound(cq).unwrap();
+        assert_eq!(cq_ev.attachments.len(), 1);
+        assert_eq!(cq_ev.attachments[0].kind, AttachmentKind::Image);
+        assert_eq!(
+            cq_ev
+                .forward_context
+                .as_ref()
+                .and_then(|f| f.forward_id.as_deref()),
+            Some("fwd-42")
+        );
+        assert_eq!(cq_ev.text.as_deref(), Some("字面量 &#91;ok]"));
+
+        // `group_upload` notice produces a visible File message
+        let upload = serde_json::json!({
+            "post_type": "notice",
+            "notice_type": "group_upload",
+            "time": 1_700_000_120,
+            "group_id": 88888,
+            "user_id": 10003,
+            "file": { "id": "fid-1", "name": "spec.docx", "size": 4096 }
+        });
+        let up_ev = adapter.parse_inbound(upload).unwrap();
+        assert_eq!(up_ev.kind, InboundEventKind::Message);
+        assert_eq!(up_ev.attachments.len(), 1);
+        assert_eq!(up_ev.attachments[0].kind, AttachmentKind::File);
+        assert_eq!(up_ev.attachments[0].file_name.as_deref(), Some("spec.docx"));
+    }
+
+    #[tokio::test]
+    async fn onebot_v11_hydrates_nested_forward_with_cycle_guard_and_missing_reply_via_get_msg() {
+        use crate::cognition::{MockFastLlm, SocialEngine};
+        use crate::decision::{DecisionRouter, System0RulesProvider};
+        use crate::harness::firewall::ScopeFirewall;
+        use crate::memory::store::ScopedMemoryStore;
+        use crate::runtime::{AgentRuntime, RuntimeConfig};
+        use tempfile::tempdir;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let png_b64 = encode_base64(b"\x89PNG\r\n\x1a\nfakebody");
+        let srv = tokio::spawn(async move {
+            for _ in 0..4 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0u8; 8192];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                let body = if first_line.contains("/get_msg") {
+                    serde_json::json!({
+                        "status": "ok",
+                        "retcode": 0,
+                        "data": {
+                            "message_id": 900,
+                            "sender": { "user_id": 99999, "nickname": "Martin" },
+                            "message": [{ "type": "text", "data": { "text": "旧的回复消息" } }]
+                        }
+                    })
+                    .to_string()
+                } else if first_line.contains("/get_forward_msg") && req.contains("fwd-root") {
+                    // Mix NapCat flat object + wrapped node + cyclic reference back to `fwd-root`!
+                    serde_json::json!({
+                        "status": "ok",
+                        "retcode": 0,
+                        "data": {
+                            "messages": [
+                                {
+                                    "user_id": 10001,
+                                    "sender": { "user_id": 10001, "nickname": "张三" },
+                                    "message": [{ "type": "text", "data": { "text": "明天三点开会" } }]
+                                },
+                                {
+                                    "type": "node",
+                                    "data": {
+                                        "nickname": "李四",
+                                        "content": [
+                                            { "type": "text", "data": { "text": "收到" } },
+                                            { "type": "forward", "data": { "id": "fwd-root" } }
+                                        ]
+                                    }
+                                }
+                            ]
+                        }
+                    })
+                    .to_string()
+                } else if first_line.contains("/get_image") {
+                    serde_json::json!({
+                        "status": "ok",
+                        "retcode": 0,
+                        "data": { "base64": png_b64 }
+                    })
+                    .to_string()
+                } else {
+                    r#"{"status":"failed","retcode":100}"#.to_string()
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let dir = tempdir().unwrap();
+        let fw = ScopeFirewall::default();
+        let store = Arc::new(ScopedMemoryStore::open_in_memory(dir.path(), fw.clone()).unwrap());
+        let router = Arc::new(DecisionRouter::new(
+            vec![Arc::new(System0RulesProvider::new())],
+            Duration::from_millis(200),
+        ));
+        let engine = Arc::new(SocialEngine::new(
+            fw,
+            store,
+            router,
+            Arc::new(MockFastLlm),
+            "persona".into(),
+        ));
+        let adapter = Arc::new(OneBotV11Adapter::new(OneBotV11Config::new(
+            format!("http://{addr}"),
+            "99999".into(),
+        )));
+        let (_rt, handle) = AgentRuntime::new(engine, adapter.clone(), RuntimeConfig::default());
+
+        let raw = serde_json::json!({
+            "post_type": "message",
+            "message_type": "group",
+            "time": 1_700_000_200,
+            "message_id": 3001,
+            "group_id": 88888,
+            "user_id": 10001,
+            "sender": { "nickname": "老王" },
+            "message": [
+                { "type": "reply", "data": { "id": "900" } },
+                { "type": "forward", "data": { "id": "fwd-root" } },
+                { "type": "image", "data": { "file": "local_only.png" } },
+                { "type": "text", "data": { "text": "帮我看看" } }
+            ]
+        });
+        let mut ev = adapter.parse_inbound(raw).unwrap();
+        adapter
+            .hydrate_inbound_event(&mut ev, &handle, &CancellationToken::new())
+            .await;
+
+        assert!(
+            ev.mentions_bot,
+            "replying to bot's own pre-startup message via get_msg should mark mentions_bot"
+        );
+        let rc = ev.reply_context.as_ref().expect("reply hydrated");
+        assert_eq!(rc.snippet.as_deref(), Some("旧的回复消息"));
+        let fc = ev.forward_context.as_ref().expect("forward expanded");
+        assert_eq!(fc.items.len(), 2);
+        assert_eq!(fc.items[0].author_name, "张三");
+        assert_eq!(fc.items[1].author_name, "李四");
+        assert!(
+            fc.truncated,
+            "cyclic forward reference must hit cycle guard"
+        );
+        assert!(
+            ev.attachments[0]
+                .url
+                .as_deref()
+                .is_some_and(|u| u.starts_with("data:image/png;base64,")),
+            "URL-less QQ image should hydrate via get_image base64 + magic-byte verification"
+        );
+        srv.abort();
+
+        // Security validation: unsafe NapCat file identifiers & false-positive @alias substrings are blocked
+        assert!(is_safe_onebot_file_id("local_only.png"));
+        assert!(is_safe_onebot_file_id("{E4B8-1234}.amr"));
+        assert!(!is_safe_onebot_file_id("file:///etc/passwd"));
+        assert!(!is_safe_onebot_file_id("http://127.0.0.1:8080/internal"));
+        assert!(!is_safe_onebot_file_id("../../secret.db"));
+        assert!(!is_safe_onebot_file_id("C:\\Windows\\win.ini"));
+        assert!(contains_at_alias("嘿@martin 帮我看看", "martin"));
+        assert!(contains_at_alias("嘿@马丁帮我", "马丁"));
+        assert!(!contains_at_alias("contact a@martin.io please", "martin"));
+        assert!(!contains_at_alias("@martinez hello", "martin"));
     }
 }

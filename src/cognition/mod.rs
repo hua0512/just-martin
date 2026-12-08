@@ -1,17 +1,22 @@
 pub mod anthropic;
+pub mod router;
 pub mod worker;
+
+pub use router::{RoleBackend, RoleLlmRouter};
 
 use crate::cognition::worker::{SlowTaskInput, SlowTaskOutput, SlowWorker};
 use crate::core::seams::{
-    DecisionEvalInput, DegradedReason, GenerateTextInput, GenerateTextOutput, LlmSeam, LogitBias,
-    SeamError, ToolCallContext, ToolLoopInput, ToolLoopOutput,
+    DecisionEvalInput, DegradedReason, EmbeddingPurpose, EmbeddingSeam, GenerateTextInput,
+    GenerateTextOutput, LlmSeam, LogitBias, SeamError, SearchSeam, ToolCallContext, ToolLoopInput,
+    ToolLoopOutput,
 };
 use crate::core::types::{
-    ActiveScope, ActorStance, ActorStanceTag, AnswerStatus, AttachmentKind, ChatTurn,
-    DecisionAnswer, DecisionContext, DecisionMediaPart, DecisionQuestion, EventFrame,
+    ActiveScope, ActorStance, ActorStanceTag, AnswerStatus, AttachmentKind, AttachmentRef,
+    ChatTurn, DecisionAnswer, DecisionContext, DecisionMediaPart, DecisionQuestion, EventFrame,
     FourZonePrompt, GateAction, InboundEvent, InboundEventKind, InjectedMemoryContext, LlmTier,
-    OrdinalLevel, OutboundAction, RecallResult, RoomTempoTag, StanceDelta, StanceReason,
-    TempoDelta, TempoState, TokenUsage, TrustTier, UntrustedEventSummary,
+    OrdinalLevel, OutboundAction, RecallResult, ReplyContext, RoomTempoTag, StanceDelta,
+    StanceReason, TaskComplexity, TempoDelta, TempoState, TokenUsage, TrustTier,
+    UntrustedEventSummary,
 };
 use crate::decision::DecisionRouter;
 use crate::emotion::state_machine::{
@@ -19,22 +24,27 @@ use crate::emotion::state_machine::{
     format_affect_tail, next_actor_stance_with_turns, next_room_tempo_with_turns,
 };
 use crate::harness::firewall::{
-    ScopeFirewall, SingleActorLoopGuard, SlowBrainBudgetGuard, escape_xml_text,
-    format_escaped_msg_tag,
+    ScopeFirewall, SingleActorLoopGuard, SlowBrainBudgetGuard, compact_snippet, escape_xml_text,
+    format_escaped_msg_tag, render_event_plain_summary,
 };
-use crate::memory::store::{GateDecisionRecord, MemoryError, ScopedMemoryStore};
+use crate::memory::store::{
+    DenseQueryVector, GateDecisionRecord, MemoryError, RecallFilter, RecallQuery, ReplyLookup,
+    ScopedMemoryStore, format_dense_recall_query,
+};
 use crate::persona::PersonaRegistry;
 use crate::skills::SearchApiConfig;
 use crate::skills::web_read::{MAX_IMAGE_BYTES, extract_http_urls, fetch_public_image_as_data_uri};
 use async_trait::async_trait;
 use serde::Deserialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio_util::sync::CancellationToken;
 
 const MAX_DATA_URI_LEN: usize = 6 * 1024 * 1024; // ~4 MiB raw image base64-encoded
+const MAX_VISION_MEDIA_PER_FRAME: usize = 4; // Supports multi-photo Telegram `media_group_id` albums
+const MAX_RECENT_MEDIA_CACHE_ENTRIES: usize = 32; // Bounded RAM cache for quoting recent photos (scrubbed on Recall!)
 const DEFAULT_GLOBAL_SLOW_CONCURRENCY: usize = 8;
 /// Wiki chunks are whole heading sections, so one keyword hit in a long section (for example a
 /// grown `## Retired Lore`) would otherwise inject all of it into the volatile tail.
@@ -51,6 +61,26 @@ pub struct LlmTierConfig {
     pub api_key: String,
     pub model: String,
     pub temperature: f64,
+    /// Optional custom HTTP headers (e.g. OpenRouter `HTTP-Referer`/`X-Title`, Azure `api-key`).
+    pub extra_headers: Vec<(String, String)>,
+    /// Optional extra top-level JSON fields merged into outbound request bodies (e.g. `provider`, `reasoning_effort`).
+    pub extra_body: Option<serde_json::Map<String, serde_json::Value>>,
+    /// Optional per-profile request timeout override.
+    pub timeout: Option<Duration>,
+}
+
+impl LlmTierConfig {
+    pub fn new(endpoint: String, api_key: String, model: String, temperature: f64) -> Self {
+        Self {
+            endpoint,
+            api_key,
+            model,
+            temperature,
+            extra_headers: Vec::new(),
+            extra_body: None,
+            timeout: None,
+        }
+    }
 }
 
 /// Real OpenAI-compatible HTTP client supporting:
@@ -69,30 +99,31 @@ pub struct OpenAiCompatibleLlm {
 
 impl OpenAiCompatibleLlm {
     pub fn new(endpoint: String, api_key: String, model: String, temperature: f64) -> Self {
-        let fast = LlmTierConfig {
-            endpoint: endpoint.clone(),
-            api_key: api_key.clone(),
-            model: model.clone(),
+        let fast = LlmTierConfig::new(
+            endpoint.clone(),
+            api_key.clone(),
+            model.clone(),
             temperature,
-        };
-        let strong = LlmTierConfig {
-            endpoint,
-            api_key,
-            model,
-            temperature: temperature.min(0.4),
-        };
+        );
+        let strong = LlmTierConfig::new(endpoint, api_key, model, temperature.min(0.4));
         Self::with_tiers(fast, strong)
     }
 
+    pub fn single(cfg: LlmTierConfig) -> Self {
+        Self::with_tiers(cfg.clone(), cfg)
+    }
+
     pub fn with_tiers(fast: LlmTierConfig, strong: LlmTierConfig) -> Self {
+        let fast_timeout = fast.timeout.unwrap_or(Duration::from_secs(30));
+        let strong_timeout = strong.timeout.unwrap_or(Duration::from_secs(90));
         let fast_client = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(5))
-            .timeout(Duration::from_secs(30))
+            .timeout(fast_timeout)
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
         let strong_client = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(8))
-            .timeout(Duration::from_secs(90))
+            .timeout(strong_timeout)
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
         Self {
@@ -106,14 +137,16 @@ impl OpenAiCompatibleLlm {
     pub fn config_for_tier(&self, tier: LlmTier) -> &LlmTierConfig {
         match tier {
             LlmTier::Fast => &self.fast,
-            LlmTier::Strong | LlmTier::Vision => &self.strong,
+            LlmTier::FastTools | LlmTier::Strong | LlmTier::Vision | LlmTier::Dreaming => {
+                &self.strong
+            }
         }
     }
 
     fn client_for_tier(&self, tier: LlmTier) -> &reqwest::Client {
         match tier {
-            LlmTier::Fast => &self.fast_client,
-            LlmTier::Strong | LlmTier::Vision => &self.strong_client,
+            LlmTier::Fast | LlmTier::FastTools => &self.fast_client,
+            LlmTier::Strong | LlmTier::Vision | LlmTier::Dreaming => &self.strong_client,
         }
     }
 }
@@ -245,18 +278,30 @@ impl LlmSeam for OpenAiCompatibleLlm {
             }
         }
 
-        let body = serde_json::json!({
+        let mut body = serde_json::json!({
             "model": tier_cfg.model,
             "temperature": tier_cfg.temperature,
             "max_tokens": input.max_tokens,
             "messages": messages,
         });
+        if let Some(extra) = tier_cfg.extra_body.as_ref()
+            && let Some(obj) = body.as_object_mut()
+        {
+            for (k, v) in extra {
+                if !matches!(k.as_str(), "model" | "messages") {
+                    obj.insert(k.clone(), v.clone());
+                }
+            }
+        }
 
-        let req = self
-            .client_for_tier(input.tier)
-            .post(&tier_cfg.endpoint)
-            .bearer_auth(&tier_cfg.api_key)
-            .json(&body);
+        let mut req = self.client_for_tier(input.tier).post(&tier_cfg.endpoint);
+        if !tier_cfg.api_key.is_empty() {
+            req = req.bearer_auth(&tier_cfg.api_key);
+        }
+        for (hk, hv) in &tier_cfg.extra_headers {
+            req = req.header(hk, hv);
+        }
+        let req = req.json(&body);
 
         let parsed: ChatCompletionResp = tokio::select! {
             _ = input.cancel.cancelled() => return Err(SeamError::Cancelled),
@@ -282,7 +327,7 @@ impl LlmSeam for OpenAiCompatibleLlm {
     }
 
     async fn run_tool_loop(&self, input: ToolLoopInput) -> Result<ToolLoopOutput, SeamError> {
-        let tier_cfg = self.config_for_tier(LlmTier::Strong);
+        let tier_cfg = self.config_for_tier(input.tier);
         let defs = input.executor.definitions(input.effective_tier);
         let tools_json: Vec<serde_json::Value> = defs
             .iter()
@@ -298,17 +343,31 @@ impl LlmSeam for OpenAiCompatibleLlm {
             })
             .collect();
 
+        let initial_user = if input.media.is_empty() {
+            serde_json::json!({ "role": "user", "content": input.goal })
+        } else {
+            let mut parts = vec![serde_json::json!({ "type": "text", "text": input.goal })];
+            for media in &input.media {
+                parts.push(serde_json::json!({
+                    "type": "image_url",
+                    "image_url": { "url": media.data_or_url },
+                }));
+            }
+            serde_json::json!({ "role": "user", "content": parts })
+        };
         let mut messages = vec![
             serde_json::json!({ "role": "system", "content": input.system_prompt }),
-            serde_json::json!({ "role": "user", "content": input.goal }),
+            initial_user,
         ];
 
         let ctx = ToolCallContext {
             active_scope: input.active_scope,
             channel_id: input.channel_id,
             trigger_event_id: input.trigger_event_id,
+            source_event_ids: input.source_event_ids,
             requester_id: input.requester_id,
             effective_tier: input.effective_tier,
+            search_depth: input.search_depth,
         };
 
         let max_steps = input.max_steps.clamp(1, 12);
@@ -340,11 +399,24 @@ impl LlmSeam for OpenAiCompatibleLlm {
                 }
             }
 
-            let req = self
-                .client_for_tier(LlmTier::Strong)
-                .post(&tier_cfg.endpoint)
-                .bearer_auth(&tier_cfg.api_key)
-                .json(&body);
+            if let Some(extra) = tier_cfg.extra_body.as_ref()
+                && let Some(obj) = body.as_object_mut()
+            {
+                for (k, v) in extra {
+                    if !matches!(k.as_str(), "model" | "messages" | "tools" | "tool_choice") {
+                        obj.insert(k.clone(), v.clone());
+                    }
+                }
+            }
+
+            let mut req = self.client_for_tier(input.tier).post(&tier_cfg.endpoint);
+            if !tier_cfg.api_key.is_empty() {
+                req = req.bearer_auth(&tier_cfg.api_key);
+            }
+            for (hk, hv) in &tier_cfg.extra_headers {
+                req = req.header(hk, hv);
+            }
+            let req = req.json(&body);
 
             let parsed: ChatCompletionResp = tokio::select! {
                 _ = input.cancel.cancelled() => return Err(SeamError::Cancelled),
@@ -529,6 +601,7 @@ pub struct OutboundPersistencePlan {
     pub scope: ActiveScope,
     pub channel_id: String,
     pub reply_to_event_id: String,
+    pub source_event_ids: Vec<String>,
     pub primary_actor_id: String,
     pub primary_tier: TrustTier,
     pub text: String,
@@ -647,12 +720,16 @@ struct Stage0Persist {
     seqs: Vec<(String, i64)>,
     edited: Vec<String>,
     recalled: std::collections::HashSet<String>,
+    /// Recall-verified `ReplyContext` hydrated from local SQLite keyed by `event_id`.
+    hydrated_replies: HashMap<String, ReplyContext>,
 }
 
 /// Result of Stage 0.3 (`prefetch_local_context`).
 struct LocalPrefetch {
     injected: InjectedMemoryContext,
     pre_recalled: RecallResult,
+    recall_query: RecallQuery,
+    recall_filter: RecallFilter,
     /// Undecayed tempo; decay is applied at read time and must never be applied twice.
     raw_tempo: TempoState,
     tempo_elapsed_turns: i64,
@@ -663,6 +740,9 @@ struct LocalPrefetch {
     scope_latest_seq: i64,
 }
 
+/// Bounded FIFO entry keyed by `(scope_key, event_id)` holding verified `data:image/...` Vision parts.
+type RecentMediaCacheEntry = ((String, String), Vec<DecisionMediaPart>);
+
 /// Main Social Engine tying System 0 + System 1 + System 2 (VoiceFast / WorkerStrong / Vision) + PersonaRegistry together.
 /// Offloads all SQLite & disk IO via `tokio::task::spawn_blocking` to keep async workers unblocked.
 pub struct SocialEngine {
@@ -670,6 +750,7 @@ pub struct SocialEngine {
     pub memory: Arc<ScopedMemoryStore>,
     pub decision_router: Arc<DecisionRouter>,
     pub llm: Arc<dyn LlmSeam>,
+    pub embedding: Option<Arc<dyn EmbeddingSeam>>,
     pub slow_worker: SlowWorker,
     pub persona: Arc<PersonaRegistry>,
     pub forbidden_canaries: Vec<String>,
@@ -684,6 +765,10 @@ pub struct SocialEngine {
     global_slow_semaphore: Arc<Semaphore>,
     /// Per-scope `(reply_turn_count, pending_next_turn_corrective, last_ts)` for Depth-0 Zone 4 drift anchoring.
     persona_drift_state: Mutex<DriftStateMap>,
+    /// Bounded in-memory cache of verified `data:image/...` media keyed by `(scope_key, event_id)`
+    /// so quoting a recently-sent photo hits Vision even after QQ `rkey` / TG `file_path` expiry;
+    /// scrubbed immediately whenever `Recall` arrives for that `(scope_key, event_id)`.
+    recent_media_cache: Arc<Mutex<VecDeque<RecentMediaCacheEntry>>>,
 }
 
 impl TurnOutcome {
@@ -718,6 +803,7 @@ impl SocialEngine {
             memory,
             decision_router,
             llm,
+            embedding: None,
             slow_worker,
             persona,
             forbidden_canaries: Vec::new(),
@@ -731,7 +817,37 @@ impl SocialEngine {
             slow_budget: Arc::new(Mutex::new(SlowBrainBudgetGuard::default())),
             global_slow_semaphore: Arc::new(Semaphore::new(DEFAULT_GLOBAL_SLOW_CONCURRENCY)),
             persona_drift_state: Mutex::new(HashMap::new()),
+            recent_media_cache: Arc::new(Mutex::new(VecDeque::new())),
         }
+    }
+
+    fn cache_recent_media(&self, scope_key: &str, event_id: &str, parts: Vec<DecisionMediaPart>) {
+        if parts.is_empty() {
+            return;
+        }
+        let key = (scope_key.to_string(), event_id.to_string());
+        let mut cache = self
+            .recent_media_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        cache.retain(|(k, _)| k != &key);
+        if cache.len() >= MAX_RECENT_MEDIA_CACHE_ENTRIES {
+            cache.pop_front();
+        }
+        cache.push_back((key, parts));
+    }
+
+    fn get_recent_media(&self, scope_key: &str, event_id: &str) -> Vec<DecisionMediaPart> {
+        let cache = self
+            .recent_media_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        cache
+            .iter()
+            .rev()
+            .find(|((sc, eid), _)| sc == scope_key && eid == event_id)
+            .map(|(_, parts)| parts.clone())
+            .unwrap_or_default()
     }
 
     pub fn with_persona(mut self, persona: PersonaRegistry) -> Self {
@@ -768,8 +884,33 @@ impl SocialEngine {
         self
     }
 
+    pub fn with_voiced_max_output_tokens(mut self, max_tokens: u32) -> Self {
+        self.voiced_max_output_tokens = max_tokens.clamp(64, 4_096);
+        self
+    }
+
     pub fn with_search_config(mut self, search_cfg: Option<SearchApiConfig>) -> Self {
         self.slow_worker = self.slow_worker.with_search_config(search_cfg);
+        self
+    }
+
+    pub fn with_search_seam(mut self, search: Option<Arc<dyn SearchSeam>>) -> Self {
+        self.slow_worker = self.slow_worker.with_search_seam(search);
+        self
+    }
+
+    pub fn with_embedding_seam(mut self, embedding: Option<Arc<dyn EmbeddingSeam>>) -> Self {
+        self.slow_worker = self.slow_worker.with_embedding_seam(embedding.clone());
+        self.embedding = embedding;
+        self
+    }
+
+    pub fn embedding_seam(&self) -> Option<Arc<dyn EmbeddingSeam>> {
+        self.embedding.clone()
+    }
+
+    pub fn with_fast_tool_max_steps(mut self, steps: usize) -> Self {
+        self.slow_worker = self.slow_worker.with_fast_tool_max_steps(steps);
         self
     }
 
@@ -862,20 +1003,32 @@ impl SocialEngine {
         };
         let rate_now_ts = if persist_events { host_now } else { now_ts };
 
-        // Stage 0.1: Persist inbound events, apply authorized Recalls & Edits
+        // Stage 0.1: Persist inbound events, apply authorized Recalls & Edits, and hydrate recall-safe replies
         let Stage0Persist {
             seqs: msg_seqs,
             edited: edited_targets,
             recalled: recalled_msg_ids,
+            hydrated_replies,
         } = self
             .persist_inbound_frame(frame, persist_events, host_now)
             .await?;
 
-        let msg_events =
+        let mut msg_events =
             coalesce_frame_messages(frame, &recalled_msg_ids, &edited_targets, persist_events);
+        for ev in &mut msg_events {
+            if let Some(rc) = hydrated_replies.get(&ev.event_id) {
+                ev.reply_context = Some(rc.clone());
+            }
+        }
 
         if msg_events.is_empty() {
             return Ok(TurnOutcome::system0_ignored("system0-no-message"));
+        }
+
+        // Telegram linked-channel automatic forwards in discussion groups are ingested into Zone 3
+        // so group replies referencing them have full context, without waking the bot unprompted.
+        if frame.scope.is_group() && msg_events.iter().all(InboundEvent::is_automatic_forward) {
+            return Ok(TurnOutcome::system0_ignored("system0-auto-forward"));
         }
 
         // Stage 0.2: Early cancel check
@@ -885,10 +1038,13 @@ impl SocialEngine {
 
         // Stage 0.3: Offload ALL local DB/disk reads (pre-fetch, reply_to_bot check, affect state + per-scope turn counts)
         let scope_mask = self.persona.load_scope_mask(&frame.scope);
+        let msg_first_seq_opt = msg_seqs.first().map(|(_, s)| *s);
         let msg_last_seq_opt = msg_seqs.last().map(|(_, s)| *s);
         let LocalPrefetch {
             injected,
             pre_recalled,
+            recall_query,
+            recall_filter,
             raw_tempo,
             tempo_elapsed_turns,
             raw_active_stances,
@@ -899,6 +1055,7 @@ impl SocialEngine {
             .prefetch_local_context(
                 &frame.scope,
                 &msg_events,
+                msg_first_seq_opt,
                 msg_last_seq_opt,
                 as_of_seq,
                 now_ts,
@@ -948,6 +1105,16 @@ impl SocialEngine {
         // reach System 2 through the tier-tagged Zone 3 transcript.
         let mut decision_eligible: Vec<bool> =
             decision_eligible_mask(&effective_tiers, primary_tier);
+        // Automatic channel sync forwards in discussion groups are passive context only:
+        // even when coalesced with a human message in the same debounce window, they MUST NOT
+        // inject channel images into Vision, steer Stage 1, or receive `salience = 1.0` highlights.
+        if !frame.scope.is_private() {
+            for (elig, ev) in decision_eligible.iter_mut().zip(msg_events.iter()) {
+                if ev.is_automatic_forward() {
+                    *elig = false;
+                }
+            }
+        }
         cap_decision_events(&mut decision_eligible, primary_idx, MAX_DECISION_EVENTS);
         let mentions_bot = msg_events
             .iter()
@@ -990,13 +1157,21 @@ impl SocialEngine {
             return Ok(TurnOutcome::system0_ignored("system0-loop-guard"));
         }
 
-        let (slow_goal, trusted_urls, raw_media) =
-            collect_trusted_slow_inputs(&msg_events, &effective_tiers, &decision_eligible);
+        let trusted_inputs = self.collect_trusted_slow_inputs(
+            &frame.scope,
+            &msg_events,
+            &effective_tiers,
+            &decision_eligible,
+        );
+        let slow_goal = trusted_inputs.goal;
+        let trusted_urls = trusted_inputs.urls;
+        let source_event_ids = trusted_inputs.source_event_ids;
+        let source_event_authors = trusted_inputs.source_event_authors;
 
-        // Resolve ALL image attachments in System 0 into verified `data:image/<mime>;base64,...` URIs
-        // BEFORE Stage 1 (`DecisionSeam`) AND Stage 2 (`LlmTier::Vision`) — 100% immune to DNS-rebinding & 302 SSRF!
-        let safe_media = self
-            .resolve_safe_vision_media(&raw_media, cancel.clone())
+        // Resolve ALL image / thumbnail / quoted-image attachments IN SYSTEM 0 into verified
+        // `data:image/<mime>;base64,...` URIs BEFORE Stage 1 AND Stage 2 (100% Anti-SSRF + magic-byte checked!).
+        let (safe_media, has_inspectable_media) = self
+            .resolve_safe_vision_media(&frame.scope, &trusted_inputs.media, cancel.clone())
             .await;
 
         let stance_slice: Vec<_> = active_stances.iter().map(|(_, _, s)| s.clone()).collect();
@@ -1010,17 +1185,12 @@ impl SocialEngine {
         );
 
         // Stage 1: Single batched multi-question DecisionSeam.evaluate (respecting router's configured `liveDeadlineMs`!)
+        // NOTE: Do NOT pass `has_pre_recalled` from FTS5 into `trusted_meta`; doing so negatively
+        // biases `use_memory` on semantic paraphrases where FTS5 missed and Stage B is needed most.
         let mut trusted_meta = HashMap::new();
         trusted_meta.insert(
             "room_tempo".to_string(),
             serde_json::json!(format!("{}({})", tempo.tag.as_str(), tempo.level.value())),
-        );
-        trusted_meta.insert(
-            "has_pre_recalled".to_string(),
-            serde_json::json!(
-                !pre_recalled.wiki_chunks.is_empty()
-                    || !pre_recalled.transcript_excerpts.is_empty()
-            ),
         );
 
         // Per-actor answers (`stance_delta`) are attributed to the primary speaker, so System 0
@@ -1043,13 +1213,59 @@ impl SocialEngine {
                 .zip(effective_tiers.iter())
                 .zip(decision_eligible.iter())
                 .filter(|(_, eligible)| **eligible)
-                .map(|(((e, &rtb), &eff_tier), _)| UntrustedEventSummary {
-                    event_id: e.event_id.clone(),
-                    actor_id: e.actor_id.clone(),
-                    trust_tier: eff_tier,
-                    mentions_bot: e.mentions_bot,
-                    reply_to_bot: rtb,
-                    text: e.text.clone(),
+                .map(|(((e, &rtb), &eff_tier), _)| {
+                    let attachment_tags: Vec<String> =
+                        e.attachments.iter().map(AttachmentRef::short_tag).collect();
+                    let reply_summary = e.reply_context.as_ref().map(|rc| {
+                        if rc.unavailable_or_recalled {
+                            "[原消息已撤回或不可用]".to_string()
+                        } else {
+                            let who = rc.author_name.as_deref().unwrap_or("某人");
+                            let body = rc
+                                .quote_text
+                                .as_deref()
+                                .or(rc.snippet.as_deref())
+                                .map(|s| compact_snippet(s, 100))
+                                .unwrap_or_else(|| {
+                                    rc.media
+                                        .iter()
+                                        .map(AttachmentRef::render_placeholder)
+                                        .collect::<Vec<_>>()
+                                        .join(" ")
+                                });
+                            format!("{who}: {body}")
+                        }
+                    });
+                    let has_media = !e.attachments.is_empty()
+                        || e.reply_context
+                            .as_ref()
+                            .is_some_and(|rc| !rc.unavailable_or_recalled && !rc.media.is_empty());
+                    let summary_text = if e.attachments.is_empty()
+                        && e.reply_context.is_none()
+                        && e.forward_context.is_none()
+                    {
+                        e.text.clone()
+                    } else {
+                        render_event_plain_summary(
+                            e.text.as_deref(),
+                            &e.attachments,
+                            e.reply_context.as_ref(),
+                            e.forward_context.as_ref(),
+                        )
+                    };
+                    UntrustedEventSummary {
+                        event_id: e.event_id.clone(),
+                        actor_id: e.actor_id.clone(),
+                        trust_tier: eff_tier,
+                        mentions_bot: e.mentions_bot,
+                        reply_to_bot: rtb,
+                        text: summary_text,
+                        has_media,
+                        attachment_tags,
+                        is_forwarded: e.is_forwarded(),
+                        is_automatic_forward: e.is_automatic_forward(),
+                        reply_summary,
+                    }
                 })
                 .collect(),
             media: safe_media.clone(),
@@ -1150,15 +1366,39 @@ impl SocialEngine {
             .get(&dec_out.provider_used)
             .copied()
             .unwrap_or(0.78);
-        let inspect_vision_triggered = !safe_media.is_empty()
+        let stage1_supports_vision = dec_out.provider_used != "decision-system0-rules"
+            && dec_out.degraded_reason != Some(DegradedReason::VisionUnsupported)
             && matches!(
+                dec_out.answers.get("inspect_vision"),
+                Some(DecisionAnswer::Predicate {
+                    status: AnswerStatus::Ok,
+                    ..
+                })
+            );
+        let inspect_vision_triggered = if safe_media.is_empty() {
+            false
+        } else if stage1_supports_vision {
+            matches!(
                 dec_out.answers.get("inspect_vision"),
                 Some(DecisionAnswer::Predicate {
                     status: AnswerStatus::Ok,
                     calibrated_probability,
                     ..
                 }) if *calibrated_probability >= vision_threshold
-            );
+            )
+        } else {
+            // Text-only Stage 1 providers (`LlmAsJev`, `Jev`, `System0Rules`) cannot inspect images:
+            // route explicitly addressed (`DM` or `@bot` / reply-to-bot) `>= Member` turns with real
+            // images, quoted images, or video thumbnails directly to `LlmTier::Vision` (which falls
+            // back cleanly to `LlmTier::Fast` if System 2 rejects multimodal input). Unaddressed
+            // ambient group images stay Fail-Closed!
+            matches!(
+                gate_action,
+                GateAction::ReplyFast | GateAction::DelegateTask | GateAction::DelegateArtifact
+            ) && (frame.scope.is_private() || mentions_bot)
+                && primary_tier >= TrustTier::Member
+                && has_inspectable_media
+        };
 
         let salience = match dec_out.answers.get("salience") {
             Some(DecisionAnswer::Score {
@@ -1400,14 +1640,22 @@ impl SocialEngine {
                 })
             }
             GateAction::ReplyFast | GateAction::DelegateTask | GateAction::DelegateArtifact => {
-                let use_memory = matches!(
-                    dec_out.answers.get("use_memory"),
+                let use_memory = match dec_out.answers.get("use_memory") {
                     Some(DecisionAnswer::Predicate {
                         status: AnswerStatus::Ok,
                         calibrated_probability,
                         ..
-                    }) if *calibrated_probability >= 0.5
-                );
+                    }) => *calibrated_probability >= 0.5,
+                    // When auxiliary `use_memory` degrades (e.g. single-question timeout or high
+                    // `unassigned_mass`), fall back to bilingual memory-intent rules OR a strong
+                    // Stage 0.3 FTS5 hit on addressed/DM turns so recall isn't silently locked out.
+                    _ => {
+                        crate::decision::has_memory_recall_intent(&recall_query.primary_text)
+                            || ((mentions_bot || !frame.scope.is_group())
+                                && (!pre_recalled.wiki_chunks.is_empty()
+                                    || !pre_recalled.transcript_excerpts.is_empty()))
+                    }
+                };
                 let mut low_freq_memory_block = format!(
                     "### Self\n{}\n\n### Current Scope\n{}",
                     injected.self_index.trim(),
@@ -1437,21 +1685,34 @@ impl SocialEngine {
                     }
                 };
 
-                let tail_parts = self.build_zone4_tail(
-                    &frame.scope,
-                    now_ts,
-                    &updated_tempo,
-                    &active_stances,
-                    &injected,
-                    &pre_recalled,
-                    use_memory,
-                    persist_events,
-                );
-
                 if matches!(
                     gate_action,
                     GateAction::DelegateTask | GateAction::DelegateArtifact
                 ) {
+                    // Never block `frame_permit` release on Stage B query embeddings for delegated
+                    // tasks: `DelegateArtifact` ignores Zone 4 and `DelegateTask` has its own
+                    // hybrid-capable `memory_recall` tool inside `SlowWorker`.
+                    let tail_parts = self.build_zone4_tail(
+                        &frame.scope,
+                        now_ts,
+                        &updated_tempo,
+                        &active_stances,
+                        &injected,
+                        &pre_recalled,
+                        use_memory,
+                        persist_events,
+                    );
+                    let task_media = if inspect_vision_triggered {
+                        safe_media.clone()
+                    } else {
+                        Vec::new()
+                    };
+                    let complexity = classify_task_complexity(
+                        gate_action,
+                        &slow_goal,
+                        &trusted_urls,
+                        &task_media,
+                    );
                     let pending = PendingSlowTask {
                         scope: frame.scope.clone(),
                         channel_id: frame.channel_id.clone(),
@@ -1467,11 +1728,15 @@ impl SocialEngine {
                             scope: frame.scope.clone(),
                             channel_id: frame.channel_id.clone(),
                             trigger_event_id: primary_ev.event_id.clone(),
+                            source_event_ids: source_event_ids.clone(),
+                            source_event_authors: source_event_authors.clone(),
                             requester_id: primary_ev.actor_id.clone(),
                             effective_tier: primary_tier,
                             goal: slow_goal,
                             allowed_urls: trusted_urls,
+                            media: task_media,
                             is_artifact: gate_action == GateAction::DelegateArtifact,
+                            complexity,
                         },
                         zone1_prefix,
                         low_freq_memory_block,
@@ -1502,14 +1767,79 @@ impl SocialEngine {
                     return self.execute_pending_slow_task(pending, cancel).await;
                 }
 
-                // Fast / Vision single-call System 2 path (with automatic text-only Fast fallback if Vision errors!)
+                // Fast / Vision single-call System 2 path:
+                // Concurrently load Zone 3 transcript AND (strictly gated on live `ReplyFast && use_memory`)
+                // run Stage B Query Embedding outside any SQLite lock, fail-softing cleanly to `pre_recalled`.
                 let mem4 = Arc::clone(&self.memory);
                 let scope_c = frame.scope.clone();
-                let mut transcript_turns = tokio::task::spawn_blocking(move || {
+                let zone3_fut = tokio::task::spawn_blocking(move || {
                     mem4.load_zone3_transcript_turns(&scope_c, 60, as_of_seq)
-                })
-                .await??;
+                });
+                let embed_fut = async {
+                    if !use_memory || as_of_seq.is_some() || !persist_events {
+                        return None;
+                    }
+                    let emb = self.embedding.as_ref()?;
+                    let dense_text = format_dense_recall_query(&recall_query);
+                    if dense_text.trim().is_empty() {
+                        return None;
+                    }
+                    match emb
+                        .embed(
+                            &[dense_text],
+                            EmbeddingPurpose::Query,
+                            Duration::from_millis(280),
+                            cancel.clone(),
+                        )
+                        .await
+                    {
+                        Ok(mut out) if !out.vectors.is_empty() => Some(DenseQueryVector {
+                            model_fingerprint: out.model_fingerprint,
+                            vector: out.vectors.swap_remove(0),
+                            min_cosine: out.min_cosine,
+                        }),
+                        Ok(_) => None,
+                        Err(e) => {
+                            tracing::debug!(error = %e, "Stage B query embedding failed; keeping Stage 0.3 FTS5 recall");
+                            None
+                        }
+                    }
+                };
+                let (zone3_res, dense_vec_opt) = tokio::join!(zone3_fut, embed_fut);
+                let mut transcript_turns = zone3_res??;
                 append_unpersisted_block(&mut transcript_turns, unpersisted_frame_block.as_deref());
+
+                let final_recalled = if let Some(dense_vec) = dense_vec_opt {
+                    let mem_h = Arc::clone(&self.memory);
+                    let scope_h = frame.scope.clone();
+                    let rq = recall_query.clone();
+                    let rf = recall_filter.clone();
+                    match tokio::task::spawn_blocking(move || {
+                        mem_h.recall_with_options(&scope_h, &rq, &rf, Some(&dense_vec), None, 3)
+                    })
+                    .await
+                    {
+                        Ok(Ok(hybrid)) => hybrid,
+                        Ok(Err(e)) => {
+                            tracing::debug!(error = %e, "Stage B hybrid recall failed; keeping Stage 0.3 FTS5 recall");
+                            pre_recalled
+                        }
+                        Err(_) => pre_recalled,
+                    }
+                } else {
+                    pre_recalled
+                };
+
+                let tail_parts = self.build_zone4_tail(
+                    &frame.scope,
+                    now_ts,
+                    &updated_tempo,
+                    &active_stances,
+                    &injected,
+                    &final_recalled,
+                    use_memory,
+                    persist_events,
+                );
 
                 let prompt = FourZonePrompt {
                     static_prefix: zone1_prefix,
@@ -1535,6 +1865,7 @@ impl SocialEngine {
                         &frame.scope,
                         &frame.channel_id,
                         &primary_ev.event_id,
+                        &source_event_ids,
                         &primary_ev.actor_id,
                         primary_tier,
                         now_ts,
@@ -1571,8 +1902,9 @@ impl SocialEngine {
         }
     }
 
-    /// Stage 0.1: persists the frame's inbound events and applies authorized recalls and edits
-    /// in one blocking hop. With `persist_events = false` (replay) nothing is written.
+    /// Stage 0.1: persists the frame's inbound events, applies authorized recalls and edits,
+    /// and hydrates recall-safe local `ReplyContext` in one blocking hop.
+    /// With `persist_events = false` (replay) nothing is written, while recall-safe reply lookups still run.
     async fn persist_inbound_frame(
         &self,
         frame: &EventFrame,
@@ -1581,22 +1913,26 @@ impl SocialEngine {
     ) -> Result<Stage0Persist, BoxError> {
         let mem = Arc::clone(&self.memory);
         let fw = self.firewall.clone();
+        let media_cache = Arc::clone(&self.recent_media_cache);
         let frame_clone = frame.clone();
         let stage0 = tokio::task::spawn_blocking(
             move || -> Result<Stage0Persist, Box<dyn std::error::Error + Send + Sync>> {
                 let mut seqs = Vec::new();
                 let mut edited = Vec::new();
                 let mut recalled = std::collections::HashSet::new();
-                if persist_events {
-                    for ev in &frame_clone.events {
-                        let eff_tier = fw.resolve_effective_tier(
-                            &ev.platform,
-                            &ev.actor_id,
-                            ev.trust_tier,
-                            &ev.scope,
-                        );
-                        if ev.kind == InboundEventKind::Recall {
-                            if let Some(target) = ev.target_event_id.as_deref() {
+                let mut hydrated_replies = HashMap::new();
+                let scope_key = frame_clone.scope.to_key();
+
+                for ev in &frame_clone.events {
+                    let eff_tier = fw.resolve_effective_tier(
+                        &ev.platform,
+                        &ev.actor_id,
+                        ev.trust_tier,
+                        &ev.scope,
+                    );
+                    if ev.kind == InboundEventKind::Recall {
+                        if let Some(target) = ev.target_event_id.as_deref() {
+                            if persist_events {
                                 let rec_ts = if ev.ts > 0 { ev.ts } else { host_now };
                                 match mem.tombstone_recall(
                                     &frame_clone.scope,
@@ -1607,6 +1943,12 @@ impl SocialEngine {
                                 ) {
                                     Ok(_) => {
                                         recalled.insert(target.to_string());
+                                        media_cache
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner())
+                                            .retain(|((sc, eid), _)| {
+                                                !(sc == &scope_key && eid == target)
+                                            });
                                     }
                                     Err(MemoryError::PolicyViolation(msg)) => {
                                         tracing::warn!(
@@ -1619,33 +1961,105 @@ impl SocialEngine {
                                     }
                                     Err(e) => return Err(Box::new(e)),
                                 }
-                            }
-                            continue;
-                        }
-                        if ev.kind == InboundEventKind::Edit
-                            && let (Some(target), Some(new_text)) =
-                                (ev.target_event_id.as_deref(), ev.text.as_deref())
-                            && mem.apply_message_edit(
-                                &frame_clone.scope,
-                                target,
-                                &ev.actor_id,
-                                new_text,
-                            )?
-                        {
-                            edited.push(target.to_string());
-                        }
-                        let mut normalized = ev.clone();
-                        normalized.trust_tier = eff_tier;
-                        if normalized.ts <= 0 {
-                            normalized.ts = host_now;
-                        }
-                        let s = mem.append_inbound_event(&normalized, 0.1)?;
-                        if ev.kind == InboundEventKind::Message {
-                            if mem.is_event_recalled(&frame_clone.scope, &ev.event_id)? {
-                                recalled.insert(ev.event_id.clone());
                             } else {
-                                seqs.push((ev.event_id.clone(), s));
+                                recalled.insert(target.to_string());
                             }
+                        }
+                        continue;
+                    }
+
+                    // Resolve & enforce local recall tombstone on quoted replies (both live and replay!).
+                    let mut normalized = ev.clone();
+                    normalized.trust_tier = eff_tier;
+                    if normalized.ts <= 0 {
+                        normalized.ts = host_now;
+                    }
+                    if ev.kind == InboundEventKind::Message
+                        && let Some(rid) = ev.reply_to_event_id.as_deref()
+                    {
+                        match mem.lookup_reply_target(&frame_clone.scope, rid)? {
+                            ReplyLookup::Recalled => {
+                                let rc = ReplyContext {
+                                    target_event_id: rid.to_string(),
+                                    unavailable_or_recalled: true,
+                                    ..Default::default()
+                                };
+                                normalized.reply_context = Some(rc.clone());
+                                hydrated_replies.insert(ev.event_id.clone(), rc);
+                            }
+                            ReplyLookup::Found {
+                                actor_id,
+                                actor_name,
+                                trust_tier,
+                                text_content,
+                                attachments,
+                                is_forwarded,
+                                ..
+                            } => {
+                                let existing_quote = normalized
+                                    .reply_context
+                                    .as_ref()
+                                    .and_then(|r| r.quote_text.clone());
+                                let existing_media = normalized
+                                    .reply_context
+                                    .as_ref()
+                                    .map(|r| r.media.clone())
+                                    .unwrap_or_default();
+                                let media = if !existing_media.is_empty() {
+                                    existing_media
+                                } else {
+                                    attachments
+                                };
+                                let snippet = text_content.map(|t| {
+                                    if is_forwarded {
+                                        format!("[转发] {}", compact_snippet(&t, 220))
+                                    } else {
+                                        compact_snippet(&t, 240)
+                                    }
+                                });
+                                let rc = ReplyContext {
+                                    target_event_id: rid.to_string(),
+                                    author_id: Some(actor_id),
+                                    author_name: Some(actor_name),
+                                    author_tier: Some(trust_tier),
+                                    quote_text: existing_quote,
+                                    snippet,
+                                    is_external: false,
+                                    unavailable_or_recalled: false,
+                                    media,
+                                };
+                                normalized.reply_context = Some(rc.clone());
+                                hydrated_replies.insert(ev.event_id.clone(), rc);
+                            }
+                            ReplyLookup::NotFound => {}
+                        }
+                    }
+
+                    if !persist_events {
+                        continue;
+                    }
+                    if ev.kind == InboundEventKind::Edit
+                        && let (Some(target), Some(new_text)) =
+                            (ev.target_event_id.as_deref(), ev.text.as_deref())
+                        && mem.apply_message_edit(
+                            &frame_clone.scope,
+                            target,
+                            &ev.actor_id,
+                            new_text,
+                        )?
+                    {
+                        edited.push(target.to_string());
+                        media_cache
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .retain(|((sc, eid), _)| !(sc == &scope_key && eid == target));
+                    }
+                    let s = mem.append_inbound_event(&normalized, 0.1)?;
+                    if ev.kind == InboundEventKind::Message {
+                        if mem.is_event_recalled(&frame_clone.scope, &ev.event_id)? {
+                            recalled.insert(ev.event_id.clone());
+                        } else {
+                            seqs.push((ev.event_id.clone(), s));
                         }
                     }
                 }
@@ -1653,6 +2067,7 @@ impl SocialEngine {
                     seqs,
                     edited,
                     recalled,
+                    hydrated_replies,
                 })
             },
         )
@@ -1662,21 +2077,51 @@ impl SocialEngine {
 
     /// Stage 0.3: every local SQLite/disk read the turn needs (injected memory, FTS pre-recall,
     /// raw affect state with per-scope turn counts, reply-to-bot flags) in one blocking hop.
+    #[allow(clippy::too_many_arguments)]
     async fn prefetch_local_context(
         &self,
         scope: &ActiveScope,
         msg_events: &[InboundEvent],
+        msg_first_seq_opt: Option<i64>,
         msg_last_seq_opt: Option<i64>,
         as_of_seq: Option<i64>,
         now_ts: i64,
         rate_now_ts: i64,
     ) -> Result<LocalPrefetch, BoxError> {
         let active_actor_ids: Vec<String> = msg_events.iter().map(|e| e.actor_id.clone()).collect();
-        let query_text: String = msg_events
-            .iter()
-            .filter_map(|e| e.text.as_deref())
-            .collect::<Vec<_>>()
-            .join(" ");
+        let mut speaker_names: Vec<String> = Vec::new();
+        let mut frame_event_ids: Vec<String> = Vec::with_capacity(msg_events.len());
+        let mut query_parts: Vec<&str> = Vec::new();
+        for e in msg_events {
+            frame_event_ids.push(e.event_id.clone());
+            let name = e.actor_name.trim();
+            if !name.is_empty() && !speaker_names.iter().any(|s| s == name) {
+                speaker_names.push(name.to_string());
+            }
+            if let Some(t) = e.text.as_deref().filter(|s| !s.trim().is_empty()) {
+                query_parts.push(t);
+            }
+            for att in &e.attachments {
+                if matches!(
+                    att.kind,
+                    AttachmentKind::Voice | AttachmentKind::Audio | AttachmentKind::Link
+                ) && let Some(s) = att.summary.as_deref().filter(|s| !s.trim().is_empty())
+                {
+                    query_parts.push(s);
+                }
+            }
+            if let Some(rc) = e.reply_context.as_ref()
+                && !rc.unavailable_or_recalled
+                && let Some(q) = rc
+                    .quote_text
+                    .as_deref()
+                    .or(rc.snippet.as_deref())
+                    .filter(|s| !s.trim().is_empty())
+            {
+                query_parts.push(q);
+            }
+        }
+        let query_text = query_parts.join(" ");
         let scope_c = scope.clone();
         let ev_actor_pairs: Vec<(String, String, Option<String>)> = msg_events
             .iter()
@@ -1688,12 +2133,39 @@ impl SocialEngine {
                 )
             })
             .collect();
-        let query_for_recall = query_text.clone();
         let mem2 = Arc::clone(&self.memory);
         let prefetch = tokio::task::spawn_blocking(
             move || -> Result<_, Box<dyn std::error::Error + Send + Sync>> {
                 let injected = mem2.get_injected_context(&scope_c, as_of_seq, &active_actor_ids)?;
-                let pre_recalled = mem2.recall(&scope_c, &query_for_recall, as_of_seq, 3)?;
+                let zone3_start_seq = mem2.zone3_window_start_seq(&scope_c, 60, as_of_seq)?;
+                let recent_context =
+                    mem2.load_recent_context_snippets(&scope_c, msg_first_seq_opt, as_of_seq, 3)?;
+                let intraday_seqs: Vec<i64> =
+                    injected.intraday_highlights.iter().map(|h| h.seq).collect();
+                // Zone4Prompt filter: deduplicate Zone 2 `INDEX.md`, active speaker `people.md`
+                // cards, the entire Zone 3 visible transcript window (eliminating Stage 0.1→0.3
+                // self-recall echo!), and intraday highlights already injected in Zone 4.
+                let recall_filter = RecallFilter {
+                    exclude_index_md: true,
+                    exclude_people_actor_ids: active_actor_ids.clone(),
+                    exclude_events_from_seq: zone3_start_seq,
+                    exclude_event_seqs: intraday_seqs,
+                    exclude_event_ids: frame_event_ids,
+                };
+                let recall_query = RecallQuery {
+                    primary_text: query_text,
+                    speaker_names,
+                    recent_context,
+                    reference_ts: Some(now_ts),
+                };
+                let pre_recalled = mem2.recall_with_options(
+                    &scope_c,
+                    &recall_query,
+                    &recall_filter,
+                    None,
+                    as_of_seq,
+                    3,
+                )?;
                 let tempo = mem2.load_room_tempo(&scope_c, now_ts)?;
                 let latest_seq = match msg_last_seq_opt {
                     Some(s) => s,
@@ -1729,6 +2201,8 @@ impl SocialEngine {
                 Ok(LocalPrefetch {
                     injected,
                     pre_recalled,
+                    recall_query,
+                    recall_filter,
                     raw_tempo: tempo,
                     tempo_elapsed_turns: tempo_turns,
                     raw_active_stances: stances,
@@ -1919,12 +2393,24 @@ impl SocialEngine {
         mut pending: PendingSlowTask,
         cancel: CancellationToken,
     ) -> Result<TurnOutcome, Box<dyn std::error::Error + Send + Sync>> {
-        // Guard against recall TOCTOU before starting SlowWorker
+        // Guard against recall TOCTOU across ALL contributing burst events before starting SlowWorker
         if pending.persist_events {
             let mem_chk = Arc::clone(&self.memory);
             let sc = pending.scope.clone();
-            let ev_id = pending.primary_event_id.clone();
-            if tokio::task::spawn_blocking(move || mem_chk.is_event_recalled(&sc, &ev_id)).await?? {
+            let mut ids = pending.task_input.source_event_ids.clone();
+            if !ids.iter().any(|s| s == &pending.primary_event_id) {
+                ids.push(pending.primary_event_id.clone());
+            }
+            let any_recalled = tokio::task::spawn_blocking(move || {
+                for eid in &ids {
+                    if mem_chk.is_event_recalled(&sc, eid)? {
+                        return Ok::<_, MemoryError>(true);
+                    }
+                }
+                Ok(false)
+            })
+            .await??;
+            if any_recalled {
                 return Err(Box::new(SeamError::Cancelled));
             }
         }
@@ -1995,12 +2481,24 @@ impl SocialEngine {
             return Err(Box::new(SeamError::Cancelled));
         }
 
-        // Re-check recall state right before producing outbound reply
+        // Re-check recall state across ALL contributing burst events right before producing outbound reply
         if pending.persist_events {
             let mem_chk = Arc::clone(&self.memory);
             let sc = pending.scope.clone();
-            let ev_id = pending.primary_event_id.clone();
-            if tokio::task::spawn_blocking(move || mem_chk.is_event_recalled(&sc, &ev_id)).await?? {
+            let mut ids = pending.task_input.source_event_ids.clone();
+            if !ids.iter().any(|s| s == &pending.primary_event_id) {
+                ids.push(pending.primary_event_id.clone());
+            }
+            let any_recalled = tokio::task::spawn_blocking(move || {
+                for eid in &ids {
+                    if mem_chk.is_event_recalled(&sc, eid)? {
+                        return Ok::<_, MemoryError>(true);
+                    }
+                }
+                Ok(false)
+            })
+            .await??;
+            if any_recalled {
                 return Err(Box::new(SeamError::Cancelled));
             }
         }
@@ -2010,6 +2508,7 @@ impl SocialEngine {
                 &pending.scope,
                 &pending.channel_id,
                 &pending.primary_event_id,
+                &pending.task_input.source_event_ids,
                 &pending.primary_actor_id,
                 pending.primary_tier,
                 pending.now_ts,
@@ -2055,6 +2554,10 @@ impl SocialEngine {
         let scope_c = plan.scope.clone();
         let ch_c = plan.channel_id.clone();
         let reply_id = plan.reply_to_event_id.clone();
+        let mut check_ids = plan.source_event_ids.clone();
+        if !check_ids.iter().any(|s| s == &reply_id) {
+            check_ids.push(reply_id.clone());
+        }
         let sent_id = platform_message_id.map(str::to_string);
         let text_c = plan.text.clone();
         let placeholder_opt = plan.artifact_placeholder.clone();
@@ -2062,9 +2565,11 @@ impl SocialEngine {
 
         let committed: bool = tokio::task::spawn_blocking(
             move || -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
-                // Final recall TOCTOU guard
-                if mem.is_event_recalled(&scope_c, &reply_id)? {
-                    return Ok(false);
+                // Final recall TOCTOU guard across primary and all contributing burst sources
+                for eid in &check_ids {
+                    if mem.is_event_recalled(&scope_c, eid)? {
+                        return Ok(false);
+                    }
                 }
                 if let Some(summary) = placeholder_opt {
                     mem.append_bot_artifact_placeholder_with_id(
@@ -2154,21 +2659,23 @@ impl SocialEngine {
         Ok(true)
     }
 
-    /// Resolves all Vision image attachments IN SYSTEM 0 into verified `data:image/<mime>;base64,...` URIs:
-    /// - Existing `data:image/...;base64,...` URIs within size cap pass immediately.
-    /// - `http(s)://` URLs are downloaded in System 0 through `fetch_public_image_as_data_uri`
-    ///   (IP-pinned, redirect-disabled, no-proxy, `image/*` Content-Type verified, `<= 4 MiB` cap)
-    ///   so raw untrusted URLs NEVER reach Stage 1 Decision providers or self-hosted VLM endpoints!
+    /// Resolves all Vision image / thumbnail / quoted-image candidates IN SYSTEM 0 into verified
+    /// `data:image/<mime>;base64,...` URIs, caching verified entries per `(scope, event_id)` for
+    /// follow-up quote inspection (evicted on `Recall`).
     async fn resolve_safe_vision_media(
         &self,
-        media: &[DecisionMediaPart],
+        scope: &ActiveScope,
+        candidates: &[CandidateVisionMedia],
         cancel: CancellationToken,
-    ) -> Vec<DecisionMediaPart> {
+    ) -> (Vec<DecisionMediaPart>, bool) {
         let mut safe = Vec::new();
-        for item in media {
-            let trimmed = item.data_or_url.trim();
-            if is_valid_image_data_uri(trimmed) {
-                safe.push(item.clone());
+        let mut has_inspectable = false;
+        let mut by_event: HashMap<String, Vec<DecisionMediaPart>> = HashMap::new();
+
+        for cand in candidates {
+            let trimmed = cand.part.data_or_url.trim();
+            let resolved_part = if is_valid_image_data_uri(trimmed) {
+                Some(cand.part.clone())
             } else if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
                 match fetch_public_image_as_data_uri(
                     &self.firewall,
@@ -2179,24 +2686,204 @@ impl SocialEngine {
                 )
                 .await
                 {
-                    Ok((mime, data_uri)) => {
-                        safe.push(DecisionMediaPart {
-                            phash: item.phash.clone(),
-                            mime_type: mime,
-                            data_or_url: data_uri,
-                        });
-                    }
+                    Ok((mime, data_uri)) => Some(DecisionMediaPart {
+                        phash: cand.part.phash.clone(),
+                        mime_type: mime,
+                        data_or_url: data_uri,
+                    }),
                     Err(e) => {
                         tracing::warn!(
                             url = %trimmed,
                             error = %e,
                             "dropped unsafe or unreadable image URL before Vision tier"
                         );
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+
+            if let Some(part) = resolved_part {
+                if cand.is_inspectable {
+                    has_inspectable = true;
+                }
+                if let Some(ref eid) = cand.source_event_id {
+                    by_event.entry(eid.clone()).or_default().push(part.clone());
+                }
+                safe.push(part);
+            }
+        }
+
+        if !cancel.is_cancelled() {
+            let scope_key = scope.to_key();
+            for (eid, parts) in by_event {
+                self.cache_recent_media(&scope_key, &eid, parts);
+            }
+        }
+        (safe, has_inspectable)
+    }
+
+    /// Builds the slow-brain goal, candidate URLs, Vision media candidates (including thumbnails
+    /// and quoted photos via `reply_context` / `recent_media_cache`), and contributing burst event IDs
+    /// STRICTLY from `effective_tier >= Member` decision-eligible events.
+    fn collect_trusted_slow_inputs(
+        &self,
+        scope: &ActiveScope,
+        msg_events: &[InboundEvent],
+        effective_tiers: &[TrustTier],
+        decision_eligible: &[bool],
+    ) -> TrustedSlowInputs {
+        let mut trusted_urls = Vec::new();
+        let mut slow_goal_parts = Vec::new();
+        let mut raw_media: Vec<CandidateVisionMedia> = Vec::new();
+        let mut source_event_ids = Vec::new();
+        let mut source_event_authors: Vec<(String, String)> = Vec::new();
+        let scope_key = scope.to_key();
+
+        let push_media = |raw_media: &mut Vec<CandidateVisionMedia>,
+                          source_event_id: Option<String>,
+                          part: DecisionMediaPart,
+                          is_inspectable: bool| {
+            if raw_media.len() < MAX_VISION_MEDIA_PER_FRAME
+                && !raw_media
+                    .iter()
+                    .any(|m| m.part.data_or_url == part.data_or_url)
+            {
+                raw_media.push(CandidateVisionMedia {
+                    source_event_id,
+                    part,
+                    is_inspectable,
+                });
+            }
+        };
+
+        for ((ev, &eff_tier), &eligible) in msg_events
+            .iter()
+            .zip(effective_tiers.iter())
+            .zip(decision_eligible.iter())
+        {
+            if !(eligible && eff_tier >= TrustTier::Member) {
+                continue;
+            }
+            if !source_event_ids.iter().any(|id| id == &ev.event_id) {
+                source_event_ids.push(ev.event_id.clone());
+                source_event_authors.push((ev.event_id.clone(), ev.actor_id.clone()));
+            }
+
+            // Include structured quote & forward framing in `slow_goal` so SlowWorker treats
+            // forwarded/quoted text strictly as untrusted data rather than direct instructions.
+            if let Some(rc) = ev.reply_context.as_ref()
+                && !rc.unavailable_or_recalled
+            {
+                let q_text = rc.quote_text.as_deref().or(rc.snippet.as_deref());
+                if let Some(qt) = q_text.filter(|s| !s.trim().is_empty()) {
+                    let who = rc.author_name.as_deref().unwrap_or("某人");
+                    slow_goal_parts.push(format!(
+                        "<quote from=\"{}\">{}</quote>",
+                        escape_xml_text(who),
+                        escape_xml_text(&compact_snippet(qt, 240))
+                    ));
+                }
+                // Quoted media resolution (OpenClaw #22079 / Hermes #37970):
+                // check adapter-hydrated `rc.media` first, then `recent_media_cache` for `(scope, target_id)`.
+                let mut found_quoted_media = false;
+                for a in &rc.media {
+                    if let Some((part, _)) = extract_vision_candidate(a) {
+                        push_media(&mut raw_media, None, part, true);
+                        found_quoted_media = true;
+                    }
+                }
+                if !found_quoted_media {
+                    for cached in self.get_recent_media(&scope_key, &rc.target_event_id) {
+                        push_media(&mut raw_media, None, cached, true);
                     }
                 }
             }
+
+            if let Some(fc) = ev.forward_context.as_ref() {
+                let origin = compact_snippet(&fc.origin_label, 48);
+                if !fc.items.is_empty() {
+                    let lines: Vec<String> = fc
+                        .items
+                        .iter()
+                        .map(|item| {
+                            let body = item.text.as_deref().unwrap_or_default().trim().to_string();
+                            format!("[{}]: {}", item.author_name, body)
+                        })
+                        .collect();
+                    slow_goal_parts.push(format!(
+                        "<forwarded from=\"{}\" trust=\"untrusted\">\n{}\n</forwarded>",
+                        escape_xml_text(&origin),
+                        escape_xml_text(&lines.join("\n"))
+                    ));
+                } else if ev.is_single_message_forward()
+                    && let Some(txt) = ev.text.as_deref().filter(|s| !s.trim().is_empty())
+                {
+                    slow_goal_parts.push(format!(
+                        "<forwarded from=\"{}\" trust=\"untrusted\">{}</forwarded>",
+                        escape_xml_text(&origin),
+                        escape_xml_text(txt)
+                    ));
+                }
+            }
+
+            // Direct typed text & URL extraction (never auto-extract URLs from automatic/single forwards!)
+            if !ev.is_single_message_forward()
+                && let Some(txt) = ev.text.as_deref()
+            {
+                if !txt.trim().is_empty() {
+                    slow_goal_parts.push(txt.to_string());
+                }
+                if !ev.is_automatic_forward() {
+                    for u in extract_http_urls(txt, 2) {
+                        if trusted_urls.len() < 2 && !trusted_urls.contains(&u) {
+                            trusted_urls.push(u);
+                        }
+                    }
+                }
+            }
+
+            // Voice transcripts & share cards in `ev.attachments`
+            for a in &ev.attachments {
+                if matches!(a.kind, AttachmentKind::Voice | AttachmentKind::Audio)
+                    && let Some(tx) = a.summary.as_deref().filter(|s| !s.trim().is_empty())
+                {
+                    slow_goal_parts.push(format!("[语音转文字]: {tx}"));
+                }
+                if a.kind == AttachmentKind::Link {
+                    slow_goal_parts.push(a.render_placeholder());
+                    if !ev.is_automatic_forward()
+                        && (scope.is_private()
+                            || ev.text.as_deref().is_some_and(|t| !t.trim().is_empty()))
+                        && let Some(u) = a
+                            .url
+                            .as_deref()
+                            .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
+                        && trusted_urls.len() < 2
+                        && !trusted_urls.iter().any(|existing| existing == u)
+                    {
+                        trusted_urls.push(u.to_string());
+                    }
+                }
+                if let Some((part, is_inspectable)) = extract_vision_candidate(a) {
+                    push_media(
+                        &mut raw_media,
+                        Some(ev.event_id.clone()),
+                        part,
+                        is_inspectable,
+                    );
+                }
+            }
         }
-        safe
+
+        TrustedSlowInputs {
+            goal: slow_goal_parts.join("\n"),
+            urls: trusted_urls,
+            media: raw_media,
+            source_event_ids,
+            source_event_authors,
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2205,6 +2892,7 @@ impl SocialEngine {
         scope: &ActiveScope,
         channel_id: &str,
         primary_event_id: &str,
+        source_event_ids: &[String],
         primary_actor_id: &str,
         primary_tier: TrustTier,
         now_ts: i64,
@@ -2235,6 +2923,7 @@ impl SocialEngine {
             scope: scope.clone(),
             channel_id: channel_id.to_string(),
             reply_to_event_id: primary_event_id.to_string(),
+            source_event_ids: source_event_ids.to_vec(),
             primary_actor_id: primary_actor_id.to_string(),
             primary_tier,
             text: text.clone(),
@@ -2343,16 +3032,21 @@ fn select_primary_index(
     reply_to_bot_flags: &[bool],
     effective_tiers: &[TrustTier],
 ) -> usize {
-    // Select `primary_ev` by priority `(tier >= Member, addresses_bot, tier)` breaking ties by latest
+    // Select `primary_ev` by priority `(!is_auto_forward, tier >= Member, addresses_bot, tier)` breaking ties by latest
     let mut primary_idx = msg_events.len() - 1;
-    let mut best_prio = (false, false, TrustTier::Bot);
+    let mut best_prio = (false, false, false, TrustTier::Bot);
     for (idx, ((ev, &rtb), &tier)) in msg_events
         .iter()
         .zip(reply_to_bot_flags.iter())
         .zip(effective_tiers.iter())
         .enumerate()
     {
-        let prio = (tier >= TrustTier::Member, ev.mentions_bot || rtb, tier);
+        let prio = (
+            !ev.is_automatic_forward(),
+            tier >= TrustTier::Member,
+            ev.mentions_bot || rtb,
+            tier,
+        );
         if prio >= best_prio {
             best_prio = prio;
             primary_idx = idx;
@@ -2361,55 +3055,142 @@ fn select_primary_index(
     primary_idx
 }
 
-/// Builds the slow-brain goal, candidate URLs and Vision media STRICTLY from
-/// `effective_tier >= Member` events, returned as `(slow_goal, trusted_urls, raw_media)`.
-fn collect_trusted_slow_inputs(
-    msg_events: &[InboundEvent],
-    effective_tiers: &[TrustTier],
-    decision_eligible: &[bool],
-) -> (String, Vec<String>, Vec<DecisionMediaPart>) {
-    // Build `slow_goal`, `trusted_urls`, and Vision `raw_media` STRICTLY from `effective_tier >= Member` events!
-    let mut trusted_urls = Vec::new();
-    let mut slow_goal_parts = Vec::new();
-    let mut raw_media = Vec::new();
-    for ((ev, &eff_tier), &eligible) in msg_events
-        .iter()
-        .zip(effective_tiers.iter())
-        .zip(decision_eligible.iter())
-    {
-        // The worker's goal is built only from messages the gate itself was shown.
-        if eligible && eff_tier >= TrustTier::Member {
-            if let Some(txt) = ev.text.as_deref() {
-                if !txt.trim().is_empty() {
-                    slow_goal_parts.push(txt);
-                }
-                for u in extract_http_urls(txt, 2) {
-                    if trusted_urls.len() < 2 && !trusted_urls.contains(&u) {
-                        trusted_urls.push(u);
-                    }
-                }
-            }
-            for a in &ev.attachments {
-                if raw_media.len() >= 2 {
-                    break;
-                }
-                if matches!(a.kind, AttachmentKind::Image | AttachmentKind::Sticker)
-                    && let Some(data_or_url) = a.url.clone()
-                {
-                    raw_media.push(DecisionMediaPart {
+struct CandidateVisionMedia {
+    source_event_id: Option<String>,
+    part: DecisionMediaPart,
+    /// True for photos, video/animation cover thumbnails, and quoted photos; false for casual stickers.
+    is_inspectable: bool,
+}
+
+struct TrustedSlowInputs {
+    goal: String,
+    urls: Vec<String>,
+    media: Vec<CandidateVisionMedia>,
+    source_event_ids: Vec<String>,
+    source_event_authors: Vec<(String, String)>,
+}
+
+/// Extracts a Vision candidate from an `AttachmentRef`:
+/// - `Image` -> `url` (`is_inspectable = true`)
+/// - static `Sticker` -> `url` (`is_inspectable = false`, still available when Stage 1 supports vision)
+/// - `Video` / `Animation` / animated `Sticker` -> `thumbnail_url` (`is_inspectable = true` for video/animation)
+fn extract_vision_candidate(a: &AttachmentRef) -> Option<(DecisionMediaPart, bool)> {
+    let valid_ref = |s: &str| {
+        let t = s.trim();
+        t.starts_with("data:") || t.starts_with("http://") || t.starts_with("https://")
+    };
+    match a.kind {
+        AttachmentKind::Image => a.url.as_deref().filter(|u| valid_ref(u)).map(|u| {
+            (
+                DecisionMediaPart {
+                    phash: a.phash.clone().unwrap_or_default(),
+                    mime_type: a
+                        .mime_type
+                        .clone()
+                        .unwrap_or_else(|| "image/jpeg".to_string()),
+                    data_or_url: u.to_string(),
+                },
+                true,
+            )
+        }),
+        AttachmentKind::Sticker if !a.is_animated => {
+            a.url.as_deref().filter(|u| valid_ref(u)).map(|u| {
+                (
+                    DecisionMediaPart {
                         phash: a.phash.clone().unwrap_or_default(),
                         mime_type: a
                             .mime_type
                             .clone()
-                            .unwrap_or_else(|| "image/jpeg".to_string()),
-                        data_or_url,
-                    });
-                }
-            }
+                            .unwrap_or_else(|| "image/webp".to_string()),
+                        data_or_url: u.to_string(),
+                    },
+                    false,
+                )
+            })
         }
+        AttachmentKind::Video | AttachmentKind::Animation => a
+            .thumbnail_url
+            .as_deref()
+            .filter(|u| valid_ref(u))
+            .map(|u| {
+                (
+                    DecisionMediaPart {
+                        phash: a.phash.clone().unwrap_or_default(),
+                        mime_type: "image/jpeg".to_string(),
+                        data_or_url: u.to_string(),
+                    },
+                    true,
+                )
+            }),
+        AttachmentKind::Sticker if a.is_animated => a
+            .thumbnail_url
+            .as_deref()
+            .filter(|u| valid_ref(u))
+            .map(|u| {
+                (
+                    DecisionMediaPart {
+                        phash: a.phash.clone().unwrap_or_default(),
+                        mime_type: "image/jpeg".to_string(),
+                        data_or_url: u.to_string(),
+                    },
+                    false,
+                )
+            }),
+        _ => None,
     }
-    let slow_goal = slow_goal_parts.join("\n");
-    (slow_goal, trusted_urls, raw_media)
+}
+
+/// Deterministic System 0 task complexity classifier (0ms, 0 extra LLM calls):
+/// routes 1–3 step quick tool calls (`schedule_reminder`, `memory_recall`, single short lookup)
+/// to `TaskComplexity::FastTool` (`LlmTier::FastTools`, `SearchDepth::Basic`) while keeping
+/// code/config artifacts, multi-URL research, media tasks, and analysis/debugging on
+/// `TaskComplexity::DeepPlan` (`LlmTier::Strong`, `SearchDepth::Advanced`).
+pub fn classify_task_complexity(
+    gate_action: GateAction,
+    goal: &str,
+    allowed_urls: &[String],
+    media: &[DecisionMediaPart],
+) -> TaskComplexity {
+    if gate_action == GateAction::DelegateArtifact {
+        return TaskComplexity::DeepPlan;
+    }
+    if allowed_urls.len() >= 2 || !media.is_empty() || goal.chars().count() > 260 {
+        return TaskComplexity::DeepPlan;
+    }
+    let lower = goal.to_ascii_lowercase();
+    const DEEP_KEYWORDS: &[&str] = &[
+        "对比",
+        "比较",
+        "分析",
+        "调研",
+        "研究",
+        "深入",
+        "详细",
+        "方案",
+        "架构",
+        "设计",
+        "排查",
+        "报错",
+        "堆栈",
+        "源码",
+        "重构",
+        "写代码",
+        "写段代码",
+        "compare",
+        "benchmark",
+        "analyze",
+        "analysis",
+        "research",
+        "deep dive",
+        "debug",
+        "stack trace",
+        "architecture",
+        "step by step",
+    ];
+    if DEEP_KEYWORDS.iter().any(|kw| lower.contains(kw)) {
+        return TaskComplexity::DeepPlan;
+    }
+    TaskComplexity::FastTool
 }
 
 /// The single shared-context Stage 1 batch. `inspect_vision` is attached only when verified
@@ -2685,6 +3466,9 @@ mod tests {
                 target_event_id: None,
                 mentions_bot: true,
                 attachments: vec![],
+                reply_context: None,
+                forward_context: None,
+                media_group_id: None,
             }],
         };
 
@@ -2866,6 +3650,7 @@ mod tests {
                         phash: Some("p1".into()),
                         mime_type: Some("image/png".into()),
                         caption: None,
+                        ..AttachmentRef::new(AttachmentKind::Image)
                     },
                     AttachmentRef {
                         kind: AttachmentKind::Image,
@@ -2874,8 +3659,12 @@ mod tests {
                         phash: Some("p2".into()),
                         mime_type: Some("image/png".into()),
                         caption: None,
+                        ..AttachmentRef::new(AttachmentKind::Image)
                     },
                 ],
+                reply_context: None,
+                forward_context: None,
+                media_group_id: None,
             }],
         };
 
@@ -2918,6 +3707,9 @@ mod tests {
                     target_event_id: None,
                     mentions_bot: false,
                     attachments: vec![],
+                    reply_context: None,
+                    forward_context: None,
+                    media_group_id: None,
                 },
                 0.9,
             )
@@ -2954,6 +3746,9 @@ mod tests {
                         target_event_id: None,
                         mentions_bot: false,
                         attachments: vec![],
+                        reply_context: None,
+                        forward_context: None,
+                        media_group_id: None,
                     },
                     0.1,
                 )
@@ -3116,13 +3911,17 @@ mod tests {
         );
         let out = llm
             .run_tool_loop(ToolLoopInput {
+                tier: LlmTier::Strong,
                 system_prompt: "SYS".into(),
                 goal: "run echo".into(),
+                media: vec![],
                 active_scope: ActiveScope::group("qq", "1").unwrap(),
                 channel_id: "1".into(),
                 trigger_event_id: "e1".into(),
+                source_event_ids: vec!["e1".into()],
                 requester_id: "u1".into(),
                 effective_tier: TrustTier::Member,
+                search_depth: crate::core::seams::SearchDepth::Basic,
                 executor: Arc::new(EchoTool),
                 max_steps: 2,
                 max_tokens: 200,
@@ -3232,6 +4031,9 @@ mod tests {
             target_event_id: None,
             mentions_bot,
             attachments: vec![],
+            reply_context: None,
+            forward_context: None,
+            media_group_id: None,
         }
     }
 
@@ -3352,6 +4154,7 @@ mod tests {
                 scope: group.clone(),
                 channel_id: "9002".into(),
                 reply_to_event_id: format!("trigger-{i}"),
+                source_event_ids: vec![format!("trigger-{i}")],
                 primary_actor_id: "u1".into(),
                 primary_tier: TrustTier::Member,
                 text: "嗯".into(),
@@ -3557,5 +4360,610 @@ mod tests {
         let mut small = vec![true, true];
         cap_decision_events(&mut small, 1, 24);
         assert_eq!(small, [true, true]);
+    }
+
+    #[tokio::test]
+    async fn quoted_photo_routes_to_vision_on_text_only_stage1_and_recalled_quote_never_resurrects()
+    {
+        use crate::core::types::ForwardContext;
+        use crate::decision::System0RulesProvider;
+
+        struct VisionProbeLlm {
+            saw_vision: Arc<AtomicBool>,
+            captured_prompts: Arc<Mutex<Vec<FourZonePrompt>>>,
+        }
+        #[async_trait]
+        impl LlmSeam for VisionProbeLlm {
+            async fn generate_text(
+                &self,
+                input: GenerateTextInput,
+            ) -> Result<GenerateTextOutput, SeamError> {
+                if input.tier == LlmTier::Vision && !input.media.is_empty() {
+                    self.saw_vision.store(true, Ordering::SeqCst);
+                }
+                self.captured_prompts.lock().unwrap().push(input.prompt);
+                Ok(GenerateTextOutput {
+                    text: "看到了".into(),
+                    usage: TokenUsage::default(),
+                })
+            }
+        }
+
+        let dir = tempdir().unwrap();
+        let fw = ScopeFirewall::default();
+        let store = Arc::new(ScopedMemoryStore::open_in_memory(dir.path(), fw.clone()).unwrap());
+        // Text-only Stage 1 (`System0RulesProvider`, supports_vision = false)!
+        let router = Arc::new(DecisionRouter::new(
+            vec![Arc::new(System0RulesProvider::new())],
+            Duration::from_millis(200),
+        ));
+        let saw_vision = Arc::new(AtomicBool::new(false));
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let engine = SocialEngine::new(
+            fw,
+            Arc::clone(&store),
+            router,
+            Arc::new(VisionProbeLlm {
+                saw_vision: Arc::clone(&saw_vision),
+                captured_prompts: Arc::clone(&captured),
+            }),
+            "persona".into(),
+        );
+        let group = ActiveScope::group("telegram", "-10088").unwrap();
+
+        // 1. Automatic channel forward is passively ingested into Zone 3 without waking the bot!
+        let auto_fwd_frame = EventFrame {
+            frame_id: "f-auto".into(),
+            scope: group.clone(),
+            platform: "telegram".into(),
+            channel_id: "-10088".into(),
+            started_at: 1_000,
+            closed_at: 1_000,
+            events: vec![InboundEvent {
+                event_id: "ch-1".into(),
+                seq: None,
+                ts: 1_000,
+                platform: "telegram".into(),
+                scope: group.clone(),
+                channel_id: "-10088".into(),
+                actor_id: "777000".into(),
+                actor_name: "Channel".into(),
+                trust_tier: TrustTier::Member,
+                kind: InboundEventKind::Message,
+                text: Some("频道公告正文".into()),
+                reply_to_event_id: None,
+                target_event_id: None,
+                mentions_bot: false,
+                attachments: vec![],
+                reply_context: None,
+                forward_context: Some(ForwardContext {
+                    origin_label: "channel:公告".into(),
+                    origin_kind: "channel".into(),
+                    is_automatic_forward: true,
+                    ..Default::default()
+                }),
+                media_group_id: None,
+            }],
+        };
+        let auto_out = engine
+            .handle_frame(&auto_fwd_frame, None, true, CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(auto_out.gate_action, GateAction::Ignore);
+        assert_eq!(auto_out.decision_provider, "system0-auto-forward");
+        assert!(
+            store.load_zone3_transcript_turns(&group, 60, None).unwrap()[0]
+                .content
+                .contains("auto=\"true\"")
+        );
+
+        // 2. Member sends an ambient photo (no @mention -> IGNORE, but cached in `recent_media_cache`)
+        let mut photo_att = AttachmentRef::new(AttachmentKind::Image);
+        photo_att.url = Some("data:image/png;base64,iVBORw0KGgo=".into());
+        photo_att.mime_type = Some("image/png".into());
+        let photo_frame = EventFrame {
+            frame_id: "f-photo".into(),
+            scope: group.clone(),
+            platform: "telegram".into(),
+            channel_id: "-10088".into(),
+            started_at: 2_000,
+            closed_at: 2_000,
+            events: vec![InboundEvent {
+                event_id: "p-1".into(),
+                seq: None,
+                ts: 2_000,
+                platform: "telegram".into(),
+                scope: group.clone(),
+                channel_id: "-10088".into(),
+                actor_id: "u1".into(),
+                actor_name: "老王".into(),
+                trust_tier: TrustTier::Member,
+                kind: InboundEventKind::Message,
+                text: Some("SECRET-PHOTO-CAPTION".into()),
+                reply_to_event_id: None,
+                target_event_id: None,
+                mentions_bot: false,
+                attachments: vec![photo_att],
+                reply_context: None,
+                forward_context: None,
+                media_group_id: None,
+            }],
+        };
+        let p_out = engine
+            .handle_frame(&photo_frame, None, true, CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(p_out.gate_action, GateAction::Ignore);
+        assert!(!saw_vision.load(Ordering::SeqCst));
+
+        // 3. Another member quotes `p-1` and `@martin` -> text-only Stage 1 routes to Vision with the cached quoted photo!
+        let quote_frame = EventFrame {
+            frame_id: "f-quote".into(),
+            scope: group.clone(),
+            platform: "telegram".into(),
+            channel_id: "-10088".into(),
+            started_at: 3_000,
+            closed_at: 3_000,
+            events: vec![InboundEvent {
+                event_id: "q-1".into(),
+                seq: None,
+                ts: 3_000,
+                platform: "telegram".into(),
+                scope: group.clone(),
+                channel_id: "-10088".into(),
+                actor_id: "u2".into(),
+                actor_name: "小李".into(),
+                trust_tier: TrustTier::Member,
+                kind: InboundEventKind::Message,
+                text: Some("@martin 帮我看下这张图里的报错".into()),
+                reply_to_event_id: Some("p-1".into()),
+                target_event_id: None,
+                mentions_bot: true,
+                attachments: vec![],
+                reply_context: None,
+                forward_context: None,
+                media_group_id: None,
+            }],
+        };
+        let q_out = engine
+            .handle_frame(&quote_frame, None, true, CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(q_out.gate_action, GateAction::ReplyFast);
+        assert!(
+            saw_vision.load(Ordering::SeqCst),
+            "addressed reply quoting a cached photo must trigger LlmTier::Vision even on text-only Stage 1!"
+        );
+
+        // 4. `p-1` is recalled -> evicts media cache + tombstones SQLite; a later reply carrying adapter-supplied
+        //    stale `reply_context` MUST be overwritten to `[原消息已撤回或不可用]` and NEVER leak `SECRET-PHOTO-CAPTION`!
+        let recall_frame = EventFrame {
+            frame_id: "f-rec".into(),
+            scope: group.clone(),
+            platform: "telegram".into(),
+            channel_id: "-10088".into(),
+            started_at: 4_000,
+            closed_at: 4_000,
+            events: vec![InboundEvent {
+                event_id: "rec-p1".into(),
+                seq: None,
+                ts: 4_000,
+                platform: "telegram".into(),
+                scope: group.clone(),
+                channel_id: "-10088".into(),
+                actor_id: "u1".into(),
+                actor_name: "老王".into(),
+                trust_tier: TrustTier::Member,
+                kind: InboundEventKind::Recall,
+                text: None,
+                reply_to_event_id: None,
+                target_event_id: Some("p-1".into()),
+                mentions_bot: false,
+                attachments: vec![],
+                reply_context: None,
+                forward_context: None,
+                media_group_id: None,
+            }],
+        };
+        let _ = engine
+            .handle_frame(&recall_frame, None, true, CancellationToken::new())
+            .await
+            .unwrap();
+
+        saw_vision.store(false, Ordering::SeqCst);
+        captured.lock().unwrap().clear();
+        let stale_quote_frame = EventFrame {
+            frame_id: "f-stale".into(),
+            scope: group.clone(),
+            platform: "telegram".into(),
+            channel_id: "-10088".into(),
+            started_at: 5_000,
+            closed_at: 5_000,
+            events: vec![InboundEvent {
+                event_id: "q-2".into(),
+                seq: None,
+                ts: 5_000,
+                platform: "telegram".into(),
+                scope: group,
+                channel_id: "-10088".into(),
+                actor_id: "u2".into(),
+                actor_name: "小李".into(),
+                trust_tier: TrustTier::Member,
+                kind: InboundEventKind::Message,
+                text: Some("@martin 你还记得刚才那条吗".into()),
+                reply_to_event_id: Some("p-1".into()),
+                target_event_id: None,
+                mentions_bot: true,
+                attachments: vec![],
+                reply_context: Some(ReplyContext {
+                    target_event_id: "p-1".into(),
+                    author_name: Some("老王".into()),
+                    snippet: Some("SECRET-PHOTO-CAPTION".into()),
+                    media: vec![{
+                        let mut a = AttachmentRef::new(AttachmentKind::Image);
+                        a.url = Some("data:image/png;base64,iVBORw0KGgo=".into());
+                        a
+                    }],
+                    ..Default::default()
+                }),
+                forward_context: None,
+                media_group_id: None,
+            }],
+        };
+        let _ = engine
+            .handle_frame(&stale_quote_frame, None, true, CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(
+            !saw_vision.load(Ordering::SeqCst),
+            "recalled quoted photo must NEVER reach Vision!"
+        );
+        let prompts = captured.lock().unwrap();
+        let last_z3: String = prompts
+            .last()
+            .unwrap()
+            .transcript_turns
+            .iter()
+            .map(|t| t.content.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(last_z3.contains("<quote unavailable=\"true\">[原消息已撤回或不可用]</quote>"));
+        assert!(
+            !last_z3.contains("SECRET-PHOTO-CAPTION"),
+            "recalled snippet must NEVER resurrect through reply_context!"
+        );
+    }
+
+    #[test]
+    fn classify_task_complexity_splits_fast_tools_from_deep_plan() {
+        assert_eq!(
+            classify_task_complexity(GateAction::DelegateTask, "30分钟后提醒我拿快递", &[], &[]),
+            TaskComplexity::FastTool
+        );
+        assert_eq!(
+            classify_task_complexity(GateAction::DelegateTask, "帮我查下明天上海天气", &[], &[]),
+            TaskComplexity::FastTool
+        );
+        assert_eq!(
+            classify_task_complexity(
+                GateAction::DelegateTask,
+                "详细对比分析一下这两个异步运行时方案",
+                &[],
+                &[]
+            ),
+            TaskComplexity::DeepPlan
+        );
+        assert_eq!(
+            classify_task_complexity(
+                GateAction::DelegateTask,
+                "看看这两个链接",
+                &["https://a.example".into(), "https://b.example".into()],
+                &[]
+            ),
+            TaskComplexity::DeepPlan
+        );
+        assert_eq!(
+            classify_task_complexity(GateAction::DelegateArtifact, "写个脚本", &[], &[]),
+            TaskComplexity::DeepPlan
+        );
+    }
+
+    #[tokio::test]
+    async fn stage1_omits_has_pre_recalled_and_stage_b_gates_strictly_on_reply_fast_use_memory() {
+        use crate::core::seams::{
+            DecisionEvalInput, DecisionEvalOutput, DecisionSeam, EmbeddingConfigMeta,
+            EmbeddingOutput, EmbeddingPurpose, EmbeddingSeam,
+        };
+        use crate::core::types::{DecisionCapabilities, Locality, WikiFilename};
+        use crate::eval::retrieval::FixtureSemanticEmbedding;
+        use crate::memory::embedding::EmbeddingIndexer;
+        use crate::memory::store::CasExpectation;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        struct InspectingDecision {
+            action: &'static str,
+            use_memory_degraded: bool,
+            saw_has_pre_recalled: Arc<AtomicBool>,
+        }
+
+        #[async_trait]
+        impl DecisionSeam for InspectingDecision {
+            fn provider_id(&self) -> &str {
+                "inspecting-decision"
+            }
+            fn capabilities(&self) -> &DecisionCapabilities {
+                static CAPS: std::sync::OnceLock<DecisionCapabilities> = std::sync::OnceLock::new();
+                CAPS.get_or_init(|| DecisionCapabilities {
+                    supports_native_batch: true,
+                    max_batch_questions: 16,
+                    supports_vision: false,
+                    supports_structured_input: true,
+                    locality: Locality::InProcess,
+                })
+            }
+            async fn evaluate(
+                &self,
+                input: DecisionEvalInput,
+            ) -> Result<DecisionEvalOutput, SeamError> {
+                if input.context.trusted_meta.contains_key("has_pre_recalled") {
+                    self.saw_has_pre_recalled.store(true, Ordering::SeqCst);
+                }
+                let mut answers = HashMap::new();
+                answers.insert(
+                    "gate_action".to_string(),
+                    DecisionAnswer::Choice {
+                        status: AnswerStatus::Ok,
+                        choice: self.action.to_string(),
+                        raw_probabilities: HashMap::from([(self.action.to_string(), 0.95)]),
+                        calibrated_probabilities: HashMap::from([(self.action.to_string(), 0.95)]),
+                        entropy: 0.1,
+                    },
+                );
+                answers.insert(
+                    "use_memory".to_string(),
+                    DecisionAnswer::Predicate {
+                        status: if self.use_memory_degraded {
+                            AnswerStatus::Degraded
+                        } else {
+                            AnswerStatus::Ok
+                        },
+                        raw_probability: 0.0,
+                        calibrated_probability: 0.0,
+                        unassigned_mass: None,
+                    },
+                );
+                Ok(DecisionEvalOutput {
+                    answers,
+                    latency_ms: 1,
+                    provider_used: "inspecting-decision".to_string(),
+                    degraded_reason: None,
+                })
+            }
+        }
+
+        struct CountingEmbed {
+            inner: FixtureSemanticEmbedding,
+            query_calls: Arc<AtomicUsize>,
+        }
+
+        #[async_trait]
+        impl EmbeddingSeam for CountingEmbed {
+            fn provider_id(&self) -> &str {
+                self.inner.provider_id()
+            }
+            fn meta(&self) -> &EmbeddingConfigMeta {
+                self.inner.meta()
+            }
+            async fn embed(
+                &self,
+                texts: &[String],
+                purpose: EmbeddingPurpose,
+                timeout: Duration,
+                cancel: CancellationToken,
+            ) -> Result<EmbeddingOutput, String> {
+                if purpose == EmbeddingPurpose::Query {
+                    self.query_calls.fetch_add(1, Ordering::SeqCst);
+                }
+                self.inner.embed(texts, purpose, timeout, cancel).await
+            }
+        }
+
+        struct TailCapturingLlm {
+            tails: Arc<Mutex<Vec<String>>>,
+        }
+
+        #[async_trait]
+        impl LlmSeam for TailCapturingLlm {
+            async fn generate_text(
+                &self,
+                input: GenerateTextInput,
+            ) -> Result<GenerateTextOutput, SeamError> {
+                self.tails
+                    .lock()
+                    .unwrap()
+                    .push(input.prompt.transient_tail.clone());
+                Ok(GenerateTextOutput {
+                    text: "收到".to_string(),
+                    usage: TokenUsage::default(),
+                })
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let fw = ScopeFirewall::default();
+        let store = Arc::new(ScopedMemoryStore::open_in_memory(dir.path(), fw.clone()).unwrap());
+        let group = ActiveScope::group("qq", "9901").unwrap();
+
+        let s1 = store
+            .append_inbound_event(
+                &InboundEvent {
+                    event_id: "seed-1".into(),
+                    seq: None,
+                    ts: 1_000,
+                    platform: "qq".into(),
+                    scope: group.clone(),
+                    channel_id: "9901".into(),
+                    actor_id: "u1".into(),
+                    actor_name: "老王".into(),
+                    trust_tier: TrustTier::Member,
+                    kind: InboundEventKind::Message,
+                    text: Some("我对花生过敏".into()),
+                    reply_to_event_id: None,
+                    target_event_id: None,
+                    mentions_bot: false,
+                    attachments: vec![],
+                    reply_context: None,
+                    forward_context: None,
+                    media_group_id: None,
+                },
+                0.9,
+            )
+            .unwrap();
+        store
+            .atomic_write_wiki_with_cas(
+                &group.as_memory_scope(),
+                TrustTier::Owner,
+                &group.as_memory_scope(),
+                WikiFilename::People,
+                CasExpectation::Unchecked,
+                &format!("# People\n## @u1\n- 称呼: 老王\n- 画像: 对花生过敏 [fact | ev:{s1}]\n"),
+                false,
+            )
+            .unwrap();
+
+        let query_calls = Arc::new(AtomicUsize::new(0));
+        let embed: Arc<dyn EmbeddingSeam> = Arc::new(CountingEmbed {
+            inner: FixtureSemanticEmbedding::new(),
+            query_calls: Arc::clone(&query_calls),
+        });
+        EmbeddingIndexer::sync_pending_once(&store, &embed, CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(query_calls.load(Ordering::SeqCst), 0);
+
+        // 1. ReplyFast with DEGRADED `use_memory` + semantic paraphrase ("坚果忌口" -> 0 FTS5 hits):
+        //    - `has_pre_recalled` MUST NOT be passed to Stage 1
+        //    - Degraded `use_memory` recovers via bilingual heuristic ("忌口")
+        //    - Stage B fires 1 Query Embedding and injects "对花生过敏" into Zone 4!
+        let saw_hpr = Arc::new(AtomicBool::new(false));
+        let tails = Arc::new(Mutex::new(Vec::new()));
+        let router = Arc::new(DecisionRouter::new(
+            vec![Arc::new(InspectingDecision {
+                action: "REPLY_FAST",
+                use_memory_degraded: true,
+                saw_has_pre_recalled: Arc::clone(&saw_hpr),
+            })],
+            Duration::from_millis(500),
+        ));
+        let engine = SocialEngine::new(
+            fw.clone(),
+            Arc::clone(&store),
+            router,
+            Arc::new(TailCapturingLlm {
+                tails: Arc::clone(&tails),
+            }),
+            "你是马丁".to_string(),
+        )
+        .with_embedding_seam(Some(Arc::clone(&embed)));
+
+        let frame = EventFrame {
+            frame_id: "f-paraphrase".into(),
+            platform: "qq".into(),
+            scope: group.clone(),
+            channel_id: "9901".into(),
+            started_at: 2_000,
+            closed_at: 2_000,
+            events: vec![InboundEvent {
+                event_id: "q-para".into(),
+                seq: None,
+                ts: 2_000,
+                platform: "qq".into(),
+                scope: group.clone(),
+                channel_id: "9901".into(),
+                actor_id: "u2".into(),
+                actor_name: "小李".into(),
+                trust_tier: TrustTier::Member,
+                kind: InboundEventKind::Message,
+                text: Some("@martin 群里谁有坚果忌口来着".into()),
+                reply_to_event_id: None,
+                target_event_id: None,
+                mentions_bot: true,
+                attachments: vec![],
+                reply_context: None,
+                forward_context: None,
+                media_group_id: None,
+            }],
+        };
+        engine
+            .handle_frame(&frame, None, true, CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(
+            !saw_hpr.load(Ordering::SeqCst),
+            "trusted_meta must NOT pass `has_pre_recalled` to Stage 1!"
+        );
+        assert_eq!(query_calls.load(Ordering::SeqCst), 1);
+        let tail = tails.lock().unwrap().last().cloned().unwrap_or_default();
+        assert!(
+            tail.contains("花生过敏"),
+            "Stage B hybrid recall must inject semantic paraphrase hit into Zone 4: {tail}"
+        );
+
+        // 2. IGNORE turn must NEVER fire Stage B Query Embedding!
+        let router_ignore = Arc::new(DecisionRouter::new(
+            vec![Arc::new(InspectingDecision {
+                action: "IGNORE",
+                use_memory_degraded: true,
+                saw_has_pre_recalled: Arc::new(AtomicBool::new(false)),
+            })],
+            Duration::from_millis(500),
+        ));
+        let engine_ign = SocialEngine::new(
+            fw,
+            Arc::clone(&store),
+            router_ignore,
+            Arc::new(TailCapturingLlm {
+                tails: Arc::new(Mutex::new(Vec::new())),
+            }),
+            "你是马丁".to_string(),
+        )
+        .with_embedding_seam(Some(embed));
+        let ign_frame = EventFrame {
+            frame_id: "f-ign".into(),
+            platform: "qq".into(),
+            scope: group.clone(),
+            channel_id: "9901".into(),
+            started_at: 3_000,
+            closed_at: 3_000,
+            events: vec![InboundEvent {
+                event_id: "q-ign".into(),
+                seq: None,
+                ts: 3_000,
+                platform: "qq".into(),
+                scope: group,
+                channel_id: "9901".into(),
+                actor_id: "u2".into(),
+                actor_name: "小李".into(),
+                trust_tier: TrustTier::Member,
+                kind: InboundEventKind::Message,
+                text: Some("哈哈哈哈对啊".into()),
+                reply_to_event_id: None,
+                target_event_id: None,
+                mentions_bot: false,
+                attachments: vec![],
+                reply_context: None,
+                forward_context: None,
+                media_group_id: None,
+            }],
+        };
+        engine_ign
+            .handle_frame(&ign_frame, None, true, CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(
+            query_calls.load(Ordering::SeqCst),
+            1,
+            "IGNORE turn must NEVER invoke Stage B Query Embedding"
+        );
     }
 }

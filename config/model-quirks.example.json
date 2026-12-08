@@ -1,5 +1,5 @@
 {
-  "$comment": "Model Quirks & Cross-Provider Calibration Kept as Data (arXiv:2608.23953). Switch System 1 / System 2 backends without touching core loops.",
+  "$comment": "Model Quirks, Custom Gateways, Capability Role Routing & Cross-Provider Calibration Kept as Data (arXiv:2608.23953). Copy to `config/model-quirks.json` (or set `JUST_MARTIN_MODEL_CONFIG`) to customize gateways/models. Secrets stay in env vars via `apiKeyEnv` / `headerEnvs`.",
   "decisionRouter": {
     "primary": "decision-openai-luna",
     "fallbackChain": [
@@ -14,10 +14,67 @@
       "openDurationMs": 30000
     }
   },
+  "gateways": {
+    "custom-gateway": {
+      "protocol": "openai-compatible",
+      "baseUrlEnv": "CUSTOM_GATEWAY_BASE_URL",
+      "apiKeyEnv": "CUSTOM_GATEWAY_API_KEY",
+      "authOptional": true
+    },
+    "openrouter": {
+      "protocol": "openai-compatible",
+      "baseUrl": "https://openrouter.ai/api/v1",
+      "apiKeyEnv": "OPENROUTER_API_KEY",
+      "headers": {
+        "X-Title": "just-martin"
+      }
+    },
+    "local-vllm": {
+      "protocol": "openai-compatible",
+      "baseUrlEnv": "LOCAL_VLLM_BASE_URL",
+      "apiKeyEnv": "LOCAL_VLLM_API_KEY",
+      "authOptional": true
+    }
+  },
+  "roles": {
+    "voiceFast": {
+      "primary": "chat-fast",
+      "fallbackChain": ["gemini-flash-lite", "claude-haiku"]
+    },
+    "fastTools": {
+      "primary": "tools-fast",
+      "fallbackChain": ["claude-haiku", "agent-strong"]
+    },
+    "plannerStrong": {
+      "primary": "agent-strong",
+      "fallbackChain": ["openai-sol", "deepseek-pro"]
+    },
+    "vision": {
+      "primary": "vision-qwen-vl",
+      "fallbackChain": ["tools-fast", "agent-strong"]
+    },
+    "dreaming": {
+      "primary": "dreaming-batch",
+      "fallbackChain": ["chat-fast", "agent-strong"]
+    },
+    "asr": {
+      "primary": "asr-qwen3-flash",
+      "fallbackChain": ["asr-openai-transcribe", "asr-groq-whisper"]
+    },
+    "search": {
+      "primary": "search-searxng",
+      "fallbackChain": ["search-tavily", "search-brave", "search-perplexity"]
+    },
+    "embedding": {
+      "primary": "embed-local-qwen3",
+      "fallbackChain": ["embed-dashscope-v4", "embed-openai-small"]
+    }
+  },
   "profiles": {
     "decision-openai-luna": {
       "kind": "openai-decisions",
       "endpoint": "https://api.openai.com/v1/decisions",
+      "apiKeyEnv": "OPENAI_API_KEY",
       "model": "gpt-6-luna",
       "supportsNativeBatch": true,
       "maxBatchQuestions": 400,
@@ -25,12 +82,14 @@
       "calibration": {
         "default": { "method": "platt", "a": 0.92, "b": -0.15 },
         "gate.action": { "method": "platt", "a": 0.92, "b": -0.15, "targetFprThreshold": 0.84, "maxEntropy": 0.55 },
+        "gate.use_memory": { "method": "platt", "a": 1.0, "b": 0.0 },
         "gate.inspect_vision": { "targetFprThreshold": 0.78 }
       }
     },
     "decision-jev": {
       "kind": "jev-api",
       "endpoint": "https://api.typesafe.ai/v1/decide",
+      "apiKeyEnv": "JEV_API_KEY",
       "supportsNativeBatch": true,
       "maxBatchQuestions": 32,
       "supportsVision": false,
@@ -42,7 +101,11 @@
     "decision-local-logprobs": {
       "kind": "llm-as-jev",
       "$note": "Single-step logprobs extraction (arXiv:2610.02076). Disable thinking & keep requestTemperature=1.0 to avoid collapsed logprobs.",
+      "endpointEnv": "LOCAL_DECISION_ENDPOINT",
+      "apiKeyEnv": "LOCAL_DECISION_API_KEY",
+      "authOptional": true,
       "model": "qwen3-4b-instruct",
+      "modelEnv": "LOCAL_DECISION_MODEL",
       "supportsNativeBatch": false,
       "maxBatchQuestions": 16,
       "supportsVision": false,
@@ -60,26 +123,171 @@
       "kind": "system0-rules",
       "supportsNativeBatch": true,
       "maxBatchQuestions": 64,
-      "supportsVision": false,
-      "failClosedActions": ["DELEGATE_SLOW", "inspect_vision"]
+      "supportsVision": false
     },
     "chat-fast": {
       "kind": "openai-compatible",
-      "model": "deepseek-chat",
+      "endpoint": "https://api.deepseek.com/v1/chat/completions",
+      "apiKeyEnv": "DEEPSEEK_API_KEY",
+      "model": "deepseek-flash",
       "supportsPrefixCaching": true,
-      "minPrefixCacheTokens": 1024,
       "temperature": 0.85,
-      "maxOutputTokens": 240,
-      "stripMarkdownLists": true
+      "maxOutputTokens": 240
+    },
+    "gemini-flash-lite": {
+      "kind": "openai-compatible",
+      "endpoint": "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
+      "apiKeyEnv": "GEMINI_API_KEY",
+      "model": "gemini-3.5-flash-lite",
+      "supportsPrefixCaching": true,
+      "temperature": 0.8,
+      "maxOutputTokens": 240
+    },
+    "tools-fast": {
+      "kind": "openai-compatible",
+      "endpoint": "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
+      "apiKeyEnv": "GEMINI_API_KEY",
+      "model": "gemini-3.8-flash",
+      "supportsVision": true,
+      "supportsPrefixCaching": true,
+      "temperature": 0.3,
+      "maxToolSteps": 3
+    },
+    "claude-haiku": {
+      "kind": "anthropic-compatible",
+      "endpoint": "https://api.anthropic.com/v1/messages",
+      "apiKeyEnv": "ANTHROPIC_API_KEY",
+      "model": "claude-haiku-5-5",
+      "supportsVision": true,
+      "supportsPrefixCaching": true,
+      "cacheControlBreakpoints": ["zone1", "zone2", "zone3"],
+      "temperature": 0.5,
+      "maxToolSteps": 3
     },
     "agent-strong": {
       "kind": "anthropic-compatible",
-      "model": "claude-sonnet-4-5",
+      "endpoint": "https://api.anthropic.com/v1/messages",
+      "apiKeyEnv": "ANTHROPIC_API_KEY",
+      "model": "claude-sonnet-5-5",
+      "supportsVision": true,
       "supportsPrefixCaching": true,
-      "minPrefixCacheTokens": 1024,
       "cacheControlBreakpoints": ["zone1", "zone2", "zone3"],
       "temperature": 0.4,
-      "maxToolSteps": 12
+      "maxToolSteps": 10
+    },
+    "openai-sol": {
+      "kind": "openai-compatible",
+      "endpoint": "https://api.openai.com/v1/chat/completions",
+      "apiKeyEnv": "OPENAI_API_KEY",
+      "model": "gpt-6.2-sol",
+      "supportsVision": true,
+      "supportsPrefixCaching": true,
+      "temperature": 0.4,
+      "maxToolSteps": 10
+    },
+    "deepseek-pro": {
+      "kind": "openai-compatible",
+      "endpoint": "https://api.deepseek.com/v1/chat/completions",
+      "apiKeyEnv": "DEEPSEEK_API_KEY",
+      "model": "deepseek-v4-pro",
+      "supportsPrefixCaching": true,
+      "temperature": 0.35,
+      "maxToolSteps": 8
+    },
+    "vision-qwen-vl": {
+      "kind": "openai-compatible",
+      "endpoint": "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions",
+      "apiKeyEnv": "DASHSCOPE_API_KEY",
+      "model": "qwen3-vl-plus",
+      "supportsVision": true,
+      "temperature": 0.6,
+      "maxOutputTokens": 420
+    },
+    "dreaming-batch": {
+      "kind": "openai-compatible",
+      "endpoint": "https://api.deepseek.com/v1/chat/completions",
+      "apiKeyEnv": "DEEPSEEK_API_KEY",
+      "model": "deepseek-flash",
+      "temperature": 0.2,
+      "maxOutputTokens": 4096
+    },
+    "asr-qwen3-flash": {
+      "kind": "chat-audio",
+      "endpoint": "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions",
+      "apiKeyEnv": "DASHSCOPE_API_KEY",
+      "model": "qwen3-asr-flash",
+      "language": "zh",
+      "extractTone": false,
+      "timeoutMs": 15000
+    },
+    "asr-openai-transcribe": {
+      "kind": "openai-transcribe",
+      "endpoint": "https://api.openai.com/v1/audio/transcriptions",
+      "apiKeyEnv": "OPENAI_API_KEY",
+      "model": "gpt-transcribe",
+      "language": "zh",
+      "timeoutMs": 15000
+    },
+    "asr-groq-whisper": {
+      "kind": "openai-transcribe",
+      "endpoint": "https://api.groq.com/openai/v1/audio/transcriptions",
+      "apiKeyEnv": "GROQ_API_KEY",
+      "model": "whisper-large-v3-turbo",
+      "language": "zh",
+      "timeoutMs": 15000
+    },
+    "search-searxng": {
+      "kind": "searxng",
+      "endpointEnv": "SEARXNG_ENDPOINT",
+      "timeoutMs": 8000
+    },
+    "search-tavily": {
+      "kind": "tavily",
+      "endpoint": "https://api.tavily.com/search",
+      "apiKeyEnv": "TAVILY_API_KEY",
+      "searchDepth": "basic",
+      "timeoutMs": 8000
+    },
+    "search-brave": {
+      "kind": "brave",
+      "endpoint": "https://api.search.brave.com/res/v1/web/search",
+      "apiKeyEnv": "BRAVE_API_KEY",
+      "timeoutMs": 8000
+    },
+    "search-perplexity": {
+      "kind": "perplexity-agent",
+      "endpoint": "https://api.perplexity.ai/v1/agent",
+      "apiKeyEnv": "PERPLEXITY_API_KEY",
+      "model": "perplexity/sonar",
+      "timeoutMs": 12000
+    },
+    "embed-local-qwen3": {
+      "kind": "openai-embeddings",
+      "gateway": "local-vllm",
+      "model": "Qwen3-Embedding-0.6B",
+      "modelEnv": "LOCAL_EMBEDDING_MODEL",
+      "dimensions": 512,
+      "minCosine": 0.58,
+      "queryPrefix": "Instruct: Given a chat message, retrieve relevant long-term memory entries about people, facts, preferences, or past events.\nQuery: ",
+      "timeoutMs": 280
+    },
+    "embed-dashscope-v4": {
+      "kind": "openai-embeddings",
+      "endpoint": "https://dashscope.aliyuncs.com/compatible-mode/v1/embeddings",
+      "apiKeyEnv": "DASHSCOPE_API_KEY",
+      "model": "text-embedding-v4",
+      "dimensions": 512,
+      "minCosine": 0.58,
+      "timeoutMs": 350
+    },
+    "embed-openai-small": {
+      "kind": "openai-embeddings",
+      "endpoint": "https://api.openai.com/v1/embeddings",
+      "apiKeyEnv": "OPENAI_API_KEY",
+      "model": "text-embedding-3-small",
+      "dimensions": 512,
+      "minCosine": 0.45,
+      "timeoutMs": 350
     }
   }
 }

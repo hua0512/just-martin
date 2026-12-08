@@ -1,21 +1,36 @@
 use just_martin::adapters::local_sim::run_local_sim;
 use just_martin::adapters::onebot_v11::{OneBotV11Adapter, OneBotV11Config};
 use just_martin::adapters::telegram::{TelegramAdapter, TelegramConfig};
-use just_martin::cognition::anthropic::{AnthropicCompatibleLlm, AnthropicConfig, TieredLlmRouter};
-use just_martin::cognition::{LlmTierConfig, MockFastLlm, OpenAiCompatibleLlm, SocialEngine};
-use just_martin::config::ModelQuirksConfig;
-use just_martin::core::seams::{DecisionSeam, LlmSeam};
+use just_martin::cognition::anthropic::{AnthropicCompatibleLlm, AnthropicConfig};
+use just_martin::cognition::{
+    LlmTierConfig, MockFastLlm, OpenAiCompatibleLlm, RoleBackend, RoleLlmRouter, SocialEngine,
+};
+use just_martin::config::{
+    ModelQuirksConfig, ProfileConfig, ResolvedProfile, RoleBinding, join_protocol_url,
+};
+use just_martin::core::seams::{
+    AsrSeam, DecisionSeam, EmbeddingSeam, LlmSeam, SearchDepth, SearchSeam,
+};
+use just_martin::core::types::LlmTier;
 use just_martin::decision::{
     DecisionRouter, JevApiProvider, LlmAsJevProvider, OpenAiDecisionsProvider, System0RulesProvider,
 };
 use just_martin::eval::gate::GateReport;
+use just_martin::eval::retrieval::run_retrieval_eval;
 use just_martin::eval::{EvalProbe, PromptCapturingLlm, run_golden_snapshots};
 use just_martin::harness::firewall::ScopeFirewall;
 use just_martin::memory::dreaming::DreamingRunner;
+use just_martin::memory::embedding::{
+    EmbeddingIndexer, FallbackEmbeddingRouter, OpenAiEmbeddingConfig, OpenAiEmbeddingProvider,
+};
 use just_martin::memory::store::{GateDecisionSample, ScopedMemoryStore};
 use just_martin::persona::PersonaRegistry;
 use just_martin::runtime::{AgentRuntime, RuntimeConfig};
-use just_martin::skills::SearchApiConfig;
+use just_martin::skills::asr::{ChatAudioAsr, FallbackAsrRouter, OpenAiAudioTranscribeAsr};
+use just_martin::skills::search::{
+    BraveSearchProvider, FallbackSearchRouter, PerplexityAgentSearchProvider,
+    SearxngSearchProvider, TavilySearchProvider,
+};
 use std::collections::HashMap;
 use std::env;
 use std::sync::Arc;
@@ -63,7 +78,10 @@ fn build_firewall() -> ScopeFirewall {
     ScopeFirewall::new(owners, trusted)
 }
 
-fn build_decision_router(cfg: Option<&ModelQuirksConfig>) -> Arc<DecisionRouter> {
+fn build_decision_router(
+    cfg: Option<&ModelQuirksConfig>,
+    is_example_fallback: bool,
+) -> Arc<DecisionRouter> {
     let mut chain: Vec<Arc<dyn DecisionSeam>> = Vec::new();
     let deadline_ms = cfg
         .map(|c| c.decision_router.live_deadline_ms)
@@ -89,20 +107,35 @@ fn build_decision_router(cfg: Option<&ModelQuirksConfig>) -> Arc<DecisionRouter>
     let mut has_system0 = false;
     for id in ordered_ids {
         let profile = cfg.and_then(|c| c.profiles.get(&id));
-        let kind = profile.map(|p| p.kind.as_str()).unwrap_or(id.as_str());
+        let resolved = cfg.and_then(|c| c.resolve_profile_with_env(&id, env_non_empty));
+        let kind = resolved
+            .as_ref()
+            .map(|r| r.kind.as_str())
+            .or_else(|| profile.map(|p| p.kind.as_str()).filter(|k| !k.is_empty()))
+            .unwrap_or(id.as_str());
         let (pa, pb) = profile.map(|p| p.default_platt()).unwrap_or((1.0, 0.0));
         let per_key_cal = profile.map(|p| p.calibration.clone()).unwrap_or_default();
 
         match kind {
             "openai-decisions" | "decision-openai-luna" => {
-                if let Ok(api_key) = env::var("OPENAI_API_KEY") {
-                    let endpoint = env::var("OPENAI_DECISIONS_ENDPOINT")
-                        .ok()
-                        .or_else(|| profile.and_then(|p| p.endpoint.clone()))
+                // Skip hardcoded example OpenAI Decisions when operator only set CUSTOM_GATEWAY_BASE_URL
+                if is_example_fallback
+                    && env_non_empty("CUSTOM_GATEWAY_BASE_URL").is_some()
+                    && env_non_empty("OPENAI_DECISIONS_ENDPOINT").is_none()
+                {
+                    continue;
+                }
+                let api_key = resolved
+                    .as_ref()
+                    .map(|r| r.api_key.clone())
+                    .filter(|k| !k.is_empty())
+                    .or_else(|| env_non_empty("OPENAI_API_KEY"));
+                if let Some(api_key) = api_key {
+                    let endpoint = env_non_empty("OPENAI_DECISIONS_ENDPOINT")
+                        .or_else(|| resolved.as_ref().map(|r| r.endpoint.clone()))
                         .unwrap_or_else(|| "https://api.openai.com/v1/decisions".to_string());
-                    let model = env::var("OPENAI_DECISIONS_MODEL")
-                        .ok()
-                        .or_else(|| profile.and_then(|p| p.model.clone()))
+                    let model = env_non_empty("OPENAI_DECISIONS_MODEL")
+                        .or_else(|| resolved.as_ref().and_then(|r| r.model.clone()))
                         .unwrap_or_else(|| "gpt-6-luna".to_string());
                     chain.push(Arc::new(
                         OpenAiDecisionsProvider::new(endpoint, api_key, model, pa, pb)
@@ -112,10 +145,14 @@ fn build_decision_router(cfg: Option<&ModelQuirksConfig>) -> Arc<DecisionRouter>
                 }
             }
             "jev-api" | "decision-jev" => {
-                if let Ok(api_key) = env::var("JEV_API_KEY") {
-                    let endpoint = env::var("JEV_ENDPOINT")
-                        .ok()
-                        .or_else(|| profile.and_then(|p| p.endpoint.clone()))
+                let api_key = resolved
+                    .as_ref()
+                    .map(|r| r.api_key.clone())
+                    .filter(|k| !k.is_empty())
+                    .or_else(|| env_non_empty("JEV_API_KEY"));
+                if let Some(api_key) = api_key {
+                    let endpoint = env_non_empty("JEV_ENDPOINT")
+                        .or_else(|| resolved.as_ref().map(|r| r.endpoint.clone()))
                         .unwrap_or_else(|| "https://api.typesafe.ai/v1/decide".to_string());
                     chain.push(Arc::new(
                         JevApiProvider::new(endpoint, api_key, pa, pb)
@@ -125,11 +162,14 @@ fn build_decision_router(cfg: Option<&ModelQuirksConfig>) -> Arc<DecisionRouter>
                 }
             }
             "llm-as-jev" | "decision-local-logprobs" => {
-                if let Ok(endpoint) = env::var("LOCAL_DECISION_ENDPOINT") {
-                    let api_key = env::var("LOCAL_DECISION_API_KEY").unwrap_or_default();
-                    let model = env::var("LOCAL_DECISION_MODEL")
-                        .ok()
-                        .or_else(|| profile.and_then(|p| p.model.clone()))
+                let endpoint = env_non_empty("LOCAL_DECISION_ENDPOINT")
+                    .or_else(|| resolved.as_ref().map(|r| r.endpoint.clone()));
+                if let Some(endpoint) = endpoint {
+                    let api_key = env_non_empty("LOCAL_DECISION_API_KEY")
+                        .or_else(|| resolved.as_ref().map(|r| r.api_key.clone()))
+                        .unwrap_or_default();
+                    let model = env_non_empty("LOCAL_DECISION_MODEL")
+                        .or_else(|| resolved.as_ref().and_then(|r| r.model.clone()))
                         .unwrap_or_else(|| "qwen3-4b-instruct".to_string());
                     let disable_thinking = profile.is_none_or(|p| p.disable_thinking);
                     let req_temp = profile.map(|p| p.request_temperature).unwrap_or(1.0);
@@ -173,89 +213,720 @@ fn build_decision_router(cfg: Option<&ModelQuirksConfig>) -> Arc<DecisionRouter>
     ))
 }
 
-/// Builds the System 2 client and reports whether it is a live model (`true`) or the offline
-/// `MockFastLlm` fallback (`false`), so `eval` can say what it was actually able to measure.
-fn build_llm(cfg: Option<&ModelQuirksConfig>) -> (Arc<dyn LlmSeam>, bool) {
+fn env_non_empty(name: &str) -> Option<String> {
+    env::var(name)
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+}
+
+fn instantiate_llm_from_resolved(
+    resolved: ResolvedProfile,
+    profile: Option<&ProfileConfig>,
+) -> Option<RoleBackend> {
+    let model = resolved.model?;
+    let timeout = resolved.timeout_ms.map(Duration::from_millis);
+    let max_out = profile.and_then(|p| p.max_output_tokens);
+    let max_steps = profile.and_then(|p| p.max_tool_steps);
+    match resolved.kind.as_str() {
+        "openai-compatible" => {
+            let temperature = profile.and_then(|p| p.temperature).unwrap_or(0.6);
+            let client: Arc<dyn LlmSeam> = Arc::new(OpenAiCompatibleLlm::single(LlmTierConfig {
+                endpoint: resolved.endpoint,
+                api_key: resolved.api_key,
+                model: model.clone(),
+                temperature,
+                extra_headers: resolved.headers,
+                extra_body: resolved.extra_body,
+                timeout,
+            }));
+            Some(
+                RoleBackend::new(resolved.profile_id, model, client)
+                    .with_limits(max_out, max_steps),
+            )
+        }
+        "anthropic-compatible" => {
+            let temperature = profile.and_then(|p| p.temperature).unwrap_or(0.4);
+            let breakpoints = profile
+                .map(|p| p.cache_control_breakpoints.clone())
+                .filter(|b| !b.is_empty())
+                .unwrap_or_else(|| vec!["zone1".into(), "zone2".into(), "zone3".into()]);
+            let client: Arc<dyn LlmSeam> = Arc::new(AnthropicCompatibleLlm::new(AnthropicConfig {
+                endpoint: resolved.endpoint,
+                api_key: resolved.api_key,
+                model: model.clone(),
+                temperature,
+                cache_breakpoints: breakpoints,
+                extra_headers: resolved.headers,
+                extra_body: resolved.extra_body,
+                timeout,
+            }));
+            Some(
+                RoleBackend::new(resolved.profile_id, model, client)
+                    .with_limits(max_out, max_steps),
+            )
+        }
+        _ => None,
+    }
+}
+
+fn resolve_llm_role_chain(
+    cfg: &ModelQuirksConfig,
+    binding: Option<&RoleBinding>,
+    is_example_fallback: bool,
+) -> Vec<RoleBackend> {
+    let Some(binding) = binding else {
+        return Vec::new();
+    };
+    let anthropic_ep_override = env_non_empty("ANTHROPIC_ENDPOINT");
+    let custom_gw_active = env_non_empty("CUSTOM_GATEWAY_BASE_URL").is_some();
+    let mut out = Vec::new();
+    for id in binding.ordered_profile_ids() {
+        let Some(mut resolved) = cfg.resolve_profile_with_env(&id, env_non_empty) else {
+            continue;
+        };
+        // Security guardrail: when auto-loading `model-quirks.example.json`, NEVER leak an operator's
+        // third-party proxy `ANTHROPIC_API_KEY` to hardcoded `api.anthropic.com` when `ANTHROPIC_ENDPOINT` is set,
+        // and skip hardcoded upstream example profiles when `CUSTOM_GATEWAY_BASE_URL` is configured.
+        if is_example_fallback {
+            if custom_gw_active {
+                continue;
+            }
+            if resolved.kind == "anthropic-compatible"
+                && resolved.api_key_env.as_deref() == Some("ANTHROPIC_API_KEY")
+                && let Some(ref ep) = anthropic_ep_override
+            {
+                resolved.endpoint = join_protocol_url(ep, "anthropic-compatible");
+            }
+        }
+        if let Some(backend) = instantiate_llm_from_resolved(resolved, cfg.profiles.get(&id)) {
+            out.push(backend);
+        }
+    }
+    out
+}
+
+struct BuiltLlm {
+    llm: Arc<dyn LlmSeam>,
+    router: Option<Arc<RoleLlmRouter>>,
+    live_llm: bool,
+}
+
+/// Builds the System 2 `RoleLlmRouter` declaratively from `config/model-quirks.json` (`gateways` + `roles`)
+/// plus `CUSTOM_GATEWAY_*` single-gateway env mode and backward-compatible flat env overrides
+/// (`LLM_API_KEY`, `LLM_STRONG_*`, `ANTHROPIC_API_KEY`).
+fn build_llm(cfg: Option<&ModelQuirksConfig>, is_example_fallback: bool) -> BuiltLlm {
+    let mut chains: HashMap<LlmTier, Vec<RoleBackend>> = HashMap::new();
+
+    if let Some(c) = cfg {
+        for (tier, binding) in [
+            (LlmTier::Fast, c.roles.voice_fast.as_ref()),
+            (LlmTier::FastTools, c.roles.fast_tools.as_ref()),
+            (LlmTier::Strong, c.roles.planner_strong.as_ref()),
+            (LlmTier::Vision, c.roles.vision.as_ref()),
+            (LlmTier::Dreaming, c.roles.dreaming.as_ref()),
+        ] {
+            let resolved = resolve_llm_role_chain(c, binding, is_example_fallback);
+            if !resolved.is_empty() {
+                chains.insert(tier, resolved);
+            }
+        }
+    }
+
+    // Quick single custom gateway mode (`CUSTOM_GATEWAY_BASE_URL` + optional `CUSTOM_GATEWAY_API_KEY`
+    // + optional per-role `MODEL_VOICE_FAST` / `MODEL_FAST_TOOLS` / `MODEL_PLANNER_STRONG` / `MODEL_VISION` / `MODEL_DREAMING`).
+    if let Some(base_url) = env_non_empty("CUSTOM_GATEWAY_BASE_URL") {
+        let protocol = env_non_empty("CUSTOM_GATEWAY_PROTOCOL")
+            .unwrap_or_else(|| "openai-compatible".to_string());
+        let endpoint = join_protocol_url(&base_url, &protocol);
+        let api_key = env_non_empty("CUSTOM_GATEWAY_API_KEY")
+            .or_else(|| env_non_empty("LLM_API_KEY"))
+            .unwrap_or_default();
+        let default_model = env_non_empty("CUSTOM_GATEWAY_MODEL")
+            .or_else(|| env_non_empty("LLM_MODEL"))
+            .or_else(|| env_non_empty("MODEL_VOICE_FAST"));
+
+        struct CustomGwRoleSpec {
+            tier: LlmTier,
+            model_env: &'static str,
+            profile_id: &'static str,
+            temp: f64,
+            max_out: Option<u32>,
+            max_steps: Option<usize>,
+        }
+        let role_specs = [
+            CustomGwRoleSpec {
+                tier: LlmTier::Fast,
+                model_env: "MODEL_VOICE_FAST",
+                profile_id: "custom-gw-fast",
+                temp: 0.85,
+                max_out: Some(240),
+                max_steps: None,
+            },
+            CustomGwRoleSpec {
+                tier: LlmTier::FastTools,
+                model_env: "MODEL_FAST_TOOLS",
+                profile_id: "custom-gw-tools",
+                temp: 0.3,
+                max_out: None,
+                max_steps: Some(3),
+            },
+            CustomGwRoleSpec {
+                tier: LlmTier::Strong,
+                model_env: "MODEL_PLANNER_STRONG",
+                profile_id: "custom-gw-strong",
+                temp: 0.4,
+                max_out: None,
+                max_steps: Some(10),
+            },
+            CustomGwRoleSpec {
+                tier: LlmTier::Vision,
+                model_env: "MODEL_VISION",
+                profile_id: "custom-gw-vision",
+                temp: 0.6,
+                max_out: Some(420),
+                max_steps: None,
+            },
+            CustomGwRoleSpec {
+                tier: LlmTier::Dreaming,
+                model_env: "MODEL_DREAMING",
+                profile_id: "custom-gw-dreaming",
+                temp: 0.2,
+                max_out: Some(4096),
+                max_steps: None,
+            },
+        ];
+        for spec in role_specs {
+            let model = env_non_empty(spec.model_env).or_else(|| default_model.clone());
+            let Some(model) = model else {
+                continue;
+            };
+            let client: Arc<dyn LlmSeam> = if protocol == "anthropic-compatible" {
+                Arc::new(AnthropicCompatibleLlm::new(AnthropicConfig::new(
+                    endpoint.clone(),
+                    api_key.clone(),
+                    model.clone(),
+                    spec.temp,
+                    vec!["zone1".into(), "zone2".into(), "zone3".into()],
+                )))
+            } else {
+                Arc::new(OpenAiCompatibleLlm::single(LlmTierConfig::new(
+                    endpoint.clone(),
+                    api_key.clone(),
+                    model.clone(),
+                    spec.temp,
+                )))
+            };
+            let backend = RoleBackend::new(spec.profile_id, model, client)
+                .with_limits(spec.max_out, spec.max_steps);
+            chains.entry(spec.tier).or_default().insert(0, backend);
+        }
+    }
+
     let chat_profile = cfg.and_then(|c| c.profiles.get("chat-fast"));
     let strong_profile = cfg.and_then(|c| c.profiles.get("agent-strong"));
 
-    let fast_llm: Option<Arc<dyn LlmSeam>> = env::var("LLM_API_KEY").ok().map(|api_key| {
-        let fast_endpoint = env::var("LLM_ENDPOINT")
-            .unwrap_or_else(|_| "https://api.deepseek.com/v1/chat/completions".to_string());
-        let fast_model = env::var("LLM_MODEL")
-            .ok()
+    // Backward-compatible flat env overrides (`LLM_API_KEY`, `LLM_STRONG_*`) take precedence when explicitly set.
+    if let Some(api_key) = env_non_empty("LLM_API_KEY") {
+        let fast_endpoint = env_non_empty("LLM_ENDPOINT")
+            .map(|ep| join_protocol_url(&ep, "openai-compatible"))
+            .unwrap_or_else(|| "https://api.deepseek.com/v1/chat/completions".to_string());
+        let fast_model = env_non_empty("LLM_MODEL")
             .or_else(|| chat_profile.and_then(|p| p.model.clone()))
-            .unwrap_or_else(|| "deepseek-chat".to_string());
+            .unwrap_or_else(|| "deepseek-flash".to_string());
         let fast_temp = chat_profile.and_then(|p| p.temperature).unwrap_or(0.85);
+        let fast_backend = RoleBackend::new(
+            "env-llm-fast",
+            fast_model.clone(),
+            Arc::new(OpenAiCompatibleLlm::single(LlmTierConfig::new(
+                fast_endpoint.clone(),
+                api_key.clone(),
+                fast_model.clone(),
+                fast_temp,
+            ))),
+        )
+        .with_limits(chat_profile.and_then(|p| p.max_output_tokens), None);
+        chains
+            .entry(LlmTier::Fast)
+            .or_default()
+            .insert(0, fast_backend);
 
-        let strong_endpoint =
-            env::var("LLM_STRONG_ENDPOINT").unwrap_or_else(|_| fast_endpoint.clone());
-        let strong_api_key = env::var("LLM_STRONG_API_KEY").unwrap_or_else(|_| api_key.clone());
-        let strong_model = env::var("LLM_STRONG_MODEL")
-            .ok()
+        let has_explicit_strong_env = env_non_empty("LLM_STRONG_API_KEY").is_some()
+            || env_non_empty("LLM_STRONG_MODEL").is_some()
+            || env_non_empty("LLM_STRONG_ENDPOINT").is_some();
+        let strong_endpoint = env_non_empty("LLM_STRONG_ENDPOINT")
+            .map(|ep| join_protocol_url(&ep, "openai-compatible"))
+            .unwrap_or(fast_endpoint);
+        let strong_api_key = env_non_empty("LLM_STRONG_API_KEY").unwrap_or(api_key);
+        let strong_model = env_non_empty("LLM_STRONG_MODEL")
             .or_else(|| {
                 strong_profile
                     .filter(|p| p.kind == "openai-compatible")
                     .and_then(|p| p.model.clone())
             })
-            .unwrap_or_else(|| fast_model.clone());
+            .unwrap_or(fast_model);
         let strong_temp = strong_profile.and_then(|p| p.temperature).unwrap_or(0.4);
+        let strong_backend = RoleBackend::new(
+            "env-llm-strong",
+            strong_model.clone(),
+            Arc::new(OpenAiCompatibleLlm::single(LlmTierConfig::new(
+                strong_endpoint,
+                strong_api_key,
+                strong_model,
+                strong_temp,
+            ))),
+        )
+        .with_limits(None, strong_profile.and_then(|p| p.max_tool_steps));
+        if has_explicit_strong_env || !chains.contains_key(&LlmTier::Strong) {
+            let entry = chains.entry(LlmTier::Strong).or_default();
+            if has_explicit_strong_env {
+                entry.insert(0, strong_backend.clone());
+            } else {
+                entry.push(strong_backend.clone());
+            }
+        }
+        // Use the lower-temperature `strong_backend` (0.4) for Dreaming JSON consolidation rather than chat `0.85`!
+        chains
+            .entry(LlmTier::Dreaming)
+            .or_insert_with(|| vec![strong_backend]);
+    }
 
-        let client: Arc<dyn LlmSeam> = Arc::new(OpenAiCompatibleLlm::with_tiers(
-            LlmTierConfig {
-                endpoint: fast_endpoint,
-                api_key,
-                model: fast_model,
-                temperature: fast_temp,
-            },
-            LlmTierConfig {
-                endpoint: strong_endpoint,
-                api_key: strong_api_key,
-                model: strong_model,
-                temperature: strong_temp,
-            },
-        ));
-        client
-    });
-
-    // Optional native Anthropic Messages API (`ANTHROPIC_API_KEY`) for Strong / Vision tiers
-    // with explicit Zone 1–3 `cache_control` breakpoints and native `tool_use` loop!
-    let anthropic_llm: Option<Arc<dyn LlmSeam>> =
-        env::var("ANTHROPIC_API_KEY").ok().map(|api_key| {
-            let endpoint = env::var("ANTHROPIC_ENDPOINT")
-                .unwrap_or_else(|_| "https://api.anthropic.com/v1/messages".to_string());
-            let model = env::var("ANTHROPIC_MODEL")
-                .ok()
+    // Legacy `ANTHROPIC_API_KEY` override when `ANTHROPIC_MODEL`/`ANTHROPIC_ENDPOINT` is set or Strong is unbound.
+    if let Some(api_key) = env_non_empty("ANTHROPIC_API_KEY") {
+        let has_env_override = env_non_empty("ANTHROPIC_MODEL").is_some()
+            || env_non_empty("ANTHROPIC_ENDPOINT").is_some();
+        if has_env_override || !chains.contains_key(&LlmTier::Strong) {
+            let endpoint = env_non_empty("ANTHROPIC_ENDPOINT")
+                .map(|ep| join_protocol_url(&ep, "anthropic-compatible"))
+                .unwrap_or_else(|| "https://api.anthropic.com/v1/messages".to_string());
+            let model = env_non_empty("ANTHROPIC_MODEL")
                 .or_else(|| {
                     strong_profile
                         .filter(|p| p.kind == "anthropic-compatible")
                         .and_then(|p| p.model.clone())
                 })
-                .unwrap_or_else(|| "claude-sonnet-4-5".to_string());
+                .unwrap_or_else(|| "claude-sonnet-5-5".to_string());
             let temperature = strong_profile.and_then(|p| p.temperature).unwrap_or(0.4);
             let breakpoints = strong_profile
                 .map(|p| p.cache_control_breakpoints.clone())
                 .filter(|b| !b.is_empty())
                 .unwrap_or_else(|| vec!["zone1".into(), "zone2".into(), "zone3".into()]);
-            let client: Arc<dyn LlmSeam> = Arc::new(AnthropicCompatibleLlm::new(AnthropicConfig {
+            let client: Arc<dyn LlmSeam> = Arc::new(AnthropicCompatibleLlm::new(
+                AnthropicConfig::new(endpoint, api_key, model.clone(), temperature, breakpoints),
+            ));
+            let backend = RoleBackend::new("env-anthropic", model, client)
+                .with_limits(None, strong_profile.and_then(|p| p.max_tool_steps));
+            chains
+                .entry(LlmTier::Strong)
+                .or_default()
+                .insert(0, backend.clone());
+            if has_env_override {
+                chains
+                    .entry(LlmTier::Vision)
+                    .or_default()
+                    .insert(0, backend);
+            } else {
+                chains
+                    .entry(LlmTier::Vision)
+                    .or_insert_with(|| vec![backend]);
+            }
+        }
+    }
+
+    let router = Arc::new(RoleLlmRouter::new(chains));
+    if router.is_empty() {
+        BuiltLlm {
+            llm: Arc::new(MockFastLlm),
+            router: None,
+            live_llm: false,
+        }
+    } else {
+        tracing::info!(roles = %router.describe_roles(), "configured multi-model RoleLlmRouter");
+        BuiltLlm {
+            llm: Arc::clone(&router) as Arc<dyn LlmSeam>,
+            router: Some(router),
+            live_llm: true,
+        }
+    }
+}
+
+/// Builds the pluggable `AsrSeam` fallback router from `STT_API_ENDPOINT` / `CUSTOM_GATEWAY_BASE_URL`
+/// + `config/model-quirks.json` (`roles.asr`).
+fn build_asr(
+    cfg: Option<&ModelQuirksConfig>,
+    is_example_fallback: bool,
+) -> Option<Arc<dyn AsrSeam>> {
+    let mut providers: Vec<Arc<dyn AsrSeam>> = Vec::new();
+
+    if let Some(endpoint) = env_non_empty("STT_API_ENDPOINT") {
+        let api_key = env_non_empty("STT_API_KEY").unwrap_or_default();
+        let model = env_non_empty("STT_MODEL").unwrap_or_else(|| "gpt-transcribe".to_string());
+        let lang = env_non_empty("STT_LANGUAGE");
+        let kind = env_non_empty("STT_PROVIDER").unwrap_or_else(|| "openai-transcribe".to_string());
+        let timeout = Duration::from_secs(15);
+        let p: Arc<dyn AsrSeam> = if kind.eq_ignore_ascii_case("chat-audio") {
+            let extract_tone =
+                env_non_empty("STT_EXTRACT_TONE").is_some_and(|v| v == "1" || v == "true");
+            Arc::new(ChatAudioAsr::new(
+                "env-chat-audio",
+                join_protocol_url(&endpoint, "chat-audio"),
+                api_key,
+                model,
+                lang,
+                extract_tone,
+                timeout,
+            ))
+        } else {
+            Arc::new(OpenAiAudioTranscribeAsr::new(
+                "env-openai-transcribe",
+                join_protocol_url(&endpoint, "openai-transcribe"),
+                api_key,
+                model,
+                lang,
+                timeout,
+            ))
+        };
+        providers.push(p);
+    } else if let (Some(base_url), Some(model)) = (
+        env_non_empty("CUSTOM_GATEWAY_BASE_URL"),
+        env_non_empty("MODEL_ASR"),
+    ) {
+        let api_key = env_non_empty("CUSTOM_GATEWAY_API_KEY").unwrap_or_default();
+        let kind = env_non_empty("STT_PROVIDER").unwrap_or_else(|| "openai-transcribe".to_string());
+        let lang = env_non_empty("STT_LANGUAGE");
+        let timeout = Duration::from_secs(15);
+        let p: Arc<dyn AsrSeam> = if kind.eq_ignore_ascii_case("chat-audio") {
+            Arc::new(ChatAudioAsr::new(
+                "custom-gw-asr",
+                join_protocol_url(&base_url, "chat-audio"),
+                api_key,
+                model,
+                lang,
+                false,
+                timeout,
+            ))
+        } else {
+            Arc::new(OpenAiAudioTranscribeAsr::new(
+                "custom-gw-asr",
+                join_protocol_url(&base_url, "openai-transcribe"),
+                api_key,
+                model,
+                lang,
+                timeout,
+            ))
+        };
+        providers.push(p);
+    }
+
+    let skip_example_asr =
+        is_example_fallback && env_non_empty("CUSTOM_GATEWAY_BASE_URL").is_some();
+    if !skip_example_asr
+        && let Some(c) = cfg
+        && let Some(binding) = c.roles.asr.as_ref()
+    {
+        for id in binding.ordered_profile_ids() {
+            let Some(profile) = c.profiles.get(&id) else {
+                continue;
+            };
+            let Some(resolved) = c.resolve_profile_with_env(&id, env_non_empty) else {
+                continue;
+            };
+            let timeout = Duration::from_millis(resolved.timeout_ms.unwrap_or(15_000));
+            match resolved.kind.as_str() {
+                "openai-transcribe" => {
+                    let model = resolved
+                        .model
+                        .unwrap_or_else(|| "gpt-transcribe".to_string());
+                    providers.push(Arc::new(
+                        OpenAiAudioTranscribeAsr::new(
+                            id,
+                            resolved.endpoint,
+                            resolved.api_key,
+                            model,
+                            profile.language.clone(),
+                            timeout,
+                        )
+                        .with_headers(resolved.headers),
+                    ));
+                }
+                "chat-audio" => {
+                    let model = resolved
+                        .model
+                        .unwrap_or_else(|| "qwen3-asr-flash".to_string());
+                    providers.push(Arc::new(
+                        ChatAudioAsr::new(
+                            id,
+                            resolved.endpoint,
+                            resolved.api_key,
+                            model,
+                            profile.language.clone(),
+                            profile.extract_tone,
+                            timeout,
+                        )
+                        .with_headers(resolved.headers),
+                    ));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    if providers.is_empty() {
+        None
+    } else {
+        let router = FallbackAsrRouter::new(providers);
+        tracing::info!(asr = router.provider_id(), "configured ASR router");
+        Some(Arc::new(router))
+    }
+}
+
+/// Builds the pluggable `SearchSeam` fallback router from `SEARCH_API_ENDPOINT` + `config/model-quirks.json` (`roles.search`).
+fn build_search(cfg: Option<&ModelQuirksConfig>) -> Option<Arc<dyn SearchSeam>> {
+    let mut providers: Vec<Arc<dyn SearchSeam>> = Vec::new();
+
+    if let Some(endpoint) = env_non_empty("SEARCH_API_ENDPOINT") {
+        let api_key = env_non_empty("SEARCH_API_KEY");
+        let kind = env_non_empty("SEARCH_PROVIDER").unwrap_or_else(|| "tavily".to_string());
+        let timeout = Duration::from_secs(8);
+        let p: Arc<dyn SearchSeam> = match kind.to_ascii_lowercase().as_str() {
+            "brave" => Arc::new(BraveSearchProvider::new(
+                "env-brave",
+                endpoint,
+                api_key.unwrap_or_default(),
+                timeout,
+            )),
+            "searxng" => Arc::new(SearxngSearchProvider::new(
+                "env-searxng",
+                endpoint,
+                api_key,
+                timeout,
+            )),
+            "perplexity" | "perplexity-agent" => Arc::new(PerplexityAgentSearchProvider::new(
+                "env-perplexity",
+                join_protocol_url(&endpoint, "perplexity-agent"),
+                api_key.unwrap_or_default(),
+                env_non_empty("SEARCH_MODEL").unwrap_or_else(|| "perplexity/sonar".to_string()),
+                Duration::from_secs(12),
+            )),
+            _ => Arc::new(TavilySearchProvider::new(
+                "env-tavily",
+                endpoint,
+                api_key,
+                SearchDepth::Basic,
+                timeout,
+            )),
+        };
+        providers.push(p);
+    }
+
+    if let Some(c) = cfg
+        && let Some(binding) = c.roles.search.as_ref()
+    {
+        for id in binding.ordered_profile_ids() {
+            let Some(profile) = c.profiles.get(&id) else {
+                continue;
+            };
+            let Some(resolved) = c.resolve_profile_with_env(&id, env_non_empty) else {
+                continue;
+            };
+            let timeout = Duration::from_millis(resolved.timeout_ms.unwrap_or(8_000));
+            let opt_key = (!resolved.api_key.is_empty()).then_some(resolved.api_key.clone());
+            match resolved.kind.as_str() {
+                "searxng" => {
+                    providers.push(Arc::new(SearxngSearchProvider::new(
+                        id,
+                        resolved.endpoint,
+                        opt_key,
+                        timeout,
+                    )));
+                }
+                "tavily" => {
+                    let depth = match profile.search_depth.as_deref() {
+                        Some("advanced") => SearchDepth::Advanced,
+                        _ => SearchDepth::Basic,
+                    };
+                    providers.push(Arc::new(TavilySearchProvider::new(
+                        id,
+                        resolved.endpoint,
+                        opt_key,
+                        depth,
+                        timeout,
+                    )));
+                }
+                "brave" => {
+                    if let Some(key) = opt_key {
+                        providers.push(Arc::new(BraveSearchProvider::new(
+                            id,
+                            resolved.endpoint,
+                            key,
+                            timeout,
+                        )));
+                    }
+                }
+                "perplexity-agent" => {
+                    if let Some(key) = opt_key {
+                        let model = resolved
+                            .model
+                            .unwrap_or_else(|| "perplexity/sonar".to_string());
+                        providers.push(Arc::new(PerplexityAgentSearchProvider::new(
+                            id,
+                            resolved.endpoint,
+                            key,
+                            model,
+                            timeout,
+                        )));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    if providers.is_empty() {
+        None
+    } else {
+        let router = FallbackSearchRouter::new(providers);
+        tracing::info!(search = router.provider_id(), "configured Search router");
+        Some(Arc::new(router))
+    }
+}
+
+fn default_min_cosine_for_model(model: &str) -> f32 {
+    let lower = model.to_ascii_lowercase();
+    if lower.contains("qwen")
+        || lower.contains("bge")
+        || lower.contains("text-embedding-v")
+        || lower.contains("gte")
+        || lower.contains("m3e")
+    {
+        0.58
+    } else {
+        0.45
+    }
+}
+
+fn build_embedding(
+    cfg: Option<&ModelQuirksConfig>,
+    is_example_fallback: bool,
+) -> Option<Arc<dyn EmbeddingSeam>> {
+    let mut providers: Vec<Arc<dyn EmbeddingSeam>> = Vec::new();
+    let breaker_cfg = cfg
+        .map(|c| c.decision_router.circuit_breaker.clone())
+        .unwrap_or_default();
+
+    // 1. Explicit env override (`EMBEDDING_ENDPOINT`, or `CUSTOM_GATEWAY_BASE_URL` + explicit embedding model)
+    let env_model = env_non_empty("EMBEDDING_MODEL")
+        .or_else(|| env_non_empty("CUSTOM_GATEWAY_EMBEDDING_MODEL"));
+    let env_endpoint = env_non_empty("EMBEDDING_ENDPOINT").or_else(|| {
+        if env_model.is_some() {
+            env_non_empty("CUSTOM_GATEWAY_BASE_URL")
+        } else {
+            None
+        }
+    });
+    if let Some(raw_ep) = env_endpoint {
+        let model = env_model.unwrap_or_else(|| "text-embedding-3-small".to_string());
+        let endpoint = join_protocol_url(&raw_ep, "openai-embeddings");
+        let api_key = env_non_empty("EMBEDDING_API_KEY")
+            .or_else(|| env_non_empty("CUSTOM_GATEWAY_API_KEY"))
+            .unwrap_or_default();
+        let dimensions = env_non_empty("EMBEDDING_DIMENSIONS").and_then(|v| v.parse().ok());
+        let min_cosine = env_non_empty("EMBEDDING_MIN_COSINE")
+            .and_then(|v| v.parse::<f32>().ok())
+            .filter(|v| v.is_finite())
+            .unwrap_or_else(|| default_min_cosine_for_model(&model));
+        let query_prefix = env_non_empty("EMBEDDING_QUERY_PREFIX");
+        let document_prefix = env_non_empty("EMBEDDING_DOCUMENT_PREFIX");
+        providers.push(Arc::new(OpenAiEmbeddingProvider::new(
+            OpenAiEmbeddingConfig {
+                profile_id: "env-embedding".to_string(),
                 endpoint,
                 api_key,
                 model,
-                temperature,
-                cache_breakpoints: breakpoints,
-            }));
-            client
-        });
-
-    match (fast_llm, anthropic_llm) {
-        (Some(fast), Some(strong)) => (
-            Arc::new(TieredLlmRouter::new(fast, Arc::clone(&strong), strong)),
-            true,
-        ),
-        (Some(fast), None) => (fast, true),
-        (None, Some(anthropic)) => (anthropic, true),
-        (None, None) => (Arc::new(MockFastLlm), false),
+                dimensions,
+                min_cosine,
+                document_prefix,
+                query_prefix,
+                headers: Vec::new(),
+                extra_body: None,
+                default_timeout_ms: 350,
+            },
+        )));
     }
+
+    // 2. Declarative `roles.embedding` chain (reusing gateways & forcing `openai-embeddings` URL join)
+    let skip_example_cloud =
+        is_example_fallback && env_non_empty("CUSTOM_GATEWAY_BASE_URL").is_some();
+    if let Some(c) = cfg
+        && let Some(binding) = c.roles.embedding.as_ref()
+    {
+        for id in binding.ordered_profile_ids() {
+            if skip_example_cloud
+                && matches!(id.as_str(), "embed-dashscope-v4" | "embed-openai-small")
+            {
+                continue;
+            }
+            let Some(profile) = c.profiles.get(&id) else {
+                continue;
+            };
+            let Some(resolved) = c.resolve_embedding_profile_with_env(&id, env_non_empty) else {
+                continue;
+            };
+            if resolved.kind != "openai-embeddings" {
+                continue;
+            }
+            let Some(model) = resolved.model.filter(|m| !m.is_empty()) else {
+                continue;
+            };
+            let min_cosine = profile.effective_min_cosine(Some(&model));
+            providers.push(Arc::new(OpenAiEmbeddingProvider::new(
+                OpenAiEmbeddingConfig {
+                    profile_id: id,
+                    endpoint: resolved.endpoint,
+                    api_key: resolved.api_key,
+                    model,
+                    dimensions: profile.dimensions,
+                    min_cosine,
+                    document_prefix: profile.document_prefix.clone(),
+                    query_prefix: profile.query_prefix.clone(),
+                    headers: resolved.headers,
+                    extra_body: resolved.extra_body,
+                    default_timeout_ms: resolved.timeout_ms.unwrap_or(350),
+                },
+            )));
+        }
+    }
+
+    let router = FallbackEmbeddingRouter::new(providers, breaker_cfg)?;
+    tracing::info!(
+        fingerprint = %router.meta().model_fingerprint,
+        min_cosine = router.meta().min_cosine,
+        "configured optional Stage B Embedding router"
+    );
+    Some(Arc::new(router))
+}
+
+/// Best-effort startup lookup of Telegram bot username via `getMe` when `TELEGRAM_BOT_USERNAME` is unset.
+async fn resolve_telegram_bot_username(api_base: &str, token: &str) -> String {
+    let url = format!("{}/bot{token}/getMe", api_base.trim_end_matches('/'));
+    let Ok(client) = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(4))
+        .timeout(Duration::from_secs(6))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+    else {
+        return String::new();
+    };
+    let Ok(resp) = client.get(&url).send().await else {
+        return String::new();
+    };
+    let Ok(json) = resp.json::<serde_json::Value>().await else {
+        return String::new();
+    };
+    json["result"]["username"]
+        .as_str()
+        .map(|s| s.trim().trim_start_matches('@').to_string())
+        .unwrap_or_default()
 }
 
 #[tokio::main]
@@ -263,7 +934,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     just_martin::init_tracing();
 
     let mode = env::args().nth(1).unwrap_or_else(|| "sim".to_string());
-    let quirks_cfg = ModelQuirksConfig::load_default_or_example();
+    let (quirks_cfg, is_example_fallback) = match ModelQuirksConfig::load_with_source() {
+        Some((cfg, is_example)) => (Some(cfg), is_example),
+        None => (None, false),
+    };
     let firewall = build_firewall();
 
     let mut eval_tmp_guard: Option<EvalTempDirGuard> = None;
@@ -304,8 +978,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         store
     };
 
-    let decision_router = build_decision_router(quirks_cfg.as_ref());
-    let (llm, live_llm) = build_llm(quirks_cfg.as_ref());
+    let decision_router = build_decision_router(quirks_cfg.as_ref(), is_example_fallback);
+    let BuiltLlm {
+        llm,
+        router: role_router,
+        live_llm,
+    } = build_llm(quirks_cfg.as_ref(), is_example_fallback);
     // `eval` inspects the prompts System 2 is sent, so it runs behind a transparent recorder.
     let eval_capture =
         (mode == "eval").then(|| Arc::new(PromptCapturingLlm::new(Arc::clone(&llm))));
@@ -315,12 +993,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     };
     let persona = PersonaRegistry::load_or_fallback("data/persona", DEFAULT_PERSONA);
 
-    let search_cfg = env::var("SEARCH_API_ENDPOINT")
-        .ok()
-        .map(|endpoint| SearchApiConfig {
-            endpoint,
-            api_key: env::var("SEARCH_API_KEY").ok(),
-        });
+    let search_seam = build_search(quirks_cfg.as_ref());
+    // Never fire live network embedding calls inside deterministic Golden Snapshot `eval` runs.
+    let embedding_seam = if mode == "eval" {
+        None
+    } else {
+        build_embedding(quirks_cfg.as_ref(), is_example_fallback)
+    };
 
     let mut engine = SocialEngine::new(
         firewall,
@@ -330,7 +1009,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         DEFAULT_PERSONA.to_string(),
     )
     .with_persona(persona)
-    .with_search_config(search_cfg);
+    .with_search_seam(search_seam)
+    .with_embedding_seam(embedding_seam.clone());
 
     if let Some(cfg) = quirks_cfg.as_ref() {
         engine = engine
@@ -340,19 +1020,32 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             let (min_prob, max_ent) = primary_profile.slow_gate_thresholds();
             engine = engine.with_slow_gate_thresholds(min_prob, max_ent);
         }
-        if let Some(max_out) = cfg
-            .profiles
-            .get("chat-fast")
-            .and_then(|p| p.max_output_tokens)
+    }
+    // Pull output/step budgets from the *actually active* backend for each role (not an unconfigured primary).
+    if let Some(router) = role_router.as_ref() {
+        if let Some(max_out) = router
+            .active_primary_for(LlmTier::Fast)
+            .and_then(|b| b.max_output_tokens)
         {
             engine = engine.with_fast_max_output_tokens(max_out);
         }
-        if let Some(max_steps) = cfg
-            .profiles
-            .get("agent-strong")
-            .and_then(|p| p.max_tool_steps)
+        if let Some(vision_out) = router
+            .active_primary_for(LlmTier::Vision)
+            .and_then(|b| b.max_output_tokens)
         {
-            engine = engine.with_max_tool_steps(max_steps);
+            engine = engine.with_voiced_max_output_tokens(vision_out);
+        }
+        if let Some(fast_steps) = router
+            .active_primary_for(LlmTier::FastTools)
+            .and_then(|b| b.max_tool_steps)
+        {
+            engine = engine.with_fast_tool_max_steps(fast_steps);
+        }
+        if let Some(strong_steps) = router
+            .active_primary_for(LlmTier::Strong)
+            .and_then(|b| b.max_tool_steps)
+        {
+            engine = engine.with_max_tool_steps(strong_steps);
         }
     }
 
@@ -397,10 +1090,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                     "NOTE: System 2 was the offline mock. This run verifies the harness (gating, prompt isolation, recall/edit scrubbing, sanitizer plumbing); it does NOT measure model behaviour such as slop, OOC disclaimers or hijack resistance. Set LLM_API_KEY or ANTHROPIC_API_KEY for a live run."
                 );
             }
+            let retrieval_summary = run_retrieval_eval().await?;
+            println!("{}", retrieval_summary.format_report());
             drop(eval_tmp_guard.take());
             if summary.passed != summary.total
                 || summary.privacy_leaks > 0
                 || summary.prompt_leaks > 0
+                || retrieval_summary.hybrid_passed != retrieval_summary.total
             {
                 std::process::exit(1);
             }
@@ -459,14 +1155,25 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         "dream" => {
             let runner = DreamingRunner::new(Arc::clone(&memory), llm);
             let outcome = runner.run_once(None, CancellationToken::new()).await?;
+            let embedded_count = if let Some(emb) = embedding_seam.as_ref() {
+                EmbeddingIndexer::sync_pending_once(&memory, emb, CancellationToken::new())
+                    .await
+                    .unwrap_or_else(|e| {
+                        tracing::warn!(error = %e, "post-dream wiki embedding sync failed");
+                        0
+                    })
+            } else {
+                0
+            };
             println!(
-                "Dreaming run {} complete: scopes_updated={}, cas_conflicts={}, archived_members={}, forgotten_entries={}, rejected={}",
+                "Dreaming run {} complete: scopes_updated={}, cas_conflicts={}, archived_members={}, forgotten_entries={}, rejected={}, wiki_embedded={}",
                 outcome.run_id,
                 outcome.scopes_updated.len(),
                 outcome.cas_conflicts.len(),
                 outcome.archived_members,
                 outcome.forgotten_entries,
-                outcome.scope_errors.len()
+                outcome.scope_errors.len(),
+                embedded_count
             );
             for err in &outcome.scope_errors {
                 println!("  rejected: {err}");
@@ -516,16 +1223,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 }
             });
 
+            let asr_seam = build_asr(quirks_cfg.as_ref(), is_example_fallback);
+
             match platform.as_str() {
                 "telegram" => {
                     let token = env::var("TELEGRAM_BOT_TOKEN").map_err(
                         |_| "TELEGRAM_BOT_TOKEN env var is required for `serve telegram`",
                     )?;
-                    let username = env::var("TELEGRAM_BOT_USERNAME").unwrap_or_default();
+                    let api_base = env_non_empty("TELEGRAM_API_BASE")
+                        .unwrap_or_else(|| "https://api.telegram.org".to_string());
+                    let username = match env_non_empty("TELEGRAM_BOT_USERNAME") {
+                        Some(u) => u,
+                        None => resolve_telegram_bot_username(&api_base, &token).await,
+                    };
                     let mut tg_cfg = TelegramConfig::new(token, username);
-                    if let Ok(base) = env::var("TELEGRAM_API_BASE") {
-                        tg_cfg.api_base = base;
-                    }
+                    tg_cfg.api_base = api_base;
+                    tg_cfg.asr = asr_seam;
                     let adapter = Arc::new(TelegramAdapter::new(tg_cfg));
                     let (runtime, handle) = AgentRuntime::new(engine_arc, adapter.clone(), rt_cfg);
                     let poller = tokio::spawn(adapter.run_polling_loop(handle, shutdown.clone()));
@@ -539,6 +1252,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                     let mut ob_cfg = OneBotV11Config::new(http_base, self_id);
                     ob_cfg.ws_url = env::var("ONEBOT_WS_URL").ok();
                     ob_cfg.access_token = env::var("ONEBOT_ACCESS_TOKEN").ok();
+                    ob_cfg.asr = asr_seam;
                     let adapter = Arc::new(OneBotV11Adapter::new(ob_cfg));
                     let (runtime, handle) = AgentRuntime::new(engine_arc, adapter.clone(), rt_cfg);
                     let ws_shutdown = shutdown.clone();

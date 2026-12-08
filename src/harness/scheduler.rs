@@ -28,13 +28,15 @@ impl Default for DebounceConfig {
 }
 
 /// Pure deterministic adaptive debounce delay (0ms, zero cloud calls):
-/// short messages lacking terminal punctuation extend the window up to `hard_cap`.
+/// short messages lacking terminal punctuation, Telegram `media_group_id` albums, and
+/// forwarded batches extend the window up to `hard_cap` so multi-part messages coalesce cleanly.
 pub fn compute_debounce_delay(ev: &InboundEvent, cfg: &DebounceConfig) -> Duration {
     let text = ev.text.as_deref().unwrap_or("").trim();
     let ends_sentence = text.ends_with(['。', '！', '？', '.', '!', '?']);
     let is_short_fragment = !text.is_empty() && text.chars().count() <= 14 && !ends_sentence;
+    let needs_coalesce = is_short_fragment || ev.media_group_id.is_some() || ev.is_forwarded();
 
-    match (&ev.scope, is_short_fragment) {
+    match (&ev.scope, needs_coalesce) {
         (ActiveScope::Group { .. }, true) => cfg.group_extended,
         (ActiveScope::Group { .. }, false) => cfg.group_base,
         (ActiveScope::Private { .. }, true) => cfg.private_extended,
@@ -201,11 +203,7 @@ fn take_scope_buffer_as_frame_locked(
         if eff > best_tier {
             best_tier = eff;
         }
-        let prio = (
-            eff >= TrustTier::Member,
-            ev.mentions_bot || ev.reply_to_event_id.is_some(),
-            eff,
-        );
+        let prio = (eff >= TrustTier::Member, ev.mentions_bot, eff);
         if prio >= best_priority {
             best_priority = prio;
             best_actor_id = ev.actor_id.clone();
@@ -517,6 +515,9 @@ mod tests {
             target_event_id: None,
             mentions_bot: mention,
             attachments: vec![],
+            reply_context: None,
+            forward_context: None,
+            media_group_id: None,
         }
     }
 
@@ -655,6 +656,9 @@ mod tests {
             target_event_id: Some("secret-1".into()),
             mentions_bot: false,
             attachments: vec![],
+            reply_context: None,
+            forward_context: None,
+            media_group_id: None,
         });
 
         let rec = tokio::time::timeout(Duration::from_millis(50), rx.recv())
@@ -701,6 +705,9 @@ mod tests {
             target_event_id: Some("msg-2".into()),
             mentions_bot: false,
             attachments: vec![],
+            reply_context: None,
+            forward_context: None,
+            media_group_id: None,
         });
         assert!(
             in_flight.cancel.is_cancelled(),
@@ -807,6 +814,9 @@ mod tests {
             target_event_id: Some("o-msg".into()),
             mentions_bot: true,
             attachments: vec![],
+            reply_context: None,
+            forward_context: None,
+            media_group_id: None,
         });
 
         // Unknown troll tries to spoof a Recall targeting owner1's buffered `o-msg` -> MUST NOT scrub it!
@@ -826,6 +836,9 @@ mod tests {
             target_event_id: Some("o-msg".into()),
             mentions_bot: false,
             attachments: vec![],
+            reply_context: None,
+            forward_context: None,
+            media_group_id: None,
         });
         let _rec_frame = rx.recv().await.unwrap();
         let owner_frame = tokio::time::timeout(Duration::from_millis(200), rx.recv())
@@ -856,6 +869,9 @@ mod tests {
             target_event_id: Some("o-msg".into()),
             mentions_bot: false,
             attachments: vec![],
+            reply_context: None,
+            forward_context: None,
+            media_group_id: None,
         });
         assert!(
             !owner_frame.cancel.is_cancelled(),

@@ -1,19 +1,24 @@
 use crate::core::types::{
-    ActiveScope, ActorStance, ActorStanceTag, AffectLevel, ChatTurn, InboundEvent,
-    InjectedMemoryContext, IntradayHighlight, MemoryScope, RecallResult, RoomTempoTag,
-    StanceReason, TempoState, TranscriptHit, WikiChunkHit, WikiFilename,
+    ActiveScope, ActorStance, ActorStanceTag, AffectLevel, AttachmentKind, AttachmentRef, ChatTurn,
+    ForwardContext, InboundEvent, InjectedMemoryContext, IntradayHighlight, MemoryScope,
+    RecallResult, ReplyContext, RoomTempoTag, StanceReason, TempoState, TranscriptHit, TrustTier,
+    WikiChunkHit, WikiFilename,
 };
-use crate::harness::firewall::{ScopeFirewall, SecurityError, escape_xml_text};
+use crate::harness::firewall::{
+    ScopeFirewall, SecurityError, escape_xml_text, render_event_plain_summary, render_rich_msg_xml,
+};
+use crate::memory::embedding::cosine_i8_unit;
 use jieba_rs::Jieba;
 use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
+use tokio::sync::Notify;
 
 /// One Stage 1 gate decision as written to the `gate_decisions` measurement log.
 #[derive(Debug, Clone)]
@@ -143,10 +148,51 @@ impl<'a> CasExpectation<'a> {
     }
 }
 
+/// Caller-aware filter distinguishing `Zone4Prompt` (deduplicating Zone 2 `INDEX.md`, active
+/// speaker `people.md` cards, Zone 3 transcript window, and intraday highlights) from
+/// `StandaloneTool` (`SlowWorker::memory_recall`, which does NOT receive Zone 2/3 and therefore
+/// must still be able to read `INDEX.md`, `people.md`, and recent events).
+#[derive(Debug, Clone, Default)]
+pub struct RecallFilter {
+    pub exclude_index_md: bool,
+    pub exclude_people_actor_ids: Vec<String>,
+    pub exclude_events_from_seq: Option<i64>,
+    pub exclude_event_seqs: Vec<i64>,
+    pub exclude_event_ids: Vec<String>,
+}
+
+/// Dual-track recall query supporting primary frame terms, speaker names, conditional recent
+/// context expansion (only applied when primary text is short or anaphoric), and event recency.
+#[derive(Debug, Clone, Default)]
+pub struct RecallQuery {
+    pub primary_text: String,
+    pub speaker_names: Vec<String>,
+    pub recent_context: Vec<String>,
+    pub reference_ts: Option<i64>,
+}
+
+/// Normalized Stage B query vector + per-profile cosine similarity floor.
+#[derive(Debug, Clone)]
+pub struct DenseQueryVector {
+    pub model_fingerprint: String,
+    pub vector: Vec<f32>,
+    pub min_cosine: f32,
+}
+
+/// Pending wiki chunk queued for zero-lock background embedding.
+#[derive(Debug, Clone)]
+pub struct PendingWikiEmbed {
+    pub scope: String,
+    pub filename: String,
+    pub heading: String,
+    pub chunk_hash: String,
+    pub embed_text: String,
+}
+
 /// Zero-Split-Brain Scoped Memory Store:
 /// - SQLite owns immutable `events` + mechanical state (`room_tempo`, `actor_stance`, `worker_tasks`).
 /// - Disk Scoped Markdown (`data/memory/`) owns distilled long-term memory.
-/// - `wiki_blobs`, `wiki_snapshots`, `wiki_chunks`, `wiki_chunks_fts` are 100% derived read-only projections.
+/// - `wiki_blobs`, `wiki_snapshots`, `wiki_chunks`, `wiki_chunks_fts`, `memory_embeddings` are 100% derived read-only projections.
 /// - Lock order invariant: ALWAYS acquire `disk_io_lock` BEFORE `conn` to eliminate disk/DB TOCTOU without deadlocks.
 pub struct ScopedMemoryStore {
     disk_io_lock: Mutex<()>,
@@ -155,6 +201,276 @@ pub struct ScopedMemoryStore {
     jieba: Arc<Jieba>,
     firewall: ScopeFirewall,
     mtime_cache: Mutex<HashMap<PathBuf, SystemTime>>,
+    wiki_dirty_notify: Arc<Notify>,
+}
+
+/// Result of looking up a replied-to message locally in SQLite (recall-safe, zero network calls).
+#[derive(Debug, Clone)]
+pub enum ReplyLookup {
+    NotFound,
+    Recalled,
+    Found {
+        actor_id: String,
+        actor_name: String,
+        trust_tier: TrustTier,
+        event_type: String,
+        text_content: Option<String>,
+        attachments: Vec<AttachmentRef>,
+        is_forwarded: bool,
+    },
+}
+
+fn parse_trust_tier(s: &str) -> TrustTier {
+    match s {
+        "OWNER" => TrustTier::Owner,
+        "TRUSTED" => TrustTier::Trusted,
+        "MEMBER" => TrustTier::Member,
+        "BOT" => TrustTier::Bot,
+        _ => TrustTier::Unknown,
+    }
+}
+
+fn redact_attachment_for_storage(att: &AttachmentRef) -> AttachmentRef {
+    let mut cloned = att.clone();
+    if cloned
+        .url
+        .as_deref()
+        .is_some_and(|u| u.trim_start().to_ascii_lowercase().starts_with("data:"))
+    {
+        cloned.url = Some("[inline_data_uri_redacted]".to_string());
+    }
+    if cloned
+        .thumbnail_url
+        .as_deref()
+        .is_some_and(|u| u.trim_start().to_ascii_lowercase().starts_with("data:"))
+    {
+        cloned.thumbnail_url = Some("[inline_data_uri_redacted]".to_string());
+    }
+    cloned
+}
+
+fn parse_rich_payload(
+    payload_json: &str,
+) -> (
+    Vec<AttachmentRef>,
+    Option<ReplyContext>,
+    Option<ForwardContext>,
+    bool,
+) {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(payload_json) else {
+        return (Vec::new(), None, None, false);
+    };
+    let attachments: Vec<AttachmentRef> = v
+        .get("attachments")
+        .and_then(|a| serde_json::from_value(a.clone()).ok())
+        .unwrap_or_default();
+    let reply_context: Option<ReplyContext> = v
+        .get("reply_context")
+        .filter(|r| !r.is_null())
+        .and_then(|r| serde_json::from_value(r.clone()).ok());
+    let forward_context: Option<ForwardContext> = v
+        .get("forward_context")
+        .filter(|f| !f.is_null())
+        .and_then(|f| serde_json::from_value(f.clone()).ok());
+    let is_forwarded = v
+        .get("is_forwarded")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false)
+        || forward_context.is_some();
+    (attachments, reply_context, forward_context, is_forwarded)
+}
+
+fn is_forwarded_payload(payload_json: &str) -> bool {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(payload_json) else {
+        return false;
+    };
+    v.get("is_forwarded")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false)
+        || v.get("forward_context").is_some_and(|f| !f.is_null())
+}
+
+fn json_string_array_contains(json_str: &str, target: &str) -> bool {
+    serde_json::from_str::<Vec<String>>(json_str)
+        .map(|arr| arr.iter().any(|s| s == target))
+        .unwrap_or(false)
+}
+
+fn redact_worker_tasks_for_event(
+    conn: &Connection,
+    scope_key: &str,
+    target_event_id: &str,
+    requester_only: Option<&str>,
+    now_ts: i64,
+) -> Result<(), rusqlite::Error> {
+    let mut stmt = conn.prepare(
+        "SELECT task_id, trigger_event_id, source_event_ids_json, requester_id
+         FROM worker_tasks
+         WHERE scope = ?1 AND (goal != '[REDACTED_BY_RECALL]' OR status IN ('QUEUED', 'SCHEDULED', 'RUNNING'))",
+    )?;
+    let rows: Vec<(String, String, String, String)> = stmt
+        .query_map(params![scope_key], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(stmt);
+
+    for (task_id, trig, sources_json, req_id) in rows {
+        if let Some(req) = requester_only
+            && req_id != req
+        {
+            continue;
+        }
+        if trig == target_event_id || json_string_array_contains(&sources_json, target_event_id) {
+            conn.execute(
+                "UPDATE worker_tasks
+                 SET goal = '[REDACTED_BY_RECALL]',
+                     folded_result = '[REDACTED_BY_RECALL]',
+                     status = CASE WHEN status IN ('QUEUED', 'SCHEDULED', 'RUNNING') THEN 'CANCELLED' ELSE status END,
+                     finished_at = COALESCE(finished_at, ?1)
+                 WHERE task_id = ?2",
+                params![now_ts, task_id],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn redact_worker_folds_for_event(
+    conn: &Connection,
+    scope_key: &str,
+    target_event_id: &str,
+    now_ts: i64,
+) -> Result<(), rusqlite::Error> {
+    let mut stmt = conn.prepare(
+        "SELECT seq, reply_to_id, payload_json
+         FROM events
+         WHERE scope = ?1 AND event_type = 'worker_fold' AND recalled_at IS NULL",
+    )?;
+    let rows: Vec<(i64, Option<String>, String)> = stmt
+        .query_map(params![scope_key], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(stmt);
+
+    for (seq, reply_to, payload_json) in rows {
+        let matched_primary = reply_to.as_deref() == Some(target_event_id);
+        let matched_source = serde_json::from_str::<serde_json::Value>(&payload_json)
+            .ok()
+            .and_then(|v| v.get("source_event_ids").cloned())
+            .and_then(|arr| serde_json::from_value::<Vec<String>>(arr).ok())
+            .is_some_and(|ids| ids.iter().any(|id| id == target_event_id));
+        if matched_primary || matched_source {
+            conn.execute(
+                "UPDATE events
+                 SET text_content = NULL, text_segmented = NULL, payload_json = '{}', recalled_at = ?1
+                 WHERE seq = ?2",
+                params![now_ts, seq],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// Scrubs cached `reply_context` snippets/media from earlier quoting messages when the quoted
+/// `target_event_id` is recalled, preventing recall resurrection via Zone 3 / Dreaming / gate-export quote snapshots.
+/// When `requester_only` is `Some(actor_id)` (pre-startup recall where the original row is absent),
+/// only quotes attributed to that `actor_id` are scrubbed so an unprivileged actor cannot blank another user's quote.
+fn redact_reply_quotes_for_event(
+    conn: &Connection,
+    scope_key: &str,
+    target_event_id: &str,
+    requester_only: Option<&str>,
+) -> Result<(), rusqlite::Error> {
+    let mut stmt = conn.prepare(
+        "SELECT seq, payload_json
+         FROM events
+         WHERE scope = ?1 AND event_type = 'message' AND recalled_at IS NULL
+           AND reply_to_id = ?2 AND payload_json != '{}' AND payload_json != ''",
+    )?;
+    let rows: Vec<(i64, String)> = stmt
+        .query_map(params![scope_key, target_event_id], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(stmt);
+
+    for (seq, payload_json) in rows {
+        if let Ok(mut v) = serde_json::from_str::<serde_json::Value>(&payload_json)
+            && let Some(obj) = v.as_object_mut()
+            && let Some(rc_val) = obj.get("reply_context")
+            && !rc_val.is_null()
+        {
+            if let Some(req_actor) = requester_only {
+                let quoted_author = rc_val.get("author_id").and_then(|a| a.as_str());
+                if quoted_author != Some(req_actor) {
+                    continue;
+                }
+            }
+            let scrubbed = ReplyContext {
+                target_event_id: target_event_id.to_string(),
+                unavailable_or_recalled: true,
+                ..Default::default()
+            };
+            if let Ok(val) = serde_json::to_value(scrubbed) {
+                obj.insert("reply_context".to_string(), val);
+                if let Ok(new_json) = serde_json::to_string(&v) {
+                    conn.execute(
+                        "UPDATE events SET payload_json = ?1 WHERE seq = ?2",
+                        params![new_json, seq],
+                    )?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Refreshes cached `reply_context.snippet` (and clears stale partial `quote_text`) on earlier
+/// quoting messages after `target_event_id` is edited in place, preventing pre-edit text from lingering.
+fn refresh_reply_quotes_after_edit(
+    conn: &Connection,
+    scope_key: &str,
+    target_event_id: &str,
+    new_text: &str,
+) -> Result<(), rusqlite::Error> {
+    let mut stmt = conn.prepare(
+        "SELECT seq, payload_json
+         FROM events
+         WHERE scope = ?1 AND event_type = 'message' AND recalled_at IS NULL
+           AND reply_to_id = ?2 AND payload_json != '{}' AND payload_json != ''",
+    )?;
+    let rows: Vec<(i64, String)> = stmt
+        .query_map(params![scope_key, target_event_id], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(stmt);
+
+    let new_snip = crate::harness::firewall::compact_snippet(new_text, 240);
+    for (seq, payload_json) in rows {
+        if let Ok(mut v) = serde_json::from_str::<serde_json::Value>(&payload_json)
+            && let Some(obj) = v.as_object_mut()
+            && let Some(rc_val) = obj.get("reply_context")
+            && !rc_val.is_null()
+            && let Ok(mut rc) = serde_json::from_value::<ReplyContext>(rc_val.clone())
+            && !rc.unavailable_or_recalled
+        {
+            rc.snippet = Some(new_snip.clone());
+            rc.quote_text = None;
+            if let Ok(val) = serde_json::to_value(rc) {
+                obj.insert("reply_context".to_string(), val);
+                if let Ok(new_json) = serde_json::to_string(&v) {
+                    conn.execute(
+                        "UPDATE events SET payload_json = ?1 WHERE seq = ?2",
+                        params![new_json, seq],
+                    )?;
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone)]
@@ -168,7 +484,7 @@ pub struct DueReminder {
 }
 
 fn ensure_schema_migrations(conn: &mut Connection) -> Result<(), MemoryError> {
-    // 1. Add `worker_tasks.channel_id` if upgrading from V0/V0.5
+    // 1. Add `worker_tasks.channel_id` and `source_event_ids_json` if upgrading from V0/V0.5/V1
     {
         let mut stmt = conn.prepare("PRAGMA table_info(worker_tasks)")?;
         let cols: Vec<String> = stmt
@@ -177,6 +493,12 @@ fn ensure_schema_migrations(conn: &mut Connection) -> Result<(), MemoryError> {
         if !cols.iter().any(|c| c == "channel_id") {
             conn.execute(
                 "ALTER TABLE worker_tasks ADD COLUMN channel_id TEXT NOT NULL DEFAULT ''",
+                [],
+            )?;
+        }
+        if !cols.iter().any(|c| c == "source_event_ids_json") {
+            conn.execute(
+                "ALTER TABLE worker_tasks ADD COLUMN source_event_ids_json TEXT NOT NULL DEFAULT '[]'",
                 [],
             )?;
         }
@@ -311,6 +633,46 @@ fn ensure_schema_migrations(conn: &mut Connection) -> Result<(), MemoryError> {
         )?;
         tx.commit()?;
     }
+
+    // 4. Add `wiki_chunks.chunk_hash` / `section_prior` and derived `memory_embeddings` table on upgraded DBs.
+    {
+        let mut stmt = conn.prepare("PRAGMA table_info(wiki_chunks)")?;
+        let cols: Vec<String> = stmt
+            .query_map([], |r| r.get(1))?
+            .collect::<Result<Vec<_>, _>>()?;
+        if !cols.iter().any(|c| c == "chunk_hash") {
+            conn.execute(
+                "ALTER TABLE wiki_chunks ADD COLUMN chunk_hash TEXT NOT NULL DEFAULT ''",
+                [],
+            )?;
+        }
+        if !cols.iter().any(|c| c == "section_prior") {
+            conn.execute(
+                "ALTER TABLE wiki_chunks ADD COLUMN section_prior REAL NOT NULL DEFAULT 1.0",
+                [],
+            )?;
+        }
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_wiki_chunks_scope_hash ON wiki_chunks(scope, chunk_hash)",
+            [],
+        )?;
+    }
+
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS memory_embeddings (
+           scope             TEXT NOT NULL,
+           source_kind       TEXT NOT NULL CHECK (source_kind IN ('wiki', 'event')),
+           source_key        TEXT NOT NULL,
+           source_sha256     TEXT NOT NULL,
+           model_fingerprint TEXT NOT NULL,
+           dims              INTEGER NOT NULL CHECK (dims BETWEEN 64 AND 1536),
+           vec_i8            BLOB NOT NULL,
+           updated_at        INTEGER NOT NULL,
+           PRIMARY KEY (scope, source_kind, source_key)
+         );
+         CREATE INDEX IF NOT EXISTS idx_mem_emb_scope_model
+           ON memory_embeddings(scope, source_kind, model_fingerprint);",
+    )?;
     Ok(())
 }
 
@@ -336,7 +698,9 @@ impl ScopedMemoryStore {
             jieba: shared_jieba(),
             firewall,
             mtime_cache: Mutex::new(HashMap::new()),
+            wiki_dirty_notify: Arc::new(Notify::new()),
         };
+        let _ = store.rebuild_legacy_wiki_chunks_if_needed();
         let _ = store.sync_disk_wiki(&MemoryScope::SelfPublic);
         Ok(store)
     }
@@ -356,9 +720,74 @@ impl ScopedMemoryStore {
             jieba: shared_jieba(),
             firewall,
             mtime_cache: Mutex::new(HashMap::new()),
+            wiki_dirty_notify: Arc::new(Notify::new()),
         };
+        let _ = store.rebuild_legacy_wiki_chunks_if_needed();
         let _ = store.sync_disk_wiki(&MemoryScope::SelfPublic);
         Ok(store)
+    }
+
+    /// Notification handle signaled whenever `wiki_chunks` changes (0ms non-blocking trigger for background `EmbeddingIndexer`).
+    pub fn wiki_dirty_notify(&self) -> Arc<Notify> {
+        Arc::clone(&self.wiki_dirty_notify)
+    }
+
+    /// Rebuilds legacy whole-heading `wiki_chunks` rows lacking `chunk_hash` from the latest
+    /// non-redacted `wiki_snapshots` so upgraded databases immediately get per-entry chunking.
+    fn rebuild_legacy_wiki_chunks_if_needed(&self) -> Result<(), MemoryError> {
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let has_legacy: i64 = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM wiki_chunks WHERE chunk_hash = '')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        if has_legacy == 0 {
+            return Ok(());
+        }
+        let rows: Vec<(String, String, String, String)> = {
+            let mut stmt = conn.prepare(
+                "SELECT s.scope, s.filename, s.sha256, b.content
+                 FROM wiki_snapshots s
+                 JOIN wiki_blobs b ON b.sha256 = s.sha256
+                 WHERE b.redacted_at IS NULL
+                   AND s.at_seq = (
+                       SELECT MAX(s2.at_seq)
+                       FROM wiki_snapshots s2
+                       WHERE s2.scope = s.scope AND s2.filename = s.filename
+                   )",
+            )?;
+            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+                .collect::<Result<Vec<_>, _>>()?
+        };
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM wiki_chunks", [])?;
+        for (scope_key, fname_str, sha, content) in rows {
+            let Some(fname) = WikiFilename::from_str_name(&fname_str) else {
+                continue;
+            };
+            for chunk in split_markdown_chunks_for_file(fname, &content) {
+                let seg = self.segment_text(&format!("{} {}", chunk.heading, chunk.raw_excerpt));
+                tx.execute(
+                    "INSERT INTO wiki_chunks (scope, filename, heading, raw_excerpt, text_segmented, source_sha256, chunk_hash, section_prior)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                    params![
+                        scope_key,
+                        fname.as_str(),
+                        chunk.heading,
+                        chunk.raw_excerpt,
+                        seg,
+                        sha,
+                        chunk.chunk_hash,
+                        chunk.section_prior,
+                    ],
+                )?;
+            }
+        }
+        tx.commit()?;
+        self.wiki_dirty_notify.notify_one();
+        Ok(())
     }
 
     pub fn segment_text(&self, text: &str) -> String {
@@ -380,28 +809,60 @@ impl ScopedMemoryStore {
         event: &InboundEvent,
         salience: f64,
     ) -> Result<i64, MemoryError> {
-        let text_seg = event.text.as_deref().map(|t| self.segment_text(t));
+        let mut searchable_parts: Vec<&str> = Vec::new();
+        if let Some(t) = event.text.as_deref().filter(|s| !s.trim().is_empty()) {
+            searchable_parts.push(t);
+        }
+        for att in &event.attachments {
+            if matches!(
+                att.kind,
+                AttachmentKind::Voice | AttachmentKind::Audio | AttachmentKind::Link
+            ) && let Some(s) = att.summary.as_deref().filter(|s| !s.trim().is_empty())
+            {
+                searchable_parts.push(s);
+            }
+        }
+        let text_seg = if searchable_parts.is_empty() {
+            None
+        } else {
+            Some(self.segment_text(&searchable_parts.join(" ")))
+        };
+
         // Strip inline base64 `data:` URIs before writing `payload_json` to SQLite;
         // the in-memory `InboundEvent` retains the full `data:` URI for Stage 1 / Stage 2 Vision.
-        let sanitized_attachments: Vec<crate::core::types::AttachmentRef> = event
+        let sanitized_attachments: Vec<AttachmentRef> = event
             .attachments
             .iter()
-            .map(|att| {
-                let mut cloned = att.clone();
-                if cloned
-                    .url
-                    .as_deref()
-                    .is_some_and(|u| u.trim_start().to_ascii_lowercase().starts_with("data:"))
-                {
-                    cloned.url = Some("[inline_data_uri_redacted]".to_string());
-                }
-                cloned
-            })
+            .map(redact_attachment_for_storage)
             .collect();
+        let sanitized_reply_context = event.reply_context.as_ref().map(|rc| {
+            let mut cloned = rc.clone();
+            cloned.media = cloned
+                .media
+                .iter()
+                .map(redact_attachment_for_storage)
+                .collect();
+            cloned
+        });
+        let sanitized_forward_context = event.forward_context.as_ref().map(|fc| {
+            let mut cloned = fc.clone();
+            for item in &mut cloned.items {
+                item.attachments = item
+                    .attachments
+                    .iter()
+                    .map(redact_attachment_for_storage)
+                    .collect();
+            }
+            cloned
+        });
         let payload = serde_json::json!({
             "mentions_bot": event.mentions_bot,
             "target_event_id": event.target_event_id,
             "attachments": sanitized_attachments,
+            "reply_context": sanitized_reply_context,
+            "forward_context": sanitized_forward_context,
+            "is_forwarded": event.is_forwarded(),
+            "media_group_id": event.media_group_id,
         })
         .to_string();
 
@@ -456,15 +917,9 @@ impl ScopedMemoryStore {
             let new_seq = tx.last_insert_rowid();
             if event.kind == crate::core::types::InboundEventKind::Message {
                 if let Some(rec_ts) = pre_recalled_at {
-                    tx.execute(
-                        "UPDATE worker_tasks
-                         SET goal = '[REDACTED_BY_RECALL]',
-                             folded_result = '[REDACTED_BY_RECALL]',
-                             status = CASE WHEN status IN ('QUEUED', 'SCHEDULED', 'RUNNING') THEN 'CANCELLED' ELSE status END,
-                             finished_at = COALESCE(finished_at, ?1)
-                         WHERE scope = ?2 AND trigger_event_id = ?3",
-                        params![rec_ts, scope_key, event.event_id],
-                    )?;
+                    redact_worker_tasks_for_event(&tx, &scope_key, &event.event_id, None, rec_ts)?;
+                    redact_worker_folds_for_event(&tx, &scope_key, &event.event_id, rec_ts)?;
+                    redact_reply_quotes_for_event(&tx, &scope_key, &event.event_id, None)?;
                 }
                 // Consume any matching pre-recall tombstones now that the message row exists in `events`
                 tx.execute(
@@ -597,16 +1052,45 @@ impl ScopedMemoryStore {
         folded_summary: &str,
         ts: i64,
     ) -> Result<i64, MemoryError> {
+        let sources: Vec<String> = reply_to_id.map(|s| vec![s.to_string()]).unwrap_or_default();
+        self.append_worker_fold_with_sources(
+            scope,
+            channel_id,
+            reply_to_id,
+            &sources,
+            requester_tier,
+            folded_summary,
+            ts,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn append_worker_fold_with_sources(
+        &self,
+        scope: &ActiveScope,
+        channel_id: &str,
+        reply_to_id: Option<&str>,
+        source_event_ids: &[String],
+        requester_tier: crate::core::types::TrustTier,
+        folded_summary: &str,
+        ts: i64,
+    ) -> Result<i64, MemoryError> {
         let capped = requester_tier.min(crate::core::types::TrustTier::Trusted);
         let event_id = format!("worker_fold-{}", uuid::Uuid::new_v4());
         let scope_key = scope.to_key();
         let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let tx = conn.transaction()?;
-        if let Some(trig) = reply_to_id {
+        let mut check_ids: Vec<&str> = source_event_ids.iter().map(String::as_str).collect();
+        if let Some(trig) = reply_to_id
+            && !check_ids.contains(&trig)
+        {
+            check_ids.push(trig);
+        }
+        for eid in &check_ids {
             let recalled: Option<i64> = tx
                 .query_row(
                     "SELECT recalled_at FROM events WHERE scope = ?1 AND event_id = ?2",
-                    params![scope_key, trig],
+                    params![scope_key, eid],
                     |r| r.get(0),
                 )
                 .optional()?
@@ -615,9 +1099,10 @@ impl ScopedMemoryStore {
                 return Ok(0);
             }
         }
+        let payload_json = serde_json::json!({ "source_event_ids": check_ids }).to_string();
         tx.execute(
             "INSERT INTO events (event_id, ts, platform, scope, channel_id, actor_id, actor_name, trust_tier, event_type, reply_to_id, text_content, text_segmented, payload_json, salience)
-             VALUES (?1, ?2, ?3, ?4, ?5, 'just-martin', 'Martin', ?6, 'worker_fold', ?7, ?8, NULL, '{}', 0.1)",
+             VALUES (?1, ?2, ?3, ?4, ?5, 'just-martin', 'Martin', ?6, 'worker_fold', ?7, ?8, NULL, ?9, 0.1)",
             params![
                 event_id,
                 ts,
@@ -627,6 +1112,7 @@ impl ScopedMemoryStore {
                 capped.as_str(),
                 reply_to_id,
                 folded_summary,
+                payload_json,
             ],
         )?;
         let seq = tx.last_insert_rowid();
@@ -781,11 +1267,16 @@ impl ScopedMemoryStore {
                     "UPDATE events SET text_content = ?1, text_segmented = ?2 WHERE seq = ?3",
                     params![new_text, text_seg, seq],
                 )?;
-                // Invalidate stale stance snippet derived from pre-edit text
+                // Invalidate stale stance snippet derived from pre-edit text & refresh quoting snapshots
                 conn.execute(
                     "DELETE FROM actor_stance WHERE scope = ?1 AND event_id = ?2",
                     params![scope_key, target_event_id],
                 )?;
+                conn.execute(
+                    "DELETE FROM memory_embeddings WHERE scope = ?1 AND source_kind = 'event' AND source_key = ?2",
+                    params![scope_key, seq.to_string()],
+                )?;
+                refresh_reply_quotes_after_edit(&conn, &scope_key, target_event_id, new_text)?;
                 Some(seq)
             } else {
                 None
@@ -798,6 +1289,81 @@ impl ScopedMemoryStore {
             Ok(true)
         } else {
             Ok(false)
+        }
+    }
+
+    /// Looks up a replied-to event in local SQLite without any network RPCs.
+    /// Guarantees a recalled target ALWAYS returns `ReplyLookup::Recalled` so adapter payloads or
+    /// `get_msg` caches can never resurrect tombstoned text or media.
+    pub fn lookup_reply_target(
+        &self,
+        scope: &ActiveScope,
+        event_id: &str,
+    ) -> Result<ReplyLookup, MemoryError> {
+        let scope_key = scope.to_key();
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        struct ReplyRow {
+            actor_id: String,
+            actor_name: String,
+            tier_str: String,
+            event_type: String,
+            text_content: Option<String>,
+            payload_json: String,
+            recalled_at: Option<i64>,
+        }
+        let row: Option<ReplyRow> = conn
+            .query_row(
+                "SELECT actor_id, COALESCE(actor_name, actor_id), trust_tier, event_type, text_content, payload_json, recalled_at
+                 FROM events WHERE scope = ?1 AND event_id = ?2",
+                params![scope_key, event_id],
+                |r| {
+                    Ok(ReplyRow {
+                        actor_id: r.get(0)?,
+                        actor_name: r.get(1)?,
+                        tier_str: r.get(2)?,
+                        event_type: r.get(3)?,
+                        text_content: r.get(4)?,
+                        payload_json: r.get(5)?,
+                        recalled_at: r.get(6)?,
+                    })
+                },
+            )
+            .optional()?;
+        if let Some(ReplyRow {
+            actor_id,
+            actor_name,
+            tier_str,
+            event_type,
+            text_content,
+            payload_json,
+            recalled_at,
+        }) = row
+        {
+            if recalled_at.is_some() {
+                return Ok(ReplyLookup::Recalled);
+            }
+            let (attachments, _, _, is_forwarded) = parse_rich_payload(&payload_json);
+            return Ok(ReplyLookup::Found {
+                actor_id,
+                actor_name,
+                trust_tier: parse_trust_tier(&tier_str),
+                event_type,
+                text_content,
+                attachments,
+                is_forwarded,
+            });
+        }
+        let pre_recalled: Option<i64> = conn
+            .query_row(
+                "SELECT recalled_at FROM recall_tombstones WHERE scope = ?1 AND event_id = ?2 LIMIT 1",
+                params![scope_key, event_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if pre_recalled.is_some() {
+            Ok(ReplyLookup::Recalled)
+        } else {
+            Ok(ReplyLookup::NotFound)
         }
     }
 
@@ -858,34 +1424,27 @@ impl ScopedMemoryStore {
                      WHERE seq = ?2",
                     params![now_ts, s],
                 )?;
-                // Scrub derived fragments referencing `target_event_id` AND cancel any QUEUED/SCHEDULED/RUNNING worker_tasks!
+                // Scrub derived fragments referencing `target_event_id` (both primary & multi-burst sources!)
+                // AND cancel any QUEUED/SCHEDULED/RUNNING worker_tasks!
                 conn.execute(
                     "DELETE FROM actor_stance WHERE scope = ?1 AND event_id = ?2",
                     params![scope_key, target_event_id],
                 )?;
                 conn.execute(
-                    "UPDATE events
-                     SET text_content = NULL, text_segmented = NULL, payload_json = '{}', recalled_at = ?1
-                     WHERE scope = ?2 AND event_type = 'worker_fold' AND reply_to_id = ?3",
-                    params![now_ts, scope_key, target_event_id],
+                    "DELETE FROM memory_embeddings WHERE scope = ?1 AND source_kind = 'event' AND source_key = ?2",
+                    params![scope_key, s.to_string()],
                 )?;
-                conn.execute(
-                    "UPDATE worker_tasks
-                     SET goal = '[REDACTED_BY_RECALL]',
-                         folded_result = '[REDACTED_BY_RECALL]',
-                         status = CASE WHEN status IN ('QUEUED', 'SCHEDULED', 'RUNNING') THEN 'CANCELLED' ELSE status END,
-                         finished_at = COALESCE(finished_at, ?1)
-                     WHERE scope = ?2 AND trigger_event_id = ?3",
-                    params![now_ts, scope_key, target_event_id],
-                )?;
+                redact_worker_folds_for_event(&conn, &scope_key, target_event_id, now_ts)?;
+                redact_worker_tasks_for_event(&conn, &scope_key, target_event_id, None, now_ts)?;
+                redact_reply_quotes_for_event(&conn, &scope_key, target_event_id, None)?;
                 conn.execute(
                     "DELETE FROM recall_tombstones WHERE scope = ?1 AND event_id = ?2",
                     params![scope_key, target_event_id],
                 )?;
                 Some(s)
             } else {
-                // Target message has not been committed to `events` yet (racing Recall ahead of Stage 0.1):
-                // persist a pre-insert tombstone checked atomically inside `append_inbound_event`!
+                // Target message has not been committed to `events` yet (pre-startup or racing Recall):
+                // persist a pre-insert tombstone AND immediately scrub authorized quote snapshots / worker tasks!
                 conn.execute(
                     "INSERT INTO recall_tombstones (scope, event_id, requester_id, requester_tier, recalled_at)
                      VALUES (?1, ?2, ?3, ?4, ?5)
@@ -900,26 +1459,27 @@ impl ScopedMemoryStore {
                         now_ts,
                     ],
                 )?;
-                if requester_effective_tier >= crate::core::types::TrustTier::Trusted {
-                    conn.execute(
-                        "UPDATE worker_tasks
-                         SET goal = '[REDACTED_BY_RECALL]',
-                             folded_result = '[REDACTED_BY_RECALL]',
-                             status = CASE WHEN status IN ('QUEUED', 'SCHEDULED', 'RUNNING') THEN 'CANCELLED' ELSE status END,
-                             finished_at = COALESCE(finished_at, ?1)
-                         WHERE scope = ?2 AND trigger_event_id = ?3",
-                        params![now_ts, scope_key, target_event_id],
-                    )?;
-                } else {
-                    conn.execute(
-                        "UPDATE worker_tasks
-                         SET goal = '[REDACTED_BY_RECALL]',
-                             folded_result = '[REDACTED_BY_RECALL]',
-                             status = CASE WHEN status IN ('QUEUED', 'SCHEDULED', 'RUNNING') THEN 'CANCELLED' ELSE status END,
-                             finished_at = COALESCE(finished_at, ?1)
-                         WHERE scope = ?2 AND trigger_event_id = ?3 AND requester_id = ?4",
-                        params![now_ts, scope_key, target_event_id, requester_actor_id],
-                    )?;
+                let requester_filter =
+                    if requester_effective_tier >= crate::core::types::TrustTier::Trusted {
+                        None
+                    } else {
+                        Some(requester_actor_id)
+                    };
+                redact_worker_tasks_for_event(
+                    &conn,
+                    &scope_key,
+                    target_event_id,
+                    requester_filter,
+                    now_ts,
+                )?;
+                redact_reply_quotes_for_event(
+                    &conn,
+                    &scope_key,
+                    target_event_id,
+                    requester_filter,
+                )?;
+                if requester_filter.is_none() {
+                    redact_worker_folds_for_event(&conn, &scope_key, target_event_id, now_ts)?;
                 }
                 None
             }
@@ -992,6 +1552,7 @@ impl ScopedMemoryStore {
                         now_ts,
                     )?;
                     tx.commit()?;
+                    self.wiki_dirty_notify.notify_one();
                 }
             }
         }
@@ -1074,6 +1635,7 @@ impl ScopedMemoryStore {
                         &tx, scope, fname, snap_seq, &sha, &content, author, now_ts,
                     )?;
                     tx.commit()?;
+                    self.wiki_dirty_notify.notify_one();
                     changed.push(fname.as_str().to_string());
                 }
             }
@@ -1190,6 +1752,7 @@ impl ScopedMemoryStore {
             written_shas.push((filename, new_sha));
         }
         tx.commit()?;
+        self.wiki_dirty_notify.notify_one();
         Ok(written_shas)
     }
 
@@ -1310,26 +1873,33 @@ impl ScopedMemoryStore {
                         ));
                     }
                     for seq in refs {
-                        let cited: Option<(String, String)> = conn
+                        let cited: Option<(String, String, String)> = conn
                             .query_row(
-                                "SELECT trust_tier, actor_id FROM events WHERE seq = ?1 AND scope = ?2 AND event_type = 'message' AND recalled_at IS NULL",
+                                "SELECT trust_tier, actor_id, payload_json FROM events WHERE seq = ?1 AND scope = ?2 AND event_type = 'message' AND recalled_at IS NULL",
                                 params![seq, active.to_key()],
-                                |r| Ok((r.get(0)?, r.get(1)?)),
+                                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                             )
                             .optional()?;
-                        // Subject-bound facts: on a people card only the person themselves can
-                        // establish a `[fact]`. What others say about them is at most a `claim`,
-                        // so gossip, teasing or a deliberate smear never hardens into fact.
-                        if filename == WikiFilename::People
-                            && let Some((_, author)) = cited.as_ref()
-                            && card_owner != Some(author.as_str())
-                        {
-                            return Err(MemoryError::PolicyViolation(format!(
-                                "ev:{seq} was written by `{author}`, not by the card's subject `{}`; a people-card [fact] must cite its subject's own message",
-                                card_owner.unwrap_or("<no card>")
-                            )));
+                        // Forwarded third-party content is ALWAYS untrusted external text and can NEVER
+                        // back a `[fact]` in ANY memory file (`INDEX.md`, `lore.md`, `timeline.md`, `people.md`).
+                        if let Some((_, author, payload_json)) = cited.as_ref() {
+                            if is_forwarded_payload(payload_json) {
+                                return Err(MemoryError::PolicyViolation(format!(
+                                    "ev:{seq} is a forwarded message; forwarded third-party content cannot back a [fact]"
+                                )));
+                            }
+                            // Subject-bound facts: on a people card only the person's OWN direct message
+                            // can establish a `[fact]`. Gossip or teasing is at most a `claim`.
+                            if filename == WikiFilename::People
+                                && card_owner != Some(author.as_str())
+                            {
+                                return Err(MemoryError::PolicyViolation(format!(
+                                    "ev:{seq} was written by `{author}`, not by the card's subject `{}`; a people-card [fact] must cite its subject's own message",
+                                    card_owner.unwrap_or("<no card>")
+                                )));
+                            }
                         }
-                        match cited.as_ref().map(|(tier, _)| tier.as_str()) {
+                        match cited.as_ref().map(|(tier, _, _)| tier.as_str()) {
                             Some("OWNER" | "TRUSTED" | "MEMBER") => {}
                             Some(other) => {
                                 return Err(MemoryError::PolicyViolation(format!(
@@ -1402,27 +1972,62 @@ impl ScopedMemoryStore {
         };
         let max_seq = as_of_seq.unwrap_or(i64::MAX);
         let mut stmt = conn.prepare(
-            "SELECT seq, ts, COALESCE(actor_name, actor_id), text_content
-             FROM events
-             WHERE scope = ?1 AND seq > ?2 AND seq <= ?3
-               AND salience >= 1.0 AND recalled_at IS NULL AND text_content IS NOT NULL
-               AND event_type = 'message'
-               AND trust_tier IN ('OWNER', 'TRUSTED', 'MEMBER')
-             ORDER BY seq DESC LIMIT 8",
+            "SELECT e.seq, e.ts, COALESCE(e.actor_name, e.actor_id), e.text_content, e.payload_json, e.reply_to_id,
+                    CASE WHEN e.reply_to_id IS NOT NULL AND (
+                        EXISTS(SELECT 1 FROM events r WHERE r.scope = e.scope AND r.event_id = e.reply_to_id AND r.recalled_at IS NOT NULL)
+                        OR EXISTS(SELECT 1 FROM recall_tombstones rt WHERE rt.scope = e.scope AND rt.event_id = e.reply_to_id)
+                    ) THEN 1 ELSE 0 END
+             FROM events e
+             WHERE e.scope = ?1 AND e.seq > ?2 AND e.seq <= ?3
+               AND e.salience >= 1.0 AND e.recalled_at IS NULL
+               AND (e.text_content IS NOT NULL OR (e.payload_json != '{}' AND e.payload_json != ''))
+               AND e.event_type = 'message'
+               AND e.trust_tier IN ('OWNER', 'TRUSTED', 'MEMBER')
+             ORDER BY e.seq DESC LIMIT 8",
         )?;
         let intraday_highlights = stmt
             .query_map(
                 params![active_scope.to_key(), last_dreamed_seq, max_seq],
                 |r| {
-                    Ok(IntradayHighlight {
-                        seq: r.get(0)?,
-                        ts: r.get(1)?,
-                        actor_name: r.get(2)?,
-                        text: r.get(3)?,
-                    })
+                    let seq: i64 = r.get(0)?;
+                    let ts: i64 = r.get(1)?;
+                    let actor_name: String = r.get(2)?;
+                    let text_opt: Option<String> = r.get(3)?;
+                    let payload_json: String = r.get(4)?;
+                    let reply_to_id: Option<String> = r.get(5)?;
+                    let reply_recalled: i64 = r.get(6)?;
+                    let (atts, mut rc, fc, _) = parse_rich_payload(&payload_json);
+                    if reply_recalled != 0
+                        && let Some(rid) = reply_to_id.as_deref()
+                    {
+                        rc = Some(ReplyContext {
+                            target_event_id: rid.to_string(),
+                            unavailable_or_recalled: true,
+                            ..Default::default()
+                        });
+                    }
+                    let rendered = if atts.is_empty() && rc.is_none() && fc.is_none() {
+                        text_opt
+                    } else {
+                        render_event_plain_summary(
+                            text_opt.as_deref(),
+                            &atts,
+                            rc.as_ref(),
+                            fc.as_ref(),
+                        )
+                    };
+                    Ok(rendered.map(|text| IntradayHighlight {
+                        seq,
+                        ts,
+                        actor_name,
+                        text,
+                    }))
                 },
             )?
-            .collect::<Result<Vec<_>, _>>()?;
+            .collect::<Result<Vec<_>, _>>()?
+            .into_iter()
+            .flatten()
+            .collect();
 
         Ok(InjectedMemoryContext {
             self_index,
@@ -1432,6 +2037,7 @@ impl ScopedMemoryStore {
         })
     }
 
+    /// Backward-compatible convenience entry point using default unfiltered FTS5 recall.
     pub fn recall(
         &self,
         active_scope: &ActiveScope,
@@ -1439,14 +2045,51 @@ impl ScopedMemoryStore {
         as_of_seq: Option<i64>,
         limit: usize,
     ) -> Result<RecallResult, MemoryError> {
+        let q = RecallQuery {
+            primary_text: query.to_string(),
+            ..Default::default()
+        };
+        self.recall_with_options(
+            active_scope,
+            &q,
+            &RecallFilter::default(),
+            None,
+            as_of_seq,
+            limit,
+        )
+    }
+
+    /// Production retrieval path supporting:
+    /// - Caller-aware deduplication (`RecallFilter`: `Zone4Prompt` vs `StandaloneTool`)
+    /// - Stopword-filtered, prioritized 24-term FTS5 queries with conditional context expansion
+    /// - Optional Stage B pure-Rust `i8` cosine scan + gated RRF + `section_prior` + event recency prior
+    /// - Strict `as_of_seq` historical isolation (NEVER reads live `memory_embeddings` on replays!)
+    pub fn recall_with_options(
+        &self,
+        active_scope: &ActiveScope,
+        query: &RecallQuery,
+        filter: &RecallFilter,
+        dense_query: Option<&DenseQueryVector>,
+        as_of_seq: Option<i64>,
+        limit: usize,
+    ) -> Result<RecallResult, MemoryError> {
+        if limit == 0 {
+            return Ok(RecallResult::default());
+        }
         if as_of_seq.is_none() {
             let _ = self.sync_disk_wiki(&MemoryScope::SelfPublic);
             let _ = self.sync_disk_wiki(&active_scope.as_memory_scope());
         }
 
-        let seg_query = self.segment_text(query);
-        let fts_expr = build_safe_fts_or_query(&seg_query);
-        if fts_expr.is_empty() {
+        let lexical_terms = self.extract_prioritized_query_terms(query);
+        let fts_expr = build_fts_or_expr_from_terms(&lexical_terms);
+        // On historical `as_of_seq` replays, live `memory_embeddings` MUST NEVER be read (prevents time-travel leakage!).
+        let effective_dense = if as_of_seq.is_some() {
+            None
+        } else {
+            dense_query
+        };
+        if fts_expr.is_empty() && effective_dense.is_none() {
             return Ok(RecallResult::default());
         }
 
@@ -1460,106 +2103,580 @@ impl ScopedMemoryStore {
         let max_seq = as_of_seq.unwrap_or(i64::MAX);
         let s0 = allowed.first().cloned().unwrap_or_default();
         let s1 = allowed.get(1).cloned().unwrap_or_else(|| s0.clone());
+        let ref_ts = query.reference_ts.unwrap_or_else(now_epoch_ms);
+
+        let excluded_people: HashSet<&str> = filter
+            .exclude_people_actor_ids
+            .iter()
+            .map(String::as_str)
+            .collect();
+
+        let wiki_allowed = |filename: &str, heading: &str| -> bool {
+            if filter.exclude_index_md && filename == "INDEX.md" {
+                return false;
+            }
+            if filename == "people.md" && !excluded_people.is_empty() {
+                let actor_key = heading
+                    .split(" > ")
+                    .next()
+                    .unwrap_or(heading)
+                    .trim()
+                    .trim_start_matches('@');
+                if excluded_people.contains(actor_key) {
+                    return false;
+                }
+            }
+            true
+        };
 
         let wiki_chunks = if let Some(seq_cap) = as_of_seq {
             // Historical point-in-time recall: read ONLY snapshots with `at_seq <= seq_cap` (zero time-travel leakage!)
-            let terms: Vec<String> = seg_query
-                .split_whitespace()
-                .map(|w| {
-                    w.chars()
-                        .filter(|c| c.is_alphanumeric() || *c == '_')
-                        .collect::<String>()
-                        .to_lowercase()
-                })
-                .filter(|w| !w.is_empty())
-                .take(10)
-                .collect();
-            let mut snap_stmt = conn.prepare(
-                "SELECT s.filename, b.content
-                 FROM wiki_snapshots s
-                 JOIN wiki_blobs b ON b.sha256 = s.sha256
-                 WHERE s.scope IN (?1, ?2)
-                   AND b.redacted_at IS NULL
-                   AND s.at_seq = (
-                       SELECT MAX(s2.at_seq)
-                       FROM wiki_snapshots s2
-                       WHERE s2.scope = s.scope AND s2.filename = s.filename AND s2.at_seq <= ?3
-                   )",
-            )?;
-            let snaps: Vec<(String, String)> = snap_stmt
-                .query_map(params![s0, s1, seq_cap], |r| Ok((r.get(0)?, r.get(1)?)))?
-                .collect::<Result<Vec<_>, _>>()?;
-            let mut scored: Vec<(usize, WikiChunkHit)> = Vec::new();
-            for (fname, content) in snaps {
-                for (heading, body) in split_markdown_chunks(&content) {
-                    let hay = format!("{heading} {body}").to_lowercase();
-                    let hits = terms.iter().filter(|t| hay.contains(t.as_str())).count();
-                    if hits > 0 {
-                        scored.push((
-                            hits,
-                            WikiChunkHit {
-                                filename: fname.clone(),
+            if lexical_terms.is_empty() {
+                Vec::new()
+            } else {
+                let mut snap_stmt = conn.prepare(
+                    "SELECT s.filename, b.content
+                     FROM wiki_snapshots s
+                     JOIN wiki_blobs b ON b.sha256 = s.sha256
+                     WHERE s.scope IN (?1, ?2)
+                       AND b.redacted_at IS NULL
+                       AND s.at_seq = (
+                           SELECT MAX(s2.at_seq)
+                           FROM wiki_snapshots s2
+                           WHERE s2.scope = s.scope AND s2.filename = s.filename AND s2.at_seq <= ?3
+                       )",
+                )?;
+                let snaps: Vec<(String, String)> = snap_stmt
+                    .query_map(params![s0, s1, seq_cap], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                let mut scored: Vec<(f64, WikiChunkHit)> = Vec::new();
+                for (fname, content) in snaps {
+                    let Some(wf) = WikiFilename::from_str_name(&fname) else {
+                        continue;
+                    };
+                    for chunk in split_markdown_chunks_for_file(wf, &content) {
+                        if !wiki_allowed(&fname, &chunk.heading) {
+                            continue;
+                        }
+                        let hay = format!("{} {}", chunk.heading, chunk.raw_excerpt).to_lowercase();
+                        let hits = lexical_terms
+                            .iter()
+                            .filter(|t| hay.contains(t.as_str()))
+                            .count();
+                        if hits > 0 {
+                            let score = (hits as f64) * chunk.section_prior;
+                            scored.push((
+                                score,
+                                WikiChunkHit {
+                                    filename: fname.clone(),
+                                    heading: chunk.heading,
+                                    excerpt: chunk.raw_excerpt,
+                                },
+                            ));
+                        }
+                    }
+                }
+                scored.sort_by(|a, b| b.0.total_cmp(&a.0));
+                scored.into_iter().take(limit).map(|(_, h)| h).collect()
+            }
+        } else {
+            struct WikiCandidate {
+                hit: WikiChunkHit,
+                section_prior: f64,
+                lex_rank: Option<usize>,
+                s_lex: f64,
+                sem_rank: Option<usize>,
+                s_sem: f64,
+            }
+
+            let mut by_key: HashMap<(String, String), WikiCandidate> = HashMap::new();
+
+            // 1. Lexical FTS5 channel (Top-15 after RecallFilter)
+            if !fts_expr.is_empty() {
+                let mut wiki_stmt = conn.prepare(
+                    "SELECT wc.scope, wc.filename, wc.heading, wc.raw_excerpt, wc.chunk_hash, wc.section_prior, bm25(wiki_chunks_fts)
+                     FROM wiki_chunks_fts fts
+                     JOIN wiki_chunks wc ON wc.chunk_id = fts.rowid
+                     WHERE wiki_chunks_fts MATCH ?1
+                       AND wc.scope IN (?2, ?3)
+                     ORDER BY bm25(wiki_chunks_fts)
+                     LIMIT 32",
+                )?;
+                let rows = wiki_stmt.query_map(params![fts_expr, s0, s1], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, f64>(5)?,
+                        r.get::<_, f64>(6)?,
+                    ))
+                })?;
+                let mut lex_rank = 0usize;
+                for row in rows {
+                    let (scope_k, filename, heading, excerpt, chunk_hash, section_prior, bm25_raw) =
+                        row?;
+                    if !wiki_allowed(&filename, &heading) {
+                        continue;
+                    }
+                    let dedup_key = (scope_k, chunk_hash);
+                    if by_key.contains_key(&dedup_key) {
+                        continue;
+                    }
+                    lex_rank += 1;
+                    let bm25_abs = bm25_raw.abs();
+                    let s_lex = bm25_abs / (bm25_abs + 4.0);
+                    by_key.insert(
+                        dedup_key,
+                        WikiCandidate {
+                            hit: WikiChunkHit {
+                                filename,
                                 heading,
-                                excerpt: body,
+                                excerpt,
                             },
-                        ));
+                            section_prior,
+                            lex_rank: Some(lex_rank),
+                            s_lex,
+                            sem_rank: None,
+                            s_sem: 0.0,
+                        },
+                    );
+                    if lex_rank >= 15 {
+                        break;
                     }
                 }
             }
-            scored.sort_by_key(|a| std::cmp::Reverse(a.0));
-            scored.into_iter().take(limit).map(|(_, h)| h).collect()
-        } else {
-            let mut wiki_stmt = conn.prepare(
-                "SELECT wc.filename, wc.heading, wc.raw_excerpt
-                 FROM wiki_chunks_fts fts
-                 JOIN wiki_chunks wc ON wc.chunk_id = fts.rowid
-                 WHERE wiki_chunks_fts MATCH ?1
-                   AND wc.scope IN (?2, ?3)
-                 ORDER BY bm25(wiki_chunks_fts)
-                 LIMIT ?4",
-            )?;
-            wiki_stmt
-                .query_map(params![fts_expr, s0, s1, limit as i64], |r| {
-                    Ok(WikiChunkHit {
-                        filename: r.get(0)?,
-                        heading: r.get(1)?,
-                        excerpt: r.get(2)?,
-                    })
-                })?
-                .collect::<Result<Vec<_>, _>>()?
+
+            // 2. Semantic i8 cosine channel (Stage B: gated by per-profile `min_cosine` BEFORE fusion!)
+            if let Some(dq) = effective_dense {
+                let mut sem_stmt = conn.prepare(
+                    "SELECT wc.scope, wc.filename, wc.heading, wc.raw_excerpt, wc.chunk_hash, wc.section_prior, me.vec_i8
+                     FROM memory_embeddings me
+                     JOIN wiki_chunks wc
+                       ON wc.scope = me.scope AND wc.chunk_hash = me.source_key
+                     WHERE me.source_kind = 'wiki'
+                       AND me.scope IN (?1, ?2)
+                       AND me.model_fingerprint = ?3",
+                )?;
+                let mut sem_hits: Vec<(f32, String, String, String, String, String, f64)> =
+                    Vec::new();
+                let mut seen_sem: HashSet<(String, String)> = HashSet::new();
+                let rows =
+                    sem_stmt.query_map(params![s0, s1, dq.model_fingerprint.as_str()], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, String>(3)?,
+                            r.get::<_, String>(4)?,
+                            r.get::<_, f64>(5)?,
+                            r.get::<_, Vec<u8>>(6)?,
+                        ))
+                    })?;
+                for row in rows {
+                    let (scope_k, filename, heading, excerpt, chunk_hash, section_prior, blob) =
+                        row?;
+                    if !wiki_allowed(&filename, &heading) {
+                        continue;
+                    }
+                    let key = (scope_k.clone(), chunk_hash.clone());
+                    if !seen_sem.insert(key) {
+                        continue;
+                    }
+                    if let Some(cos) = cosine_i8_unit(&blob, &dq.vector)
+                        && cos >= dq.min_cosine
+                    {
+                        sem_hits.push((
+                            cos,
+                            scope_k,
+                            filename,
+                            heading,
+                            excerpt,
+                            chunk_hash,
+                            section_prior,
+                        ));
+                    }
+                }
+                sem_hits.sort_by(|a, b| b.0.total_cmp(&a.0));
+                let denom = (1.0 - dq.min_cosine).max(1e-6);
+                for (idx, (cos, scope_k, filename, heading, excerpt, chunk_hash, section_prior)) in
+                    sem_hits.into_iter().take(15).enumerate()
+                {
+                    let sem_rank = idx + 1;
+                    let s_sem = (((cos - dq.min_cosine) / denom).clamp(0.0, 1.0)) as f64;
+                    let dedup_key = (scope_k, chunk_hash);
+                    by_key
+                        .entry(dedup_key)
+                        .and_modify(|cand| {
+                            cand.sem_rank = Some(sem_rank);
+                            cand.s_sem = s_sem;
+                        })
+                        .or_insert(WikiCandidate {
+                            hit: WikiChunkHit {
+                                filename,
+                                heading,
+                                excerpt,
+                            },
+                            section_prior,
+                            lex_rank: None,
+                            s_lex: 0.0,
+                            sem_rank: Some(sem_rank),
+                            s_sem,
+                        });
+                }
+            }
+
+            // 3. Gated RRF + score multiplier + structural prior
+            let mut ranked: Vec<(f64, WikiChunkHit)> = by_key
+                .into_values()
+                .map(|c| {
+                    let r_lex = c.lex_rank.map(|r| 1.0 / (60.0 + r as f64)).unwrap_or(0.0);
+                    let r_sem = c.sem_rank.map(|r| 1.0 / (60.0 + r as f64)).unwrap_or(0.0);
+                    let score =
+                        (r_lex + r_sem) * (1.0 + 0.5 * c.s_lex.max(c.s_sem)) * c.section_prior;
+                    (score, c.hit)
+                })
+                .collect();
+            ranked.sort_by(|a, b| b.0.total_cmp(&a.0));
+            ranked.into_iter().take(limit).map(|(_, h)| h).collect()
         };
 
-        let mut ev_stmt = conn.prepare(
-            "SELECT e.seq, e.event_id, e.ts, COALESCE(e.actor_name, e.actor_id), e.text_content
-             FROM events_fts fts
-             JOIN events e ON e.seq = fts.rowid
-             WHERE events_fts MATCH ?1
-               AND e.scope = ?2
-               AND e.seq <= ?3
-               AND e.recalled_at IS NULL
-               AND e.text_content IS NOT NULL
-             ORDER BY bm25(events_fts)
-             LIMIT ?4",
-        )?;
-        let transcript_excerpts = ev_stmt
-            .query_map(
-                params![fts_expr, active_scope.to_key(), max_seq, limit as i64],
-                |r| {
-                    Ok(TranscriptHit {
-                        seq: r.get(0)?,
-                        event_id: r.get(1)?,
-                        ts: r.get(2)?,
-                        actor_name: r.get(3)?,
-                        text: r.get(4)?,
-                    })
-                },
-            )?
-            .collect::<Result<Vec<_>, _>>()?;
+        let excluded_seqs: HashSet<i64> = filter.exclude_event_seqs.iter().copied().collect();
+        let excluded_event_ids: HashSet<&str> = filter
+            .exclude_event_ids
+            .iter()
+            .map(String::as_str)
+            .collect();
+
+        let transcript_excerpts = if fts_expr.is_empty() {
+            Vec::new()
+        } else {
+            let mut ev_stmt = conn.prepare(
+                "SELECT e.seq, e.event_id, e.ts, COALESCE(e.actor_name, e.actor_id), e.text_content, e.payload_json, e.reply_to_id,
+                        CASE WHEN e.reply_to_id IS NOT NULL AND (
+                            EXISTS(SELECT 1 FROM events r WHERE r.scope = e.scope AND r.event_id = e.reply_to_id AND r.recalled_at IS NOT NULL)
+                            OR EXISTS(SELECT 1 FROM recall_tombstones rt WHERE rt.scope = e.scope AND rt.event_id = e.reply_to_id)
+                        ) THEN 1 ELSE 0 END,
+                        bm25(events_fts)
+                 FROM events_fts fts
+                 JOIN events e ON e.seq = fts.rowid
+                 WHERE events_fts MATCH ?1
+                   AND e.scope = ?2
+                   AND e.seq <= ?3
+                   AND e.recalled_at IS NULL
+                   AND (e.text_content IS NOT NULL OR (e.event_type = 'message' AND e.payload_json != '{}' AND e.payload_json != ''))
+                 ORDER BY bm25(events_fts)
+                 LIMIT 32",
+            )?;
+            let mut scored_events: Vec<(f64, TranscriptHit)> = Vec::new();
+            let mut rank = 0usize;
+            let rows =
+                ev_stmt.query_map(params![fts_expr, active_scope.to_key(), max_seq], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, i64>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, Option<String>>(4)?,
+                        r.get::<_, String>(5)?,
+                        r.get::<_, Option<String>>(6)?,
+                        r.get::<_, i64>(7)?,
+                        r.get::<_, f64>(8)?,
+                    ))
+                })?;
+            for row in rows {
+                let (
+                    seq,
+                    event_id,
+                    ts,
+                    actor_name,
+                    text_opt,
+                    payload_json,
+                    reply_to_id,
+                    reply_recalled,
+                    bm25_raw,
+                ) = row?;
+                if filter
+                    .exclude_events_from_seq
+                    .is_some_and(|start| seq >= start)
+                    || excluded_seqs.contains(&seq)
+                    || excluded_event_ids.contains(event_id.as_str())
+                {
+                    continue;
+                }
+                let (atts, mut rc, fc, _) = parse_rich_payload(&payload_json);
+                if reply_recalled != 0
+                    && let Some(rid) = reply_to_id.as_deref()
+                {
+                    rc = Some(ReplyContext {
+                        target_event_id: rid.to_string(),
+                        unavailable_or_recalled: true,
+                        ..Default::default()
+                    });
+                }
+                let rendered = if atts.is_empty() && rc.is_none() && fc.is_none() {
+                    text_opt
+                } else {
+                    render_event_plain_summary(text_opt.as_deref(), &atts, rc.as_ref(), fc.as_ref())
+                };
+                let Some(text) = rendered else {
+                    continue;
+                };
+                rank += 1;
+                let bm25_abs = bm25_raw.abs();
+                let s_lex = bm25_abs / (bm25_abs + 4.0);
+                let age_days = ((ref_ts.saturating_sub(ts)).max(0) as f64) / 86_400_000.0;
+                let recency_prior = (0.85 + 0.15 * (-age_days / 14.0).exp()).clamp(0.85, 1.0);
+                let score = (1.0 / (60.0 + rank as f64)) * (1.0 + 0.5 * s_lex) * recency_prior;
+                scored_events.push((
+                    score,
+                    TranscriptHit {
+                        seq,
+                        event_id,
+                        ts,
+                        actor_name,
+                        text,
+                    },
+                ));
+                if rank >= 15 {
+                    break;
+                }
+            }
+            scored_events.sort_by(|a, b| b.0.total_cmp(&a.0));
+            scored_events
+                .into_iter()
+                .take(limit)
+                .map(|(_, h)| h)
+                .collect()
+        };
 
         Ok(RecallResult {
             wiki_chunks,
             transcript_excerpts,
         })
+    }
+
+    fn extract_prioritized_query_terms(&self, query: &RecallQuery) -> Vec<String> {
+        let primary_clean = strip_mentions_for_query(&query.primary_text);
+        let primary_seg = self.segment_text(&primary_clean);
+        let speaker_seg = if query.speaker_names.is_empty() {
+            String::new()
+        } else {
+            self.segment_text(&query.speaker_names.join(" "))
+        };
+        let context_seg =
+            if !query.recent_context.is_empty() && should_expand_context(&query.primary_text) {
+                self.segment_text(&query.recent_context.join(" "))
+            } else {
+                String::new()
+            };
+        build_prioritized_query_terms(&primary_seg, &speaker_seg, &context_seg)
+    }
+
+    /// Computes the exact starting `seq` of the active Zone 3 transcript window so `Zone4Prompt`
+    /// recall excludes all events already visible in Zone 3 (preventing Stage 0.1→0.3 self-recall echo).
+    pub fn zone3_window_start_seq(
+        &self,
+        active_scope: &ActiveScope,
+        step_cap: usize,
+        as_of_seq: Option<i64>,
+    ) -> Result<Option<i64>, MemoryError> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let max_seq = as_of_seq.unwrap_or(i64::MAX);
+        let cap = step_cap.max(1);
+        let anchor_seq: i64 = conn
+            .query_row(
+                "SELECT COALESCE(MAX(seq), 0) FROM events
+                 WHERE scope = ?1 AND seq <= ?2 AND event_type = 'compaction'",
+                params![active_scope.to_key(), max_seq],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        let total: usize = conn
+            .query_row(
+                "SELECT COUNT(*) FROM events
+                 WHERE scope = ?1 AND seq >= ?2 AND seq <= ?3 AND recalled_at IS NULL
+                   AND event_type IN ('message', 'bot_reply', 'compaction', 'worker_fold')
+                   AND (text_content IS NOT NULL OR (event_type = 'message' AND payload_json != '{}' AND payload_json != ''))",
+                params![active_scope.to_key(), anchor_seq, max_seq],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap_or(0)
+            .max(0) as usize;
+        if total == 0 {
+            return Ok(None);
+        }
+        let step = ((cap * 2) / 3).max(1);
+        let offset = if total > cap {
+            ((total - cap - 1) / step + 1) * step
+        } else {
+            0
+        };
+        let start_seq: Option<i64> = conn
+            .query_row(
+                "SELECT seq FROM events
+                 WHERE scope = ?1 AND seq >= ?2 AND seq <= ?3 AND recalled_at IS NULL
+                   AND event_type IN ('message', 'bot_reply', 'compaction', 'worker_fold')
+                   AND (text_content IS NOT NULL OR (event_type = 'message' AND payload_json != '{}' AND payload_json != ''))
+                 ORDER BY seq ASC LIMIT 1 OFFSET ?4",
+                params![active_scope.to_key(), anchor_seq, max_seq, offset as i64],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(start_seq)
+    }
+
+    /// Loads up to `limit` compact prior turns strictly BEFORE `before_seq_exclusive` (bounded by
+    /// `as_of_seq`), used for conditional context expansion on short or anaphoric recall queries.
+    pub fn load_recent_context_snippets(
+        &self,
+        active_scope: &ActiveScope,
+        before_seq_exclusive: Option<i64>,
+        as_of_seq: Option<i64>,
+        limit: usize,
+    ) -> Result<Vec<String>, MemoryError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let upper = match (before_seq_exclusive, as_of_seq) {
+            (Some(b), Some(a)) => b.saturating_sub(1).min(a),
+            (Some(b), None) => b.saturating_sub(1),
+            (None, Some(a)) => a,
+            (None, None) => i64::MAX,
+        };
+        if upper <= 0 {
+            return Ok(Vec::new());
+        }
+        let mut stmt = conn.prepare(
+            "SELECT COALESCE(actor_name, actor_id), text_content
+             FROM events
+             WHERE scope = ?1 AND seq <= ?2 AND recalled_at IS NULL
+               AND event_type IN ('message', 'bot_reply')
+               AND text_content IS NOT NULL AND TRIM(text_content) != ''
+             ORDER BY seq DESC
+             LIMIT ?3",
+        )?;
+        let mut rows: Vec<String> = stmt
+            .query_map(params![active_scope.to_key(), upper, limit as i64], |r| {
+                let actor: String = r.get(0)?;
+                let text: String = r.get(1)?;
+                let compact: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+                let clipped: String = compact.chars().take(60).collect();
+                Ok(format!("{actor}: {clipped}"))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        rows.reverse();
+        Ok(rows)
+    }
+
+    /// Lists up to `limit` unembedded `wiki_chunks` for the given `model_fingerprint` under a short read lock.
+    pub fn list_unembedded_wiki_chunks(
+        &self,
+        model_fingerprint: &str,
+        limit: usize,
+    ) -> Result<Vec<PendingWikiEmbed>, MemoryError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt = conn.prepare(
+            "SELECT wc.scope, wc.filename, wc.heading, wc.raw_excerpt, wc.chunk_hash
+             FROM wiki_chunks wc
+             WHERE wc.chunk_hash != ''
+               AND NOT EXISTS (
+                   SELECT 1 FROM memory_embeddings me
+                   WHERE me.scope = wc.scope
+                     AND me.source_kind = 'wiki'
+                     AND me.source_key = wc.chunk_hash
+                     AND me.model_fingerprint = ?1
+               )
+             GROUP BY wc.scope, wc.chunk_hash
+             ORDER BY wc.chunk_id ASC
+             LIMIT ?2",
+        )?;
+        let rows = stmt
+            .query_map(params![model_fingerprint, limit as i64], |r| {
+                let scope: String = r.get(0)?;
+                let filename: String = r.get(1)?;
+                let heading: String = r.get(2)?;
+                let raw_excerpt: String = r.get(3)?;
+                let chunk_hash: String = r.get(4)?;
+                let embed_text = format_wiki_embed_text(&heading, &raw_excerpt);
+                Ok(PendingWikiEmbed {
+                    scope,
+                    filename,
+                    heading,
+                    chunk_hash,
+                    embed_text,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Commits quantized `i8` wiki vectors using a CAS existence guard (`WHERE EXISTS` in `wiki_chunks`)
+    /// so an in-flight `Recall` / `Edit` / `Dreaming` deletion can NEVER be resurrected.
+    pub fn upsert_wiki_embeddings_cas(
+        &self,
+        model_fingerprint: &str,
+        items: &[(String, String, Vec<u8>)],
+        now_ts: i64,
+    ) -> Result<usize, MemoryError> {
+        if items.is_empty() {
+            return Ok(0);
+        }
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = conn.transaction()?;
+        let mut inserted = 0usize;
+        for (scope_key, chunk_hash, vec_i8) in items {
+            let dims = vec_i8.len();
+            if !(64..=1536).contains(&dims) {
+                continue;
+            }
+            let changed = tx.execute(
+                "INSERT OR REPLACE INTO memory_embeddings
+                   (scope, source_kind, source_key, source_sha256, model_fingerprint, dims, vec_i8, updated_at)
+                 SELECT ?1, 'wiki', ?2, ?2, ?3, ?4, ?5, ?6
+                 WHERE EXISTS (
+                   SELECT 1 FROM wiki_chunks wc WHERE wc.scope = ?1 AND wc.chunk_hash = ?2
+                 )",
+                params![scope_key, chunk_hash, model_fingerprint, dims as i64, vec_i8, now_ts],
+            )?;
+            inserted += changed;
+        }
+        tx.commit()?;
+        Ok(inserted)
+    }
+
+    /// Removes derived vectors belonging to outdated embedding models or dimensions.
+    pub fn prune_stale_model_embeddings(
+        &self,
+        current_fingerprint: &str,
+    ) -> Result<usize, MemoryError> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let deleted = conn.execute(
+            "DELETE FROM memory_embeddings WHERE model_fingerprint != ?1",
+            params![current_fingerprint],
+        )?;
+        Ok(deleted)
+    }
+
+    /// Counts live wiki vector rows stored for `scope` and `model_fingerprint`.
+    pub fn count_wiki_embeddings(
+        &self,
+        scope: &MemoryScope,
+        model_fingerprint: &str,
+    ) -> Result<usize, MemoryError> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM memory_embeddings
+             WHERE scope = ?1 AND source_kind = 'wiki' AND model_fingerprint = ?2",
+            params![scope.to_key(), model_fingerprint],
+            |r| r.get(0),
+        )?;
+        Ok(count.max(0) as usize)
     }
 
     /// Chunked Step-Compaction Zone 3 loader (fixes Prefix KV-Cache invalidation, >60-msg blindness, & Anthropic 400):
@@ -1592,7 +2709,7 @@ impl ScopedMemoryStore {
                 "SELECT COUNT(*) FROM events
                  WHERE scope = ?1 AND seq >= ?2 AND seq <= ?3 AND recalled_at IS NULL
                    AND event_type IN ('message', 'bot_reply', 'compaction', 'worker_fold')
-                   AND text_content IS NOT NULL",
+                   AND (text_content IS NOT NULL OR (event_type = 'message' AND payload_json != '{}' AND payload_json != ''))",
                 params![active_scope.to_key(), anchor_seq, max_seq],
                 |r| r.get::<_, i64>(0),
             )
@@ -1609,12 +2726,16 @@ impl ScopedMemoryStore {
         };
 
         let mut stmt = conn.prepare(
-            "SELECT event_type, COALESCE(actor_name, actor_id), actor_id, trust_tier, event_id, platform, text_content
-             FROM events
-             WHERE scope = ?1 AND seq >= ?2 AND seq <= ?3 AND recalled_at IS NULL
-               AND event_type IN ('message', 'bot_reply', 'compaction', 'worker_fold')
-               AND text_content IS NOT NULL
-             ORDER BY seq ASC LIMIT ?4 OFFSET ?5",
+            "SELECT e.event_type, COALESCE(e.actor_name, e.actor_id), e.actor_id, e.trust_tier, e.event_id, e.platform, e.reply_to_id, e.text_content, e.payload_json,
+                    CASE WHEN e.reply_to_id IS NOT NULL AND (
+                        EXISTS(SELECT 1 FROM events r WHERE r.scope = e.scope AND r.event_id = e.reply_to_id AND r.recalled_at IS NOT NULL)
+                        OR EXISTS(SELECT 1 FROM recall_tombstones rt WHERE rt.scope = e.scope AND rt.event_id = e.reply_to_id)
+                    ) THEN 1 ELSE 0 END
+             FROM events e
+             WHERE e.scope = ?1 AND e.seq >= ?2 AND e.seq <= ?3 AND e.recalled_at IS NULL
+               AND e.event_type IN ('message', 'bot_reply', 'compaction', 'worker_fold')
+               AND (e.text_content IS NOT NULL OR (e.event_type = 'message' AND e.payload_json != '{}' AND e.payload_json != ''))
+             ORDER BY e.seq ASC LIMIT ?4 OFFSET ?5",
         )?;
 
         let raw_turns: Vec<ChatTurn> = stmt
@@ -1633,39 +2754,61 @@ impl ScopedMemoryStore {
                     let tier: String = r.get(3)?;
                     let event_id: String = r.get(4)?;
                     let platform: String = r.get(5)?;
-                    let text: String = r.get(6)?;
+                    let reply_to_id: Option<String> = r.get(6)?;
+                    let text: Option<String> = r.get(7)?;
+                    let payload_json: String = r.get(8)?;
+                    let reply_recalled: i64 = r.get(9)?;
                     if ev_type == "bot_reply" {
-                        Ok(ChatTurn {
+                        Ok(text.map(|t| ChatTurn {
                             role: "assistant".to_string(),
-                            content: text,
-                        })
+                            content: t,
+                        }))
                     } else if ev_type == "compaction" || ev_type == "worker_fold" {
-                        Ok(ChatTurn {
+                        Ok(text.map(|t| ChatTurn {
                             role: "user".to_string(),
-                            content: format!("<{ev_type}>{}</{ev_type}>", escape_xml_text(&text)),
-                        })
+                            content: format!("<{ev_type}>{}</{ev_type}>", escape_xml_text(&t)),
+                        }))
                     } else {
-                        let clean_name: String = actor_name
-                            .chars()
-                            .filter(|c| !matches!(c, '\r' | '\n'))
-                            .take(32)
-                            .collect();
-                        Ok(ChatTurn {
+                        let (attachments, mut reply_context, forward_context, _) =
+                            parse_rich_payload(&payload_json);
+                        if reply_recalled != 0
+                            && let Some(rid) = reply_to_id.as_deref()
+                        {
+                            reply_context = Some(ReplyContext {
+                                target_event_id: rid.to_string(),
+                                unavailable_or_recalled: true,
+                                ..Default::default()
+                            });
+                        }
+                        if text.is_none()
+                            && attachments.is_empty()
+                            && reply_context.is_none()
+                            && forward_context.is_none()
+                        {
+                            return Ok(None);
+                        }
+                        Ok(Some(ChatTurn {
                             role: "user".to_string(),
-                            content: format!(
-                                "<msg id=\"{}\" uid=\"{}:{}\" tier=\"{}\" name=\"{}\">{}</msg>",
-                                escape_xml_text(&event_id),
-                                escape_xml_text(&platform),
-                                escape_xml_text(&actor_id),
-                                escape_xml_text(&tier),
-                                escape_xml_text(&clean_name),
-                                escape_xml_text(&text),
+                            content: render_rich_msg_xml(
+                                &event_id,
+                                &platform,
+                                &actor_id,
+                                &tier,
+                                &actor_name,
+                                reply_to_id.as_deref(),
+                                text.as_deref(),
+                                &attachments,
+                                reply_context.as_ref(),
+                                forward_context.as_ref(),
                             ),
-                        })
+                        }))
                     }
                 },
             )?
-            .collect::<Result<Vec<_>, _>>()?;
+            .collect::<Result<Vec<_>, _>>()?
+            .into_iter()
+            .flatten()
+            .collect();
 
         // Merge consecutive turns of the same role (required by Anthropic Messages API & keeps group bursts clean)
         let mut merged: Vec<ChatTurn> = Vec::with_capacity(raw_turns.len());
@@ -1871,8 +3014,13 @@ impl ScopedMemoryStore {
         }
 
         let mut msg_stmt = conn.prepare(
-            "SELECT COALESCE(actor_name, actor_id), text_content FROM events
-             WHERE scope = ?1 AND event_id = ?2 AND recalled_at IS NULL AND text_content IS NOT NULL",
+            "SELECT COALESCE(e.actor_name, e.actor_id), e.text_content, e.payload_json, e.reply_to_id,
+                    CASE WHEN e.reply_to_id IS NOT NULL AND (
+                        EXISTS(SELECT 1 FROM events r WHERE r.scope = e.scope AND r.event_id = e.reply_to_id AND r.recalled_at IS NOT NULL)
+                        OR EXISTS(SELECT 1 FROM recall_tombstones rt WHERE rt.scope = e.scope AND rt.event_id = e.reply_to_id)
+                    ) THEN 1 ELSE 0 END
+             FROM events e
+             WHERE e.scope = ?1 AND e.event_id = ?2 AND e.recalled_at IS NULL",
         )?;
         let mut out = Vec::with_capacity(picked.len());
         for (decision_id, ts, scope_key, model_action, final_action, model_prob, ids_json) in picked
@@ -1880,11 +3028,42 @@ impl ScopedMemoryStore {
             let event_ids: Vec<String> = serde_json::from_str(&ids_json).unwrap_or_default();
             let mut messages = Vec::new();
             for event_id in &event_ids {
-                if let Some((speaker, text)) = msg_stmt
-                    .query_row(params![scope_key, event_id], |r| Ok((r.get(0)?, r.get(1)?)))
-                    .optional()?
+                if let Some((speaker, text_opt, payload_json, reply_to_id, reply_recalled)) =
+                    msg_stmt
+                        .query_row(params![scope_key, event_id], |r| {
+                            Ok((
+                                r.get::<_, String>(0)?,
+                                r.get::<_, Option<String>>(1)?,
+                                r.get::<_, String>(2)?,
+                                r.get::<_, Option<String>>(3)?,
+                                r.get::<_, i64>(4)?,
+                            ))
+                        })
+                        .optional()?
                 {
-                    messages.push(GateSampleMessage { speaker, text });
+                    let (atts, mut rc, fc, _) = parse_rich_payload(&payload_json);
+                    if reply_recalled != 0
+                        && let Some(rid) = reply_to_id.as_deref()
+                    {
+                        rc = Some(ReplyContext {
+                            target_event_id: rid.to_string(),
+                            unavailable_or_recalled: true,
+                            ..Default::default()
+                        });
+                    }
+                    let rendered = if atts.is_empty() && rc.is_none() && fc.is_none() {
+                        text_opt
+                    } else {
+                        render_event_plain_summary(
+                            text_opt.as_deref(),
+                            &atts,
+                            rc.as_ref(),
+                            fc.as_ref(),
+                        )
+                    };
+                    if let Some(text) = rendered {
+                        messages.push(GateSampleMessage { speaker, text });
+                    }
                 }
             }
             // Nothing left to judge once every message in the frame has been recalled.
@@ -1925,8 +3104,8 @@ impl ScopedMemoryStore {
         Ok(changed > 0)
     }
 
-    /// Whether every `ev:<seq>` cited by `line` is an unrecalled message in `scope` written by
-    /// `actor_id` — the condition for a people-card `[fact]` about that actor.
+    /// Whether every `ev:<seq>` cited by `line` is an unrecalled, direct (non-forwarded) message in
+    /// `scope` written by `actor_id` — the condition for a people-card `[fact]` about that actor.
     pub fn line_cites_only_actor(
         &self,
         scope: &ActiveScope,
@@ -1939,15 +3118,47 @@ impl ScopedMemoryStore {
         }
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         for seq in refs {
-            let author: Option<String> = conn
+            let row: Option<(String, String)> = conn
                 .query_row(
-                    "SELECT actor_id FROM events WHERE seq = ?1 AND scope = ?2 AND event_type = 'message' AND recalled_at IS NULL",
+                    "SELECT actor_id, payload_json FROM events WHERE seq = ?1 AND scope = ?2 AND event_type = 'message' AND recalled_at IS NULL",
                     params![seq, scope.to_key()],
-                    |r| r.get(0),
+                    |r| Ok((r.get(0)?, r.get(1)?)),
                 )
                 .optional()?;
-            if author.as_deref() != Some(actor_id) {
-                return Ok(false);
+            match row {
+                Some((author, payload_json))
+                    if author == actor_id && !is_forwarded_payload(&payload_json) => {}
+                _ => return Ok(false),
+            }
+        }
+        Ok(true)
+    }
+
+    /// Whether every `ev:<seq>` cited by `line` is an unrecalled, direct (non-forwarded) message in
+    /// `scope` from `trust_tier >= MEMBER` — the universal requirement for `[fact]` in ANY memory file.
+    pub fn line_cites_only_direct_trusted_messages(
+        &self,
+        scope: &ActiveScope,
+        line: &str,
+    ) -> Result<bool, MemoryError> {
+        let refs = extract_ev_refs(line);
+        if refs.is_empty() {
+            return Ok(false);
+        }
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        for seq in refs {
+            let row: Option<(String, String)> = conn
+                .query_row(
+                    "SELECT trust_tier, payload_json FROM events WHERE seq = ?1 AND scope = ?2 AND event_type = 'message' AND recalled_at IS NULL",
+                    params![seq, scope.to_key()],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            match row {
+                Some((tier, payload_json))
+                    if matches!(tier.as_str(), "OWNER" | "TRUSTED" | "MEMBER")
+                        && !is_forwarded_payload(&payload_json) => {}
+                _ => return Ok(false),
             }
         }
         Ok(true)
@@ -2160,51 +3371,84 @@ impl ScopedMemoryStore {
         let cursor_watermark = *anchors.last().unwrap_or(&after_seq);
 
         let mut prev_stmt = conn.prepare(
-            "SELECT seq, actor_id, COALESCE(actor_name, actor_id), trust_tier, salience, text_content
-             FROM events
-             WHERE scope = ?1 AND seq <= ?2 AND event_type = 'message'
-               AND recalled_at IS NULL AND text_content IS NOT NULL
-             ORDER BY seq DESC LIMIT 4",
+            "SELECT e.seq, e.actor_id, COALESCE(e.actor_name, e.actor_id), e.trust_tier, e.salience, e.text_content, e.payload_json, e.reply_to_id,
+                    CASE WHEN e.reply_to_id IS NOT NULL AND (
+                        EXISTS(SELECT 1 FROM events r WHERE r.scope = e.scope AND r.event_id = e.reply_to_id AND r.recalled_at IS NOT NULL)
+                        OR EXISTS(SELECT 1 FROM recall_tombstones rt WHERE rt.scope = e.scope AND rt.event_id = e.reply_to_id)
+                    ) THEN 1 ELSE 0 END
+             FROM events e
+             WHERE e.scope = ?1 AND e.seq <= ?2 AND e.event_type = 'message'
+               AND e.recalled_at IS NULL
+               AND (e.text_content IS NOT NULL OR (e.payload_json != '{}' AND e.payload_json != ''))
+             ORDER BY e.seq DESC LIMIT 4",
         )?;
         let mut next_stmt = conn.prepare(
-            "SELECT seq, actor_id, COALESCE(actor_name, actor_id), trust_tier, salience, text_content
-             FROM events
-             WHERE scope = ?1 AND seq > ?2 AND event_type = 'message'
-               AND recalled_at IS NULL AND text_content IS NOT NULL
-             ORDER BY seq ASC LIMIT 5",
+            "SELECT e.seq, e.actor_id, COALESCE(e.actor_name, e.actor_id), e.trust_tier, e.salience, e.text_content, e.payload_json, e.reply_to_id,
+                    CASE WHEN e.reply_to_id IS NOT NULL AND (
+                        EXISTS(SELECT 1 FROM events r WHERE r.scope = e.scope AND r.event_id = e.reply_to_id AND r.recalled_at IS NOT NULL)
+                        OR EXISTS(SELECT 1 FROM recall_tombstones rt WHERE rt.scope = e.scope AND rt.event_id = e.reply_to_id)
+                    ) THEN 1 ELSE 0 END
+             FROM events e
+             WHERE e.scope = ?1 AND e.seq > ?2 AND e.event_type = 'message'
+               AND e.recalled_at IS NULL
+               AND (e.text_content IS NOT NULL OR (e.payload_json != '{}' AND e.payload_json != ''))
+             ORDER BY e.seq ASC LIMIT 5",
         )?;
+
+        let row_to_dream_ev =
+            |r: &rusqlite::Row<'_>| -> Result<Option<SampledDreamEvent>, rusqlite::Error> {
+                let seq: i64 = r.get(0)?;
+                let actor_id: String = r.get(1)?;
+                let actor_name: String = r.get(2)?;
+                let trust_tier: String = r.get(3)?;
+                let salience: f64 = r.get(4)?;
+                let text_content: Option<String> = r.get(5)?;
+                let payload_json: String = r.get(6)?;
+                let reply_to_id: Option<String> = r.get(7)?;
+                let reply_recalled: i64 = r.get(8)?;
+                let (atts, mut rc, fc, _) = parse_rich_payload(&payload_json);
+                if reply_recalled != 0
+                    && let Some(rid) = reply_to_id.as_deref()
+                {
+                    rc = Some(ReplyContext {
+                        target_event_id: rid.to_string(),
+                        unavailable_or_recalled: true,
+                        ..Default::default()
+                    });
+                }
+                let rendered = if atts.is_empty() && rc.is_none() && fc.is_none() {
+                    text_content
+                } else {
+                    render_event_plain_summary(
+                        text_content.as_deref(),
+                        &atts,
+                        rc.as_ref(),
+                        fc.as_ref(),
+                    )
+                };
+                Ok(rendered.map(|text| SampledDreamEvent {
+                    seq,
+                    actor_id,
+                    actor_name,
+                    trust_tier,
+                    salience,
+                    text,
+                }))
+            };
 
         let mut dedup: std::collections::BTreeMap<i64, SampledDreamEvent> =
             std::collections::BTreeMap::new();
         for anchor_seq in &anchors {
             let prev_rows = prev_stmt
-                .query_map(params![scope_key, anchor_seq], |r| {
-                    Ok(SampledDreamEvent {
-                        seq: r.get(0)?,
-                        actor_id: r.get(1)?,
-                        actor_name: r.get(2)?,
-                        trust_tier: r.get(3)?,
-                        salience: r.get(4)?,
-                        text: r.get(5)?,
-                    })
-                })?
+                .query_map(params![scope_key, anchor_seq], row_to_dream_ev)?
                 .collect::<Result<Vec<_>, _>>()?;
-            for ev in prev_rows {
+            for ev in prev_rows.into_iter().flatten() {
                 dedup.insert(ev.seq, ev);
             }
             let next_rows = next_stmt
-                .query_map(params![scope_key, anchor_seq], |r| {
-                    Ok(SampledDreamEvent {
-                        seq: r.get(0)?,
-                        actor_id: r.get(1)?,
-                        actor_name: r.get(2)?,
-                        trust_tier: r.get(3)?,
-                        salience: r.get(4)?,
-                        text: r.get(5)?,
-                    })
-                })?
+                .query_map(params![scope_key, anchor_seq], row_to_dream_ev)?
                 .collect::<Result<Vec<_>, _>>()?;
-            for ev in next_rows {
+            for ev in next_rows.into_iter().flatten() {
                 dedup.insert(ev.seq, ev);
             }
         }
@@ -2322,27 +3566,68 @@ impl ScopedMemoryStore {
         run_at: Option<i64>,
         created_at: i64,
     ) -> Result<(), MemoryError> {
+        let sources = vec![trigger_event_id.to_string()];
+        self.insert_worker_task_with_sources(
+            task_id,
+            scope,
+            channel_id,
+            trigger_event_id,
+            &sources,
+            requester_id,
+            effective_tier,
+            goal,
+            skills_loaded_json,
+            status,
+            run_at,
+            created_at,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn insert_worker_task_with_sources(
+        &self,
+        task_id: &str,
+        scope: &ActiveScope,
+        channel_id: &str,
+        trigger_event_id: &str,
+        source_event_ids: &[String],
+        requester_id: &str,
+        effective_tier: crate::core::types::TrustTier,
+        goal: &str,
+        skills_loaded_json: &str,
+        status: &str,
+        run_at: Option<i64>,
+        created_at: i64,
+    ) -> Result<(), MemoryError> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        let is_recalled: Option<Option<i64>> = conn
-            .query_row(
-                "SELECT recalled_at FROM events WHERE scope = ?1 AND event_id = ?2",
-                params![scope.to_key(), trigger_event_id],
-                |r| r.get(0),
-            )
-            .optional()?;
-        if is_recalled.flatten().is_some() {
-            return Err(MemoryError::PolicyViolation(
-                "trigger event was recalled".to_string(),
-            ));
+        let mut all_sources: Vec<String> = source_event_ids.to_vec();
+        if !all_sources.iter().any(|s| s == trigger_event_id) {
+            all_sources.push(trigger_event_id.to_string());
         }
+        for eid in &all_sources {
+            let is_recalled: Option<Option<i64>> = conn
+                .query_row(
+                    "SELECT recalled_at FROM events WHERE scope = ?1 AND event_id = ?2",
+                    params![scope.to_key(), eid],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if is_recalled.flatten().is_some() {
+                return Err(MemoryError::PolicyViolation(
+                    "trigger event was recalled".to_string(),
+                ));
+            }
+        }
+        let sources_json = serde_json::to_string(&all_sources).unwrap_or_else(|_| "[]".to_string());
         conn.execute(
-            "INSERT INTO worker_tasks (task_id, scope, channel_id, trigger_event_id, requester_id, effective_tier, goal, skills_loaded, status, run_at, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            "INSERT INTO worker_tasks (task_id, scope, channel_id, trigger_event_id, source_event_ids_json, requester_id, effective_tier, goal, skills_loaded, status, run_at, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
             params![
                 task_id,
                 scope.to_key(),
                 channel_id,
                 trigger_event_id,
+                sources_json,
                 requester_id,
                 effective_tier.as_str(),
                 goal,
@@ -2372,20 +3657,73 @@ impl ScopedMemoryStore {
         max_per_scope: usize,
         max_per_actor: usize,
     ) -> Result<(), MemoryError> {
+        self.schedule_reminder_atomic_with_sources(
+            task_id,
+            scope,
+            channel_id,
+            trigger_event_id,
+            &[trigger_event_id.to_string()],
+            requester_id,
+            effective_tier,
+            goal,
+            run_at,
+            created_at,
+            max_per_scope,
+            max_per_actor,
+        )
+    }
+
+    /// Multi-burst variant of `schedule_reminder_atomic` that verifies EVERY contributing burst
+    /// `source_event_ids` against both `events.recalled_at` and `recall_tombstones`, and persists
+    /// `source_event_ids_json` so recalling ANY burst message cancels and redacts the reminder.
+    #[allow(clippy::too_many_arguments)]
+    pub fn schedule_reminder_atomic_with_sources(
+        &self,
+        task_id: &str,
+        scope: &ActiveScope,
+        channel_id: &str,
+        trigger_event_id: &str,
+        source_event_ids: &[String],
+        requester_id: &str,
+        effective_tier: crate::core::types::TrustTier,
+        goal: &str,
+        run_at: i64,
+        created_at: i64,
+        max_per_scope: usize,
+        max_per_actor: usize,
+    ) -> Result<(), MemoryError> {
         let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let tx = conn.transaction()?;
         let scope_key = scope.to_key();
-        let is_recalled: Option<Option<i64>> = tx
-            .query_row(
-                "SELECT recalled_at FROM events WHERE scope = ?1 AND event_id = ?2",
-                params![scope_key, trigger_event_id],
-                |r| r.get(0),
-            )
-            .optional()?;
-        if is_recalled.flatten().is_some() {
-            return Err(MemoryError::PolicyViolation(
-                "trigger event was recalled".to_string(),
-            ));
+        let mut all_sources: Vec<String> = source_event_ids.to_vec();
+        if !all_sources.iter().any(|s| s == trigger_event_id) {
+            all_sources.push(trigger_event_id.to_string());
+        }
+        for eid in &all_sources {
+            let is_recalled: Option<Option<i64>> = tx
+                .query_row(
+                    "SELECT recalled_at FROM events WHERE scope = ?1 AND event_id = ?2",
+                    params![scope_key, eid],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if is_recalled.flatten().is_some() {
+                return Err(MemoryError::PolicyViolation(
+                    "source event was recalled".to_string(),
+                ));
+            }
+            let has_tombstone: Option<i64> = tx
+                .query_row(
+                    "SELECT recalled_at FROM recall_tombstones WHERE scope = ?1 AND event_id = ?2 LIMIT 1",
+                    params![scope_key, eid],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if has_tombstone.is_some() {
+                return Err(MemoryError::PolicyViolation(
+                    "source event has pre-recall tombstone".to_string(),
+                ));
+            }
         }
         let scope_cnt: i64 = tx.query_row(
             "SELECT COUNT(*) FROM worker_tasks WHERE scope = ?1 AND status = 'SCHEDULED'",
@@ -2407,14 +3745,16 @@ impl ScopedMemoryStore {
                 "per-actor scheduled reminder cap reached".to_string(),
             ));
         }
+        let sources_json = serde_json::to_string(&all_sources).unwrap_or_else(|_| "[]".to_string());
         tx.execute(
-            "INSERT INTO worker_tasks (task_id, scope, channel_id, trigger_event_id, requester_id, effective_tier, goal, skills_loaded, status, run_at, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, '[\"schedule_reminder\"]', 'SCHEDULED', ?8, ?9)",
+            "INSERT INTO worker_tasks (task_id, scope, channel_id, trigger_event_id, source_event_ids_json, requester_id, effective_tier, goal, skills_loaded, status, run_at, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, '[\"schedule_reminder\"]', 'SCHEDULED', ?9, ?10)",
             params![
                 task_id,
                 scope_key,
                 channel_id,
                 trigger_event_id,
+                sources_json,
                 requester_id,
                 effective_tier.as_str(),
                 goal,
@@ -2646,14 +3986,34 @@ impl ScopedMemoryStore {
             "DELETE FROM wiki_chunks WHERE scope = ?1 AND filename = ?2",
             params![scope.to_key(), filename.as_str()],
         )?;
-        for (heading, body) in split_markdown_chunks(content) {
-            let seg = self.segment_text(&format!("{heading} {body}"));
+        for chunk in split_markdown_chunks_for_file(filename, content) {
+            let seg = self.segment_text(&format!("{} {}", chunk.heading, chunk.raw_excerpt));
             tx.execute(
-                "INSERT INTO wiki_chunks (scope, filename, heading, raw_excerpt, text_segmented, source_sha256)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                params![scope.to_key(), filename.as_str(), heading, body, seg, sha],
+                "INSERT INTO wiki_chunks (scope, filename, heading, raw_excerpt, text_segmented, source_sha256, chunk_hash, section_prior)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    scope.to_key(),
+                    filename.as_str(),
+                    chunk.heading,
+                    chunk.raw_excerpt,
+                    seg,
+                    sha,
+                    chunk.chunk_hash,
+                    chunk.section_prior,
+                ],
             )?;
         }
+        // Diff GC in the SAME transaction: unchanged entries retain their `chunk_hash` vectors at 0 cost,
+        // while recalled, edited, or forgotten entries are atomically purged from `memory_embeddings`.
+        tx.execute(
+            "DELETE FROM memory_embeddings
+             WHERE scope = ?1 AND source_kind = 'wiki'
+               AND NOT EXISTS (
+                 SELECT 1 FROM wiki_chunks wc
+                 WHERE wc.scope = ?1 AND wc.chunk_hash = memory_embeddings.source_key
+               )",
+            params![scope.to_key()],
+        )?;
         Ok(())
     }
 }
@@ -2737,28 +4097,427 @@ pub fn parse_people_sections(md: &str) -> HashMap<String, String> {
     map
 }
 
-fn split_markdown_chunks(md: &str) -> Vec<(String, String)> {
-    let mut chunks = Vec::new();
-    let mut heading = "top".to_string();
-    let mut buf = Vec::new();
+#[derive(Debug, Clone)]
+struct WikiChunkDraft {
+    heading: String,
+    raw_excerpt: String,
+    chunk_hash: String,
+    section_prior: f64,
+}
 
-    for line in md.lines() {
-        if line.starts_with("## ") || line.starts_with("# ") {
-            let body = buf.join("\n").trim().to_string();
-            if !body.is_empty() {
-                chunks.push((heading.clone(), body));
+fn is_placeholder_entry(text: &str) -> bool {
+    let trimmed = text
+        .trim()
+        .trim_start_matches(['-', '*', '•'])
+        .trim()
+        .to_ascii_lowercase();
+    trimmed.is_empty()
+        || matches!(
+            trimmed.as_str(),
+            "（暂无）"
+                | "(暂无)"
+                | "暂无"
+                | "(none)"
+                | "none"
+                | "n/a"
+                | "tbd"
+                | "（待补充）"
+                | "(待补充)"
+        )
+}
+
+fn compute_section_prior(filename: WikiFilename, heading: &str, is_pinned: bool) -> f64 {
+    if is_pinned {
+        return 1.15;
+    }
+    if filename == WikiFilename::People {
+        return 1.05;
+    }
+    let lower = heading.to_ascii_lowercase();
+    if lower.contains("retired")
+        || lower.contains("chronology")
+        || lower.contains("archive")
+        || heading.contains("历史")
+        || heading.contains("归档")
+        || heading.contains("已过期")
+    {
+        return 0.82;
+    }
+    if lower.contains("active")
+        || heading.contains("当前")
+        || heading.contains("核心")
+        || heading.contains("进行中")
+    {
+        return 1.15;
+    }
+    1.0
+}
+
+fn make_wiki_chunk_draft(
+    filename: WikiFilename,
+    heading: String,
+    raw_excerpt: String,
+    is_pinned: bool,
+) -> Option<WikiChunkDraft> {
+    let trimmed = raw_excerpt.trim().to_string();
+    if trimmed.is_empty() || is_placeholder_entry(&trimmed) {
+        return None;
+    }
+    let chunk_hash = sha256_hex(&format!("{}\0{}\0{}", filename.as_str(), heading, trimmed));
+    let section_prior = compute_section_prior(filename, &heading, is_pinned);
+    Some(WikiChunkDraft {
+        heading,
+        raw_excerpt: trimmed,
+        chunk_hash,
+        section_prior,
+    })
+}
+
+fn is_top_level_bullet(line: &str) -> bool {
+    let bytes = line.as_bytes();
+    if line.starts_with("- ") || line.starts_with("* ") {
+        return true;
+    }
+    // Numbered list item like `1. ` at column 0
+    let mut digits = 0usize;
+    while digits < bytes.len() && bytes[digits].is_ascii_digit() {
+        digits += 1;
+    }
+    digits > 0 && digits + 1 < bytes.len() && bytes[digits] == b'.' && bytes[digits + 1] == b' '
+}
+
+fn split_people_card_chunks(heading: &str, lines: &[&str]) -> Vec<WikiChunkDraft> {
+    let meaningful: Vec<&str> = lines
+        .iter()
+        .copied()
+        .filter(|l| {
+            let t = l.trim();
+            !t.is_empty() && !t.starts_with('>') && !is_placeholder_entry(t)
+        })
+        .collect();
+    if meaningful.is_empty() {
+        return Vec::new();
+    }
+    let is_pinned = meaningful.iter().any(|l| {
+        let lower = l.to_ascii_lowercase();
+        lower.contains("<!-- pin -->") || lower.contains("<!-- /pin -->")
+    });
+    let full_body = meaningful.join("\n");
+    // Normal `people.md` cards are bounded by MAX_PERSON_LINES=6 and stay ONE atomic chunk so
+    // `## @<actor_id>` + `- 称呼: 老王` + `- 画像: ...` NEVER decouple nickname from facts!
+    if full_body.chars().count() <= 600 {
+        return make_wiki_chunk_draft(
+            WikiFilename::People,
+            heading.to_string(),
+            full_body,
+            is_pinned,
+        )
+        .into_iter()
+        .collect();
+    }
+    // Manually edited oversized cards (>600 chars) split per bullet while prepending the `- 称呼:`
+    // identity line onto every sub-chunk so nickname search & attribution remain intact.
+    let name_line = meaningful
+        .iter()
+        .copied()
+        .find(|l| {
+            let t = l.trim();
+            t.starts_with("- 称呼:")
+                || t.starts_with("- 称呼：")
+                || t.starts_with("- 昵称:")
+                || t.starts_with("- 昵称：")
+                || t.to_ascii_lowercase().starts_with("- name:")
+        })
+        .map(str::to_string);
+    let mut out = Vec::new();
+    let mut cur: Vec<String> = Vec::new();
+    for line in meaningful {
+        if is_top_level_bullet(line) && !cur.is_empty() {
+            let chunk_text = cur.join("\n");
+            if let Some(d) = make_wiki_chunk_draft(
+                WikiFilename::People,
+                heading.to_string(),
+                chunk_text,
+                is_pinned,
+            ) {
+                out.push(d);
             }
-            heading = line.trim_start_matches('#').trim().to_string();
-            buf.clear();
-        } else {
-            buf.push(line.to_string());
+            cur.clear();
+            if let Some(nl) = &name_line
+                && line.trim() != nl.trim()
+            {
+                cur.push(nl.clone());
+            }
+        }
+        cur.push(line.to_string());
+    }
+    if !cur.is_empty()
+        && let Some(d) = make_wiki_chunk_draft(
+            WikiFilename::People,
+            heading.to_string(),
+            cur.join("\n"),
+            is_pinned,
+        )
+    {
+        out.push(d);
+    }
+    out
+}
+
+fn split_entry_section_chunks(
+    filename: WikiFilename,
+    heading: &str,
+    lines: &[&str],
+) -> Vec<WikiChunkDraft> {
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < lines.len() {
+        let raw_line = lines[i];
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('>') {
+            i += 1;
+            continue;
+        }
+        // Keep `<!-- pin --> ... <!-- /pin -->` blocks atomic and mark them pinned.
+        if trimmed.to_ascii_lowercase().contains("<!-- pin -->") {
+            let mut pin_buf = vec![raw_line];
+            let mut closed = trimmed.to_ascii_lowercase().contains("<!-- /pin -->");
+            i += 1;
+            while !closed && i < lines.len() {
+                pin_buf.push(lines[i]);
+                if lines[i].to_ascii_lowercase().contains("<!-- /pin -->") {
+                    closed = true;
+                }
+                i += 1;
+            }
+            if let Some(d) =
+                make_wiki_chunk_draft(filename, heading.to_string(), pin_buf.join("\n"), true)
+            {
+                out.push(d);
+            }
+            continue;
+        }
+        // Top-level bullet entry + indented continuations
+        if is_top_level_bullet(raw_line) {
+            let mut entry = vec![raw_line];
+            i += 1;
+            while i < lines.len() {
+                let next = lines[i];
+                let next_trim = next.trim();
+                if next_trim.is_empty()
+                    || is_top_level_bullet(next)
+                    || next_trim.to_ascii_lowercase().contains("<!-- pin -->")
+                    || next_trim.starts_with('>')
+                {
+                    break;
+                }
+                if next.starts_with(' ') || next.starts_with('\t') {
+                    entry.push(next);
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+            if let Some(d) =
+                make_wiki_chunk_draft(filename, heading.to_string(), entry.join("\n"), false)
+            {
+                out.push(d);
+            }
+            continue;
+        }
+        // Non-bullet prose paragraph separated by blank lines / bullets / pin blocks
+        let mut para = vec![raw_line];
+        i += 1;
+        while i < lines.len() {
+            let next = lines[i];
+            let next_trim = next.trim();
+            if next_trim.is_empty()
+                || is_top_level_bullet(next)
+                || next_trim.to_ascii_lowercase().contains("<!-- pin -->")
+                || next_trim.starts_with('>')
+            {
+                break;
+            }
+            para.push(next);
+            i += 1;
+        }
+        if let Some(d) =
+            make_wiki_chunk_draft(filename, heading.to_string(), para.join("\n"), false)
+        {
+            out.push(d);
         }
     }
-    let body = buf.join("\n").trim().to_string();
-    if !body.is_empty() {
-        chunks.push((heading, body));
+    out
+}
+
+/// File-type-aware Markdown chunker:
+/// - `people.md`: keeps each `## @<actor_id>` card whole so `- 称呼:` and facts stay bound together.
+/// - `lore.md` / `timeline.md` / `INDEX.md`: splits by top-level bullet/paragraph/pin block under
+///   `## Heading` (and `### Subheading` -> `Heading > Subheading`), skipping template `>` policy notes
+///   and `（暂无）` placeholders.
+fn split_markdown_chunks_for_file(filename: WikiFilename, md: &str) -> Vec<WikiChunkDraft> {
+    let mut chunks = Vec::new();
+    let mut h2 = String::new();
+    let mut h3 = String::new();
+    let mut in_top_preamble = true;
+    let mut buf: Vec<&str> = Vec::new();
+
+    let flush = |chunks: &mut Vec<WikiChunkDraft>,
+                 h2: &str,
+                 h3: &str,
+                 in_preamble: bool,
+                 buf: &mut Vec<&str>| {
+        if buf.is_empty() {
+            return;
+        }
+        let heading = match (h2.is_empty(), h3.is_empty()) {
+            (true, true) => "top".to_string(),
+            (false, true) => h2.to_string(),
+            (true, false) => h3.to_string(),
+            (false, false) => format!("{h2} > {h3}"),
+        };
+        if filename == WikiFilename::People {
+            if !in_preamble && heading.starts_with('@') {
+                chunks.extend(split_people_card_chunks(&heading, buf));
+            }
+        } else {
+            // Skip pure preamble `# Title` / `>` policy lines before the first `##` section,
+            // while still indexing genuine bullets/prose if a file has no `##` headings.
+            chunks.extend(split_entry_section_chunks(filename, &heading, buf));
+        }
+        buf.clear();
+    };
+
+    for line in md.lines() {
+        let trimmed = line.trim_end();
+        if let Some(rest) = trimmed.strip_prefix("### ") {
+            flush(&mut chunks, &h2, &h3, in_top_preamble, &mut buf);
+            h3 = rest.trim().to_string();
+            in_top_preamble = false;
+        } else if let Some(rest) = trimmed.strip_prefix("## ") {
+            flush(&mut chunks, &h2, &h3, in_top_preamble, &mut buf);
+            h2 = rest.trim().to_string();
+            h3.clear();
+            in_top_preamble = false;
+        } else if trimmed.starts_with("# ") {
+            flush(&mut chunks, &h2, &h3, in_top_preamble, &mut buf);
+            // Document title `# ...` is never an active memory entry
+            h2.clear();
+            h3.clear();
+            in_top_preamble = true;
+        } else {
+            buf.push(trimmed);
+        }
     }
+    flush(&mut chunks, &h2, &h3, in_top_preamble, &mut buf);
     chunks
+}
+
+/// Strips inline mechanical provenance tags (`[fact | ...]`, `[claim | ...]`, `[opinion | ...]`)
+/// and pin comments ONLY for embedding input so short Chinese entries aren't diluted by metadata.
+pub fn strip_provenance_for_embedding(raw: &str) -> String {
+    let without_pins = strip_pin_markers_fixed_point(raw);
+    let mut out = String::with_capacity(without_pins.len());
+    let chars: Vec<char> = without_pins.chars().collect();
+    let mut i = 0usize;
+    while i < chars.len() {
+        if chars[i] == '[' {
+            let mut j = i + 1;
+            while j < chars.len() && chars[j] != ']' && chars[j] != '\n' {
+                j += 1;
+            }
+            if j < chars.len() && chars[j] == ']' {
+                let inner: String = chars[i + 1..j].iter().collect();
+                let lower = inner.trim().to_ascii_lowercase();
+                let is_prov = lower.starts_with("fact")
+                    || lower.starts_with("claim")
+                    || lower.starts_with("opinion")
+                    || lower.starts_with("ev:");
+                if is_prov {
+                    i = j + 1;
+                    continue;
+                }
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Formats a wiki chunk for Stage B document embedding (`"[{heading}] {clean_body}"`).
+pub fn format_wiki_embed_text(heading: &str, raw_excerpt: &str) -> String {
+    let clean = strip_provenance_for_embedding(raw_excerpt);
+    if heading.is_empty() || heading == "top" {
+        clean
+    } else {
+        format!("[{heading}] {clean}")
+    }
+}
+
+/// True when the current message is brief (`< 12` chars after stripping `@mentions`) or contains
+/// anaphoric/back-reference expressions needing recent 2–3 turn context expansion.
+pub fn should_expand_context(primary_text: &str) -> bool {
+    let cleaned = strip_mentions_for_query(primary_text);
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    if trimmed.chars().count() < 12 {
+        return true;
+    }
+    const ZH_ANAPHORA: &[&str] = &[
+        "他",
+        "她",
+        "它",
+        "那个",
+        "那家",
+        "那次",
+        "那事",
+        "这事",
+        "这个",
+        "刚才",
+        "上次",
+        "之前",
+        "以前",
+        "后来",
+        "怎么样",
+        "怎么了",
+        "来着",
+    ];
+    if ZH_ANAPHORA.iter().any(|p| trimmed.contains(p)) {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    const EN_ANAPHORA: &[&str] = &[
+        "it", "that", "this", "they", "them", "he", "she", "earlier", "last", "before", "previous",
+    ];
+    lower
+        .split(|c: char| !c.is_ascii_alphabetic())
+        .any(|w| EN_ANAPHORA.contains(&w))
+}
+
+/// Formats a bounded (`<= 300` chars) semantic query for Stage B Query Embedding.
+pub fn format_dense_recall_query(query: &RecallQuery) -> String {
+    let primary = strip_mentions_for_query(&query.primary_text);
+    let primary_compact: String = primary.split_whitespace().collect::<Vec<_>>().join(" ");
+    let speaker_prefix = query
+        .speaker_names
+        .first()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(|s| format!("{s}: "))
+        .unwrap_or_default();
+    if should_expand_context(&query.primary_text) && !query.recent_context.is_empty() {
+        let ctx_joined = query.recent_context.join(" | ");
+        let ctx_clip: String = ctx_joined.chars().take(120).collect();
+        let cur_clip: String = primary_compact.chars().take(160).collect();
+        let combined = format!("[上文] {ctx_clip}\n[当前] {speaker_prefix}{cur_clip}");
+        combined.chars().take(300).collect()
+    } else {
+        let combined = format!("{speaker_prefix}{primary_compact}");
+        combined.chars().take(300).collect()
+    }
 }
 
 /// Fixed-point case-insensitive stripper removing ALL `<!-- pin -->` and `<!-- /pin -->` markers
@@ -2878,14 +4637,280 @@ pub fn extract_ev_refs(md: &str) -> Vec<i64> {
     out
 }
 
-fn build_safe_fts_or_query(segmented: &str) -> String {
-    let terms: Vec<String> = segmented
-        .split(|c: char| !(c.is_alphanumeric() || c == '_'))
-        .filter(|w| !w.is_empty())
-        .take(10)
+fn strip_mentions_for_query(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let chars: Vec<char> = text.chars().collect();
+    let mut i = 0usize;
+    while i < chars.len() {
+        if chars[i] == '@'
+            && (i == 0 || chars[i - 1].is_whitespace() || chars[i - 1].is_ascii_punctuation())
+        {
+            i += 1;
+            while i < chars.len()
+                && !chars[i].is_whitespace()
+                && !matches!(
+                    chars[i],
+                    ',' | '.' | '!' | '?' | '，' | '。' | '！' | '？' | ':' | '：' | ';' | '；'
+                )
+            {
+                i += 1;
+            }
+            out.push(' ');
+            continue;
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
+}
+
+fn is_query_stopword(term: &str) -> bool {
+    const STOPWORDS: &[&str] = &[
+        // Chinese high-frequency filler & particles
+        "你",
+        "我",
+        "他",
+        "她",
+        "它",
+        "们",
+        "你们",
+        "我们",
+        "他们",
+        "她们",
+        "的",
+        "了",
+        "吗",
+        "呢",
+        "吧",
+        "啊",
+        "哦",
+        "哈",
+        "哈哈",
+        "哈哈哈",
+        "嗯",
+        "呀",
+        "啦",
+        "嘛",
+        "哇",
+        "哎",
+        "在",
+        "是",
+        "有",
+        "没",
+        "没有",
+        "不",
+        "不是",
+        "就",
+        "都",
+        "也",
+        "很",
+        "还",
+        "又",
+        "再",
+        "这",
+        "那",
+        "这个",
+        "那个",
+        "这些",
+        "那些",
+        "这里",
+        "那里",
+        "什么",
+        "啥",
+        "怎么",
+        "怎样",
+        "为什么",
+        "为啥",
+        "哪里",
+        "哪儿",
+        "谁",
+        "多少",
+        "几个",
+        "来着",
+        "记得",
+        "上次",
+        "之前",
+        "以前",
+        "刚才",
+        "一下",
+        "一点",
+        "可以",
+        "能",
+        "不能",
+        "帮",
+        "帮我",
+        "请问",
+        "谢谢",
+        "感谢",
+        "好的",
+        "好",
+        "行",
+        "对",
+        "嗯嗯",
+        "就是",
+        "然后",
+        "但是",
+        "不过",
+        "因为",
+        "所以",
+        "如果",
+        "虽然",
+        "但是",
+        "跟",
+        "和",
+        "与",
+        "把",
+        "被",
+        "给",
+        "让",
+        "说",
+        "说的",
+        "说话",
+        "问",
+        "问下",
+        "聊聊",
+        "看看",
+        "群里",
+        "大家",
+        "觉得",
+        "好像",
+        "应该",
+        "可能",
+        "大概",
+        "已经",
+        "正在",
+        "现在",
+        "今天",
+        // English high-frequency stopwords
+        "a",
+        "an",
+        "the",
+        "is",
+        "are",
+        "was",
+        "were",
+        "be",
+        "been",
+        "being",
+        "to",
+        "of",
+        "and",
+        "or",
+        "in",
+        "on",
+        "at",
+        "for",
+        "with",
+        "as",
+        "by",
+        "from",
+        "about",
+        "that",
+        "this",
+        "these",
+        "those",
+        "it",
+        "its",
+        "i",
+        "me",
+        "my",
+        "you",
+        "your",
+        "we",
+        "our",
+        "they",
+        "them",
+        "their",
+        "he",
+        "him",
+        "his",
+        "she",
+        "her",
+        "what",
+        "when",
+        "where",
+        "who",
+        "why",
+        "how",
+        "do",
+        "did",
+        "does",
+        "can",
+        "could",
+        "would",
+        "should",
+        "will",
+        "just",
+        "very",
+        "really",
+        "please",
+        "thanks",
+        "remember",
+        "recall",
+        "last",
+        "time",
+        "earlier",
+        "before",
+    ];
+    STOPWORDS.contains(&term)
+}
+
+const MAX_FTS_QUERY_TERMS: usize = 24;
+
+/// Builds prioritized, stopword-filtered, deduplicated query terms:
+/// 1. Primary frame content words first (never evicted by preamble/context fillers!)
+/// 2. Active/primary speaker names second
+/// 3. Conditional recent context words last
+///
+/// Falls back to unfiltered raw primary tokens only if stopword filtering empties everything.
+fn build_prioritized_query_terms(
+    primary_seg: &str,
+    speaker_seg: &str,
+    context_seg: &str,
+) -> Vec<String> {
+    let mut terms: Vec<String> = Vec::with_capacity(MAX_FTS_QUERY_TERMS);
+    let mut seen: HashSet<String> = HashSet::new();
+
+    let push_segment =
+        |seg: &str, filter_stops: bool, terms: &mut Vec<String>, seen: &mut HashSet<String>| {
+            for raw in seg.split(|c: char| !(c.is_alphanumeric() || c == '_')) {
+                if terms.len() >= MAX_FTS_QUERY_TERMS {
+                    break;
+                }
+                if raw.is_empty() {
+                    continue;
+                }
+                let lower = raw.to_lowercase();
+                // Skip single ASCII letters/digits that add only noise unless unfiltered fallback
+                if filter_stops && lower.is_ascii() && lower.len() == 1 {
+                    continue;
+                }
+                if filter_stops && is_query_stopword(&lower) {
+                    continue;
+                }
+                if seen.insert(lower.clone()) {
+                    terms.push(lower);
+                }
+            }
+        };
+
+    push_segment(primary_seg, true, &mut terms, &mut seen);
+    push_segment(speaker_seg, true, &mut terms, &mut seen);
+    push_segment(context_seg, true, &mut terms, &mut seen);
+
+    if terms.is_empty() {
+        push_segment(primary_seg, false, &mut terms, &mut seen);
+        push_segment(speaker_seg, false, &mut terms, &mut seen);
+    }
+    terms
+}
+
+fn build_fts_or_expr_from_terms(terms: &[String]) -> String {
+    terms
+        .iter()
         .map(|w| format!("\"{w}\""))
-        .collect();
-    terms.join(" OR ")
+        .collect::<Vec<_>>()
+        .join(" OR ")
 }
 
 #[cfg(test)]
@@ -2919,6 +4944,9 @@ mod tests {
                 target_event_id: None,
                 mentions_bot: false,
                 attachments: vec![],
+                reply_context: None,
+                forward_context: None,
+                media_group_id: None,
             };
             seqs.push(store.append_inbound_event(&ev, 0.5).unwrap());
         }
@@ -2939,6 +4967,9 @@ mod tests {
             target_event_id: None,
             mentions_bot: false,
             attachments: vec![],
+            reply_context: None,
+            forward_context: None,
+            media_group_id: None,
         };
         assert_eq!(store.append_inbound_event(&dup, 0.5).unwrap(), seqs[0]);
 
@@ -3082,6 +5113,9 @@ mod tests {
                 target_event_id: None,
                 mentions_bot: false,
                 attachments: vec![],
+                reply_context: None,
+                forward_context: None,
+                media_group_id: None,
             };
             store.append_inbound_event(&ev, 0.1).unwrap();
         }
@@ -3130,6 +5164,9 @@ mod tests {
                         target_event_id: None,
                         mentions_bot: false,
                         attachments: vec![],
+                        reply_context: None,
+                        forward_context: None,
+                        media_group_id: None,
                     },
                     0.1,
                 )
@@ -3184,6 +5221,9 @@ mod tests {
                     target_event_id: None,
                     mentions_bot: false,
                     attachments: vec![],
+                    reply_context: None,
+                    forward_context: None,
+                    media_group_id: None,
                 },
                 0.9,
             )
@@ -3221,6 +5261,9 @@ mod tests {
                     target_event_id: None,
                     mentions_bot: false,
                     attachments: vec![],
+                    reply_context: None,
+                    forward_context: None,
+                    media_group_id: None,
                 },
                 0.5,
             )
@@ -3376,6 +5419,9 @@ mod tests {
                     target_event_id: None,
                     mentions_bot: true,
                     attachments: vec![],
+                    reply_context: None,
+                    forward_context: None,
+                    media_group_id: None,
                 },
                 0.8,
             )
@@ -3491,7 +5537,13 @@ mod tests {
                         phash: None,
                         mime_type: Some("image/png".into()),
                         caption: Some("cap".into()),
+                        ..crate::core::types::AttachmentRef::new(
+                            crate::core::types::AttachmentKind::Image,
+                        )
                     }],
+                    reply_context: None,
+                    forward_context: None,
+                    media_group_id: None,
                 },
                 0.5,
             )
@@ -3563,6 +5615,9 @@ mod tests {
                     target_event_id: None,
                     mentions_bot: false,
                     attachments: vec![],
+                    reply_context: None,
+                    forward_context: None,
+                    media_group_id: None,
                 },
                 0.9,
             )
@@ -3598,6 +5653,9 @@ mod tests {
                     target_event_id: None,
                     mentions_bot: false,
                     attachments: vec![],
+                    reply_context: None,
+                    forward_context: None,
+                    media_group_id: None,
                 },
                 0.5,
             )
@@ -3651,5 +5709,815 @@ mod tests {
             .unwrap();
         assert_eq!(tg_claimed.len(), 1);
         assert_eq!(tg_claimed[0].task_id, "tg-rem-later");
+    }
+
+    #[test]
+    fn rich_media_quote_and_forward_visible_in_zone3_and_recall_scrubs_multi_burst_tasks() {
+        use crate::core::types::{
+            AttachmentKind, AttachmentRef, ForwardContext, ForwardedItem, ReplyContext,
+        };
+
+        let dir = tempdir().unwrap();
+        let store =
+            ScopedMemoryStore::open_in_memory(dir.path(), ScopeFirewall::default()).unwrap();
+        let group = ActiveScope::group("qq", "7777").unwrap();
+
+        // 1. Pure photo (text=None), pure voice with STT transcript, and merged forward must ALL be visible in Zone 3!
+        let mut voice = AttachmentRef::new(AttachmentKind::Voice);
+        voice.duration_secs = Some(8);
+        voice.summary = Some("帮我查一下东京机票".to_string());
+
+        let mut photo = AttachmentRef::new(AttachmentKind::Image);
+        photo.url = Some("https://example.com/screen.png".to_string());
+
+        store
+            .append_inbound_event(
+                &InboundEvent {
+                    event_id: "img-only".into(),
+                    seq: None,
+                    ts: 1_000,
+                    platform: "qq".into(),
+                    scope: group.clone(),
+                    channel_id: "7777".into(),
+                    actor_id: "u1".into(),
+                    actor_name: "老王".into(),
+                    trust_tier: TrustTier::Member,
+                    kind: InboundEventKind::Message,
+                    text: None,
+                    reply_to_event_id: None,
+                    target_event_id: None,
+                    mentions_bot: false,
+                    attachments: vec![photo],
+                    reply_context: None,
+                    forward_context: None,
+                    media_group_id: None,
+                },
+                0.5,
+            )
+            .unwrap();
+        store
+            .append_inbound_event(
+                &InboundEvent {
+                    event_id: "voice-1".into(),
+                    seq: None,
+                    ts: 2_000,
+                    platform: "qq".into(),
+                    scope: group.clone(),
+                    channel_id: "7777".into(),
+                    actor_id: "u1".into(),
+                    actor_name: "老王".into(),
+                    trust_tier: TrustTier::Member,
+                    kind: InboundEventKind::Message,
+                    text: None,
+                    reply_to_event_id: Some("img-only".into()),
+                    target_event_id: None,
+                    mentions_bot: false,
+                    attachments: vec![voice],
+                    reply_context: Some(ReplyContext {
+                        target_event_id: "img-only".into(),
+                        author_name: Some("老王".into()),
+                        author_tier: Some(TrustTier::Member),
+                        media: vec![AttachmentRef::new(AttachmentKind::Image)],
+                        ..Default::default()
+                    }),
+                    forward_context: None,
+                    media_group_id: None,
+                },
+                0.5,
+            )
+            .unwrap();
+        store
+            .append_inbound_event(
+                &InboundEvent {
+                    event_id: "fwd-1".into(),
+                    seq: None,
+                    ts: 3_000,
+                    platform: "qq".into(),
+                    scope: group.clone(),
+                    channel_id: "7777".into(),
+                    actor_id: "u1".into(),
+                    actor_name: "老王".into(),
+                    trust_tier: TrustTier::Member,
+                    kind: InboundEventKind::Message,
+                    text: Some("总结下".into()),
+                    reply_to_event_id: None,
+                    target_event_id: None,
+                    mentions_bot: true,
+                    attachments: vec![],
+                    reply_context: None,
+                    forward_context: Some(ForwardContext {
+                        origin_label: "合并转发(1条)".into(),
+                        origin_kind: "merged_forward".into(),
+                        items: vec![ForwardedItem {
+                            author_name: "张三".into(),
+                            text: Some("周五聚餐改周六".into()),
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    }),
+                    media_group_id: None,
+                },
+                0.5,
+            )
+            .unwrap();
+
+        let turns = store.load_zone3_transcript_turns(&group, 60, None).unwrap();
+        assert_eq!(turns.len(), 1);
+        let z3 = &turns[0].content;
+        assert!(
+            z3.contains("[图片]"),
+            "pure image must appear in Zone 3: {z3}"
+        );
+        assert!(
+            z3.contains("reply_to=\"img-only\"") && z3.contains("<quote"),
+            "quote tag must appear in Zone 3: {z3}"
+        );
+        assert!(
+            z3.contains("[语音转文字 8s: 帮我查一下东京机票]"),
+            "voice transcript placeholder must appear in Zone 3: {z3}"
+        );
+        assert!(
+            z3.contains("<forwarded from=\"合并转发(1条)\" trust=\"untrusted\">")
+                && z3.contains("周五聚餐改周六"),
+            "merged forward must appear isolated in Zone 3: {z3}"
+        );
+
+        // 2. Multi-burst worker_task + worker_fold referencing `["img-only", "fwd-1"]`:
+        //    recalling NON-PRIMARY `img-only` must cancel & redact BOTH `worker_tasks` and `worker_fold`!
+        let sources = vec!["img-only".to_string(), "fwd-1".to_string()];
+        store
+            .insert_worker_task_with_sources(
+                "task-burst",
+                &group,
+                "7777",
+                "fwd-1",
+                &sources,
+                "u1",
+                TrustTier::Member,
+                "包含 img-only 的敏感目标",
+                "[]",
+                "RUNNING",
+                None,
+                3_100,
+            )
+            .unwrap();
+        store
+            .append_worker_fold_with_sources(
+                &group,
+                "7777",
+                Some("fwd-1"),
+                &sources,
+                TrustTier::Member,
+                "基于 img-only 的折叠结论",
+                3_200,
+            )
+            .unwrap();
+
+        store
+            .tombstone_recall(&group, "img-only", "u1", TrustTier::Member, 3_500)
+            .unwrap();
+
+        let (status, goal): (String, String) = store
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT status, goal FROM worker_tasks WHERE task_id = 'task-burst'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(status, "CANCELLED");
+        assert_eq!(goal, "[REDACTED_BY_RECALL]");
+
+        let turns_after = store.load_zone3_transcript_turns(&group, 60, None).unwrap();
+        assert!(
+            !turns_after[0].content.contains("基于 img-only 的折叠结论"),
+            "worker_fold tied to recalled non-primary burst event must be scrubbed!"
+        );
+    }
+
+    #[test]
+    fn voice_fts_recall_multi_burst_reminder_pre_startup_quote_recall_and_edit_quote_refresh() {
+        use crate::core::types::{AttachmentKind, AttachmentRef, ReplyContext};
+
+        let dir = tempdir().unwrap();
+        let store =
+            ScopedMemoryStore::open_in_memory(dir.path(), ScopeFirewall::default()).unwrap();
+        let group = ActiveScope::group("qq", "8899").unwrap();
+
+        // 1. Pure voice message (`text: None`, `salience: 1.0`) MUST be returned by BOTH FTS `recall` AND `intraday_highlights`!
+        let mut voice = AttachmentRef::new(AttachmentKind::Voice);
+        voice.duration_secs = Some(6);
+        voice.summary = Some("记住量子咖啡馆周三打折".into());
+        store
+            .append_inbound_event(
+                &InboundEvent {
+                    event_id: "voice-mem".into(),
+                    seq: None,
+                    ts: 1_000,
+                    platform: "qq".into(),
+                    scope: group.clone(),
+                    channel_id: "8899".into(),
+                    actor_id: "u1".into(),
+                    actor_name: "老王".into(),
+                    trust_tier: TrustTier::Member,
+                    kind: InboundEventKind::Message,
+                    text: None,
+                    reply_to_event_id: None,
+                    target_event_id: None,
+                    mentions_bot: false,
+                    attachments: vec![voice],
+                    reply_context: None,
+                    forward_context: None,
+                    media_group_id: None,
+                },
+                1.0,
+            )
+            .unwrap();
+
+        let rec = store.recall(&group, "量子咖啡馆", None, 5).unwrap();
+        assert!(
+            rec.transcript_excerpts
+                .iter()
+                .any(|h| h.text.contains("量子咖啡馆周三打折")),
+            "FTS recall must surface pure voice transcripts: {:?}",
+            rec.transcript_excerpts
+        );
+        let inj = store.get_injected_context(&group, None, &[]).unwrap();
+        assert!(
+            inj.intraday_highlights
+                .iter()
+                .any(|h| h.text.contains("量子咖啡馆周三打折")),
+            "intraday_highlights must surface salience=1.0 pure voice notes: {:?}",
+            inj.intraday_highlights
+        );
+
+        // 2. Multi-burst scheduled reminder (`sources = ["b1", "b2"]`, trigger = "b2"):
+        //    recalling NON-PRIMARY `b1` MUST cancel & redact the scheduled reminder so it never fires!
+        for (eid, txt) in [
+            ("b1", "临时密码 8848 十秒后提醒撤掉"),
+            ("b2", "麻烦了 @martin"),
+        ] {
+            store
+                .append_inbound_event(
+                    &InboundEvent {
+                        event_id: eid.into(),
+                        seq: None,
+                        ts: 2_000,
+                        platform: "qq".into(),
+                        scope: group.clone(),
+                        channel_id: "8899".into(),
+                        actor_id: "u1".into(),
+                        actor_name: "老王".into(),
+                        trust_tier: TrustTier::Member,
+                        kind: InboundEventKind::Message,
+                        text: Some(txt.into()),
+                        reply_to_event_id: None,
+                        target_event_id: None,
+                        mentions_bot: eid == "b2",
+                        attachments: vec![],
+                        reply_context: None,
+                        forward_context: None,
+                        media_group_id: None,
+                    },
+                    0.5,
+                )
+                .unwrap();
+        }
+        store
+            .schedule_reminder_atomic_with_sources(
+                "rem-burst",
+                &group,
+                "8899",
+                "b2",
+                &["b1".to_string(), "b2".to_string()],
+                "u1",
+                TrustTier::Member,
+                "撤掉临时密码 8848",
+                10_000,
+                2_500,
+                16,
+                3,
+            )
+            .unwrap();
+        store
+            .tombstone_recall(&group, "b1", "u1", TrustTier::Member, 3_000)
+            .unwrap();
+        assert!(
+            store.claim_due_reminders(20_000).unwrap().is_empty(),
+            "recalling non-primary burst event b1 must cancel child scheduled reminder!"
+        );
+
+        // 3. Pre-startup message `pre-1` (NOT in `events`) quoted by `q-pre`, then `pre-1` recalled:
+        //    Dreaming neighborhood sampling & gate-export MUST NEVER leak `PRE-STARTUP-SECRET`!
+        store
+            .append_inbound_event(
+                &InboundEvent {
+                    event_id: "q-pre".into(),
+                    seq: None,
+                    ts: 4_000,
+                    platform: "qq".into(),
+                    scope: group.clone(),
+                    channel_id: "8899".into(),
+                    actor_id: "u2".into(),
+                    actor_name: "小李".into(),
+                    trust_tier: TrustTier::Member,
+                    kind: InboundEventKind::Message,
+                    text: Some("真的假的".into()),
+                    reply_to_event_id: Some("pre-1".into()),
+                    target_event_id: None,
+                    mentions_bot: false,
+                    attachments: vec![],
+                    reply_context: Some(ReplyContext {
+                        target_event_id: "pre-1".into(),
+                        author_id: Some("u1".into()),
+                        author_name: Some("老王".into()),
+                        snippet: Some("PRE-STARTUP-SECRET".into()),
+                        ..Default::default()
+                    }),
+                    forward_context: None,
+                    media_group_id: None,
+                },
+                0.9,
+            )
+            .unwrap();
+        store
+            .record_gate_decision(&GateDecisionRecord {
+                ts: 4_000,
+                scope_key: group.to_key(),
+                frame_id: "f-pre".into(),
+                primary_event_id: "q-pre".into(),
+                event_ids: vec!["q-pre".into()],
+                provider: "test".into(),
+                model_action: "REPLY_FAST".into(),
+                final_action: "REPLY_FAST".into(),
+                model_prob: 0.9,
+                entropy: 0.1,
+                raw_probs: HashMap::new(),
+                gate_bias: 0.0,
+                mentions_bot: false,
+                degraded: None,
+                latency_ms: 1,
+                shadow: false,
+            })
+            .unwrap();
+        store
+            .tombstone_recall(&group, "pre-1", "u1", TrustTier::Member, 4_500)
+            .unwrap();
+
+        let (dream_evs, _) = store.sample_dreaming_neighborhoods(&group, 0, 12).unwrap();
+        assert!(
+            dream_evs
+                .iter()
+                .all(|e| !e.text.contains("PRE-STARTUP-SECRET")),
+            "Dreaming neighborhoods must NEVER leak pre-startup recalled quote: {dream_evs:?}"
+        );
+        let gate_samples = store.sample_unlabeled_gate_decisions(10).unwrap();
+        assert!(
+            gate_samples.iter().all(|s| {
+                s.messages
+                    .iter()
+                    .all(|m| !m.text.contains("PRE-STARTUP-SECRET"))
+            }),
+            "gate-export must NEVER leak pre-startup recalled quote: {gate_samples:?}"
+        );
+
+        // 4. Editing a quoted message refreshes cached `reply_context.snippet` so pre-edit text disappears!
+        store
+            .append_inbound_event(
+                &InboundEvent {
+                    event_id: "ed-orig".into(),
+                    seq: None,
+                    ts: 5_000,
+                    platform: "qq".into(),
+                    scope: group.clone(),
+                    channel_id: "8899".into(),
+                    actor_id: "u1".into(),
+                    actor_name: "老王".into(),
+                    trust_tier: TrustTier::Member,
+                    kind: InboundEventKind::Message,
+                    text: Some("OLD-TYPO-SECRET".into()),
+                    reply_to_event_id: None,
+                    target_event_id: None,
+                    mentions_bot: false,
+                    attachments: vec![],
+                    reply_context: None,
+                    forward_context: None,
+                    media_group_id: None,
+                },
+                0.5,
+            )
+            .unwrap();
+        store
+            .append_inbound_event(
+                &InboundEvent {
+                    event_id: "ed-quote".into(),
+                    seq: None,
+                    ts: 5_100,
+                    platform: "qq".into(),
+                    scope: group.clone(),
+                    channel_id: "8899".into(),
+                    actor_id: "u2".into(),
+                    actor_name: "小李".into(),
+                    trust_tier: TrustTier::Member,
+                    kind: InboundEventKind::Message,
+                    text: Some("收到".into()),
+                    reply_to_event_id: Some("ed-orig".into()),
+                    target_event_id: None,
+                    mentions_bot: false,
+                    attachments: vec![],
+                    reply_context: Some(ReplyContext {
+                        target_event_id: "ed-orig".into(),
+                        author_id: Some("u1".into()),
+                        author_name: Some("老王".into()),
+                        snippet: Some("OLD-TYPO-SECRET".into()),
+                        ..Default::default()
+                    }),
+                    forward_context: None,
+                    media_group_id: None,
+                },
+                0.5,
+            )
+            .unwrap();
+        assert!(
+            store
+                .apply_message_edit(&group, "ed-orig", "u1", "FIXED-CLEAN-TEXT")
+                .unwrap()
+        );
+        let z3_after_edit = store.load_zone3_transcript_turns(&group, 60, None).unwrap();
+        let all_z3: String = z3_after_edit
+            .iter()
+            .map(|t| t.content.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !all_z3.contains("OLD-TYPO-SECRET") && all_z3.contains("FIXED-CLEAN-TEXT"),
+            "editing original message must refresh quoting snapshot in Zone 3: {all_z3}"
+        );
+    }
+
+    #[test]
+    fn chunking_preserves_people_cards_and_splits_lore_per_entry_with_priors() {
+        let people_md = "# People\n> IFC Policy: group-only\n\n## @u_wang\n- 称呼: 老王\n- 画像: 对花生过敏 [fact | ev:1]\n\n## @u_empty\n- （暂无）\n";
+        let people_chunks = split_markdown_chunks_for_file(WikiFilename::People, people_md);
+        assert_eq!(people_chunks.len(), 1);
+        assert_eq!(people_chunks[0].heading, "@u_wang");
+        assert!(people_chunks[0].raw_excerpt.contains("老王"));
+        assert!(people_chunks[0].raw_excerpt.contains("花生过敏"));
+        assert!((people_chunks[0].section_prior - 1.05).abs() < 1e-6);
+
+        // Oversized manually edited card (>600 chars) splits per bullet while keeping `- 称呼:` bound!
+        let long_fact = "很长的背景描述".repeat(120);
+        let big_people =
+            format!("## @u_big\n- 称呼: 铁柱\n- 画像: 喜欢钓鱼\n- 画像: {long_fact}\n");
+        let big_chunks = split_markdown_chunks_for_file(WikiFilename::People, &big_people);
+        assert!(big_chunks.len() >= 2);
+        for c in &big_chunks {
+            assert!(
+                c.raw_excerpt.contains("- 称呼: 铁柱"),
+                "every sub-chunk must preserve nickname binding: {}",
+                c.raw_excerpt
+            );
+        }
+
+        let lore_md = "# Lore\n> IFC Policy\n\n## Active Lore\n- （暂无）\n- 条目一：群内每周三开会\n  缩进补充说明\n<!-- pin -->\n- 置顶规则：周五吃火锅\n<!-- /pin -->\n\n## Retired Lore\n- 过期规则：以前吃烧烤\n";
+        let lore_chunks = split_markdown_chunks_for_file(WikiFilename::Lore, lore_md);
+        assert_eq!(
+            lore_chunks.len(),
+            3,
+            "template > and （暂无） must be skipped"
+        );
+        assert!(lore_chunks[0].raw_excerpt.contains("缩进补充说明"));
+        assert!((lore_chunks[0].section_prior - 1.15).abs() < 1e-6);
+        assert!(lore_chunks[1].raw_excerpt.contains("置顶规则"));
+        assert!((lore_chunks[1].section_prior - 1.15).abs() < 1e-6);
+        assert!(lore_chunks[2].raw_excerpt.contains("过期规则"));
+        assert!((lore_chunks[2].section_prior - 0.82).abs() < 1e-6);
+
+        let clean = format_wiki_embed_text("Active Lore", "- 对花生过敏 [fact | ev:12]");
+        assert_eq!(clean, "[Active Lore] - 对花生过敏");
+    }
+
+    #[test]
+    fn wiki_embedding_diff_gc_cas_toctou_and_as_of_seq_isolation() {
+        let dir = tempdir().unwrap();
+        let store =
+            ScopedMemoryStore::open_in_memory(dir.path(), ScopeFirewall::default()).unwrap();
+        let group = ActiveScope::group("qq", "4242").unwrap();
+        let fp = "test:embed:64:00000000";
+
+        let s1 = store
+            .append_inbound_event(
+                &InboundEvent {
+                    event_id: "e1".into(),
+                    seq: None,
+                    ts: 1_000,
+                    platform: "qq".into(),
+                    scope: group.clone(),
+                    channel_id: "4242".into(),
+                    actor_id: "u1".into(),
+                    actor_name: "老王".into(),
+                    trust_tier: TrustTier::Member,
+                    kind: InboundEventKind::Message,
+                    text: Some("第一条常驻事实".into()),
+                    reply_to_event_id: None,
+                    target_event_id: None,
+                    mentions_bot: false,
+                    attachments: vec![],
+                    reply_context: None,
+                    forward_context: None,
+                    media_group_id: None,
+                },
+                0.9,
+            )
+            .unwrap();
+        let s2 = store
+            .append_inbound_event(
+                &InboundEvent {
+                    event_id: "e2".into(),
+                    seq: None,
+                    ts: 2_000,
+                    platform: "qq".into(),
+                    scope: group.clone(),
+                    channel_id: "4242".into(),
+                    actor_id: "u1".into(),
+                    actor_name: "老王".into(),
+                    trust_tier: TrustTier::Member,
+                    kind: InboundEventKind::Message,
+                    text: Some("第二条将被撤回的秘密".into()),
+                    reply_to_event_id: None,
+                    target_event_id: None,
+                    mentions_bot: false,
+                    attachments: vec![],
+                    reply_context: None,
+                    forward_context: None,
+                    media_group_id: None,
+                },
+                0.9,
+            )
+            .unwrap();
+
+        let lore_v1 = format!(
+            "# Lore\n## Active Lore\n- 第一条常驻事实 [fact | ev:{s1}]\n- 第二条将被撤回的秘密 [fact | ev:{s2}]\n"
+        );
+        store
+            .atomic_write_wiki_with_cas(
+                &group.as_memory_scope(),
+                TrustTier::Owner,
+                &group.as_memory_scope(),
+                WikiFilename::Lore,
+                CasExpectation::Unchecked,
+                &lore_v1,
+                false,
+            )
+            .unwrap();
+
+        let pending = store.list_unembedded_wiki_chunks(fp, 16).unwrap();
+        assert_eq!(pending.len(), 2);
+        let unit = crate::memory::embedding::normalize_and_truncate_f32(&[1.0; 64], 64).unwrap();
+        let qvec = crate::memory::embedding::quantize_unit_i8(&unit);
+        let items: Vec<_> = pending
+            .iter()
+            .map(|p| (p.scope.clone(), p.chunk_hash.clone(), qvec.clone()))
+            .collect();
+        let inserted = store.upsert_wiki_embeddings_cas(fp, &items, 2_500).unwrap();
+        assert_eq!(inserted, 2);
+        assert_eq!(
+            store
+                .count_wiki_embeddings(&group.as_memory_scope(), fp)
+                .unwrap(),
+            2
+        );
+
+        // Save hash of the doomed bullet to test CAS TOCTOU guard after recall
+        let doomed_hash = pending
+            .iter()
+            .find(|p| p.embed_text.contains("第二条将被撤回的秘密"))
+            .unwrap()
+            .chunk_hash
+            .clone();
+
+        // Recall `e2`: diff GC must preserve `s1`'s vector (0 re-embed churn!) and atomically delete `s2`'s vector!
+        store
+            .tombstone_recall(&group, "e2", "u1", TrustTier::Member, 3_000)
+            .unwrap();
+        assert_eq!(
+            store
+                .count_wiki_embeddings(&group.as_memory_scope(), fp)
+                .unwrap(),
+            1,
+            "unchanged bullet vector must survive while recalled bullet vector is atomically deleted"
+        );
+        assert!(
+            store
+                .list_unembedded_wiki_chunks(fp, 16)
+                .unwrap()
+                .is_empty(),
+            "unchanged bullet must NOT require re-embedding!"
+        );
+
+        // Simulated in-flight HTTP writer tries to write the recalled bullet's vector -> CAS guard MUST drop it!
+        let resurrected = store
+            .upsert_wiki_embeddings_cas(fp, &[(group.to_key(), doomed_hash, qvec.clone())], 3_100)
+            .unwrap();
+        assert_eq!(
+            resurrected, 0,
+            "CAS guard must prevent TOCTOU vector resurrection"
+        );
+
+        // Now write a future wiki chunk at `seq = s3` and embed it; historical `as_of_seq = Some(s1)`
+        // MUST ignore live `memory_embeddings` so future wiki chunks never time-travel into replays!
+        let s3 = store
+            .append_inbound_event(
+                &InboundEvent {
+                    event_id: "e3".into(),
+                    seq: None,
+                    ts: 4_000,
+                    platform: "qq".into(),
+                    scope: group.clone(),
+                    channel_id: "4242".into(),
+                    actor_id: "u1".into(),
+                    actor_name: "老王".into(),
+                    trust_tier: TrustTier::Member,
+                    kind: InboundEventKind::Message,
+                    text: Some("未来事件 FUTURE-LORE-999".into()),
+                    reply_to_event_id: None,
+                    target_event_id: None,
+                    mentions_bot: false,
+                    attachments: vec![],
+                    reply_context: None,
+                    forward_context: None,
+                    media_group_id: None,
+                },
+                0.9,
+            )
+            .unwrap();
+        let lore_v2 = format!(
+            "# Lore\n## Active Lore\n- 第一条常驻事实 [fact | ev:{s1}]\n- 未来事件 FUTURE-LORE-999 [fact | ev:{s3}]\n"
+        );
+        store
+            .atomic_write_wiki_with_cas(
+                &group.as_memory_scope(),
+                TrustTier::Owner,
+                &group.as_memory_scope(),
+                WikiFilename::Lore,
+                CasExpectation::Unchecked,
+                &lore_v2,
+                false,
+            )
+            .unwrap();
+        let pending2 = store.list_unembedded_wiki_chunks(fp, 16).unwrap();
+        assert_eq!(
+            pending2.len(),
+            1,
+            "only the 1 newly added bullet should need embedding"
+        );
+        let items2: Vec<_> = pending2
+            .iter()
+            .map(|p| (p.scope.clone(), p.chunk_hash.clone(), qvec.clone()))
+            .collect();
+        store
+            .upsert_wiki_embeddings_cas(fp, &items2, 4_100)
+            .unwrap();
+
+        let dq = DenseQueryVector {
+            model_fingerprint: fp.to_string(),
+            vector: unit,
+            min_cosine: 0.5,
+        };
+        let past_res = store
+            .recall_with_options(
+                &group,
+                &RecallQuery {
+                    primary_text: "无关词".into(),
+                    ..Default::default()
+                },
+                &RecallFilter::default(),
+                Some(&dq),
+                Some(s1),
+                3,
+            )
+            .unwrap();
+        assert!(
+            past_res
+                .wiki_chunks
+                .iter()
+                .all(|w| !w.excerpt.contains("FUTURE-LORE-999")),
+            "as_of_seq replay must NEVER read live future vectors: {:?}",
+            past_res.wiki_chunks
+        );
+    }
+
+    #[test]
+    fn recall_filter_deduplicates_zone4_while_preserving_standalone_tool_index_access() {
+        let dir = tempdir().unwrap();
+        let store =
+            ScopedMemoryStore::open_in_memory(dir.path(), ScopeFirewall::default()).unwrap();
+        let group = ActiveScope::group("qq", "5151").unwrap();
+
+        let s1 = store
+            .append_inbound_event(
+                &InboundEvent {
+                    event_id: "z-ev1".into(),
+                    seq: None,
+                    ts: 1_000,
+                    platform: "qq".into(),
+                    scope: group.clone(),
+                    channel_id: "5151".into(),
+                    actor_id: "u1".into(),
+                    actor_name: "老王".into(),
+                    trust_tier: TrustTier::Member,
+                    kind: InboundEventKind::Message,
+                    text: Some("星际穿越电影讨论".into()),
+                    reply_to_event_id: None,
+                    target_event_id: None,
+                    mentions_bot: false,
+                    attachments: vec![],
+                    reply_context: None,
+                    forward_context: None,
+                    media_group_id: None,
+                },
+                0.9,
+            )
+            .unwrap();
+        store
+            .atomic_write_wiki_with_cas(
+                &group.as_memory_scope(),
+                TrustTier::Owner,
+                &group.as_memory_scope(),
+                WikiFilename::Index,
+                CasExpectation::Unchecked,
+                &format!(
+                    "# Index\n## Active Summary\n- 星际穿越是群置顶索引主题 [fact | ev:{s1}]\n"
+                ),
+                false,
+            )
+            .unwrap();
+        store
+            .atomic_write_wiki_with_cas(
+                &group.as_memory_scope(),
+                TrustTier::Owner,
+                &group.as_memory_scope(),
+                WikiFilename::People,
+                CasExpectation::Unchecked,
+                &format!("# People\n## @u1\n- 称呼: 老王\n- 画像: 热爱星际穿越 [fact | ev:{s1}]\n"),
+                false,
+            )
+            .unwrap();
+
+        let q = RecallQuery {
+            primary_text: "星际穿越".into(),
+            ..Default::default()
+        };
+        let z3_start = store.zone3_window_start_seq(&group, 60, None).unwrap();
+        let zone4_filter = RecallFilter {
+            exclude_index_md: true,
+            exclude_people_actor_ids: vec!["u1".into()],
+            exclude_events_from_seq: z3_start,
+            exclude_event_seqs: Vec::new(),
+            exclude_event_ids: vec!["z-ev1".into()],
+        };
+        let z4_res = store
+            .recall_with_options(&group, &q, &zone4_filter, None, None, 3)
+            .unwrap();
+        assert!(
+            z4_res.wiki_chunks.is_empty(),
+            "Zone4 must exclude INDEX.md and active speaker card"
+        );
+        assert!(
+            z4_res.transcript_excerpts.is_empty(),
+            "Zone4 must exclude Zone 3 self-echo"
+        );
+
+        // StandaloneTool mode (SlowWorker::memory_recall) keeps INDEX.md & people.md, excluding only source_event_ids
+        let tool_filter = RecallFilter {
+            exclude_index_md: false,
+            exclude_people_actor_ids: Vec::new(),
+            exclude_events_from_seq: None,
+            exclude_event_seqs: Vec::new(),
+            exclude_event_ids: vec!["z-ev1".into()],
+        };
+        let tool_res = store
+            .recall_with_options(&group, &q, &tool_filter, None, None, 3)
+            .unwrap();
+        assert!(
+            tool_res
+                .wiki_chunks
+                .iter()
+                .any(|w| w.filename == "INDEX.md"),
+            "SlowWorker StandaloneTool must still read INDEX.md"
+        );
+        assert!(
+            tool_res
+                .wiki_chunks
+                .iter()
+                .any(|w| w.filename == "people.md"),
+            "SlowWorker StandaloneTool must still read people.md"
+        );
+        assert!(
+            tool_res.transcript_excerpts.is_empty(),
+            "SlowWorker must still exclude triggering source_event_ids"
+        );
     }
 }

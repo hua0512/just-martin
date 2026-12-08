@@ -6,6 +6,72 @@ use tokio_util::sync::CancellationToken;
 const MAX_RESPONSE_BYTES: usize = 256 * 1024; // 256 KiB hard cap against OOM tarpit streams
 const MAX_EXTRACTED_CHARS: usize = 4_000;
 pub const MAX_IMAGE_BYTES: usize = 4 * 1024 * 1024; // 4 MiB hard cap for System-0 Vision downloads
+pub const MAX_AUDIO_BYTES: usize = 10 * 1024 * 1024; // 10 MiB hard cap for optional STT audio downloads
+pub const MAX_AUDIO_DURATION_SECS: u32 = 300; // 5 min cap for automatic voice transcription
+
+/// Optional OpenAI/Groq Whisper-compatible Speech-to-Text endpoint configuration.
+#[derive(Debug, Clone)]
+pub struct SttConfig {
+    pub endpoint: String,
+    pub api_key: Option<String>,
+    pub model: String,
+    pub language: Option<String>,
+}
+
+/// Sniffs actual image container magic bytes (`JPEG`, `PNG`, `GIF`, `WebP`) rather than blindly
+/// trusting HTTP `Content-Type` headers (handles Tencent CDN `application/octet-stream` safely
+/// while rejecting HTML/JSON error pages such as invalid-rkey responses and disguised SVGs).
+pub fn sniff_image_mime(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF {
+        Some("image/jpeg")
+    } else if bytes.len() >= 8 && bytes[..8] == [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A] {
+        Some("image/png")
+    } else if bytes.len() >= 6 && (&bytes[..6] == b"GIF87a" || &bytes[..6] == b"GIF89a") {
+        Some("image/gif")
+    } else if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        Some("image/webp")
+    } else {
+        None
+    }
+}
+
+/// Pure-Rust zero-dependency RFC 4648 base64 decoder (`unsafe_code = "forbid"` safe).
+pub fn decode_base64(input: &str) -> Option<Vec<u8>> {
+    let cleaned: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    if cleaned.is_empty() {
+        return Some(Vec::new());
+    }
+    if !cleaned.len().is_multiple_of(4) {
+        return None;
+    }
+    let val = |b: u8| -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    };
+    let mut out = Vec::with_capacity((cleaned.len() / 4) * 3);
+    for chunk in cleaned.as_chunks::<4>().0 {
+        let a = val(chunk[0])?;
+        let b = val(chunk[1])?;
+        out.push((a << 2) | (b >> 4));
+        if chunk[2] != b'=' {
+            let c = val(chunk[2])?;
+            out.push((b << 4) | (c >> 2));
+            if chunk[3] != b'=' {
+                let d = val(chunk[3])?;
+                out.push((c << 6) | d);
+            }
+        } else if chunk[3] != b'=' {
+            return None;
+        }
+    }
+    Some(out)
+}
 
 /// Pure-Rust zero-dependency RFC 4648 base64 encoder (`unsafe_code = "forbid"` safe).
 pub fn encode_base64(bytes: &[u8]) -> String {
@@ -73,15 +139,19 @@ pub async fn fetch_public_image_as_data_uri(
             .unwrap_or("")
             .trim()
             .to_ascii_lowercase();
-        let mime = match raw_ct.as_str() {
-            "image/jpeg" | "image/jpg" => "image/jpeg",
-            "image/png" => "image/png",
-            "image/webp" => "image/webp",
-            "image/gif" => "image/gif",
-            other => {
-                return Err(WebReadError::UnsupportedContentType(other.to_string()));
-            }
-        };
+        let header_allowed = matches!(
+            raw_ct.as_str(),
+            "" | "application/octet-stream"
+                | "binary/octet-stream"
+                | "image/jpeg"
+                | "image/jpg"
+                | "image/png"
+                | "image/webp"
+                | "image/gif"
+        );
+        if !header_allowed {
+            return Err(WebReadError::UnsupportedContentType(raw_ct));
+        }
 
         let mut buf = Vec::new();
         while let Some(chunk) = resp
@@ -99,6 +169,15 @@ pub async fn fetch_public_image_as_data_uri(
         if buf.is_empty() {
             return Err(WebReadError::Http("empty image body".to_string()));
         }
+        // Always verify actual magic bytes so Tencent CDN `application/octet-stream` passes
+        // while fake-header JSON/HTML error pages (`invalid rkey`) and SVGs are hard-rejected!
+        let Some(mime) = sniff_image_mime(&buf) else {
+            return Err(WebReadError::UnsupportedContentType(if raw_ct.is_empty() {
+                "unrecognized image magic bytes".to_string()
+            } else {
+                format!("{raw_ct} (invalid image magic bytes)")
+            }));
+        };
         let data_uri = format!("data:{mime};base64,{}", encode_base64(&buf));
         Ok((mime.to_string(), data_uri))
     };
@@ -441,11 +520,31 @@ mod tests {
         .await;
         assert!(matches!(img_err, Err(WebReadError::Security(_))));
 
-        // RFC 4648 base64 test vectors
+        // RFC 4648 base64 round-trip & image magic-byte sniffing
         assert_eq!(encode_base64(b""), "");
         assert_eq!(encode_base64(b"f"), "Zg==");
         assert_eq!(encode_base64(b"fo"), "Zm8=");
         assert_eq!(encode_base64(b"foo"), "Zm9v");
         assert_eq!(encode_base64(b"foobar"), "Zm9vYmFy");
+        assert_eq!(
+            decode_base64("Zm9vYmFy").as_deref(),
+            Some(b"foobar".as_slice())
+        );
+        assert_eq!(decode_base64("Zg==").as_deref(), Some(b"f".as_slice()));
+        assert_eq!(
+            sniff_image_mime(b"\x89PNG\r\n\x1a\nrest"),
+            Some("image/png")
+        );
+        assert_eq!(
+            sniff_image_mime(b"\xff\xd8\xff\xe0rest"),
+            Some("image/jpeg")
+        );
+        assert_eq!(sniff_image_mime(b"GIF89arest"), Some("image/gif"));
+        assert_eq!(
+            sniff_image_mime(b"RIFF\x00\x00\x00\x00WEBPrest"),
+            Some("image/webp")
+        );
+        assert_eq!(sniff_image_mime(br#"{"retcode":-5503010}"#), None);
+        assert_eq!(sniff_image_mime(b"<svg></svg>"), None);
     }
 }

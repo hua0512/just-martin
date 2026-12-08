@@ -1,11 +1,17 @@
 //! System-0-sandboxed skills & `ToolExecutor` for Slow-Brain multi-step `run_tool_loop`.
 
+pub mod asr;
+pub mod search;
 pub mod web_read;
 
-use crate::core::seams::{ToolCallContext, ToolExecutor, ToolSpec};
+use crate::core::seams::{
+    EmbeddingPurpose, EmbeddingSeam, SearchDepth, SearchInput, SearchSeam, ToolCallContext,
+    ToolExecutor, ToolSpec,
+};
 use crate::core::types::TrustTier;
 use crate::harness::firewall::{ScopeFirewall, escape_xml_text};
-use crate::memory::store::ScopedMemoryStore;
+use crate::memory::store::{DenseQueryVector, RecallFilter, RecallQuery, ScopedMemoryStore};
+use crate::skills::search::TavilySearchProvider;
 use crate::skills::web_read::fetch_public_url_sandboxed;
 use async_trait::async_trait;
 use std::sync::Arc;
@@ -15,7 +21,6 @@ use tokio_util::sync::CancellationToken;
 
 const MAX_WEB_DOC_PLAIN_CHARS: usize = 3_600;
 const MAX_RECALL_LINE_CHARS: usize = 360;
-const MAX_SEARCH_RESPONSE_BYTES: usize = 256 * 1024;
 const MAX_SCHEDULED_REMINDERS_PER_SCOPE: usize = 16;
 const MAX_SCHEDULED_REMINDERS_PER_ACTOR: usize = 3;
 const MAX_REMINDERS_PER_TASK_RUN: usize = 1;
@@ -85,8 +90,8 @@ pub struct SearchApiConfig {
 pub struct SandboxedToolExecutor {
     firewall: ScopeFirewall,
     memory: Arc<ScopedMemoryStore>,
-    search_cfg: Option<SearchApiConfig>,
-    search_client: reqwest::Client,
+    search: Option<Arc<dyn SearchSeam>>,
+    embedding: Option<Arc<dyn EmbeddingSeam>>,
 }
 
 impl SandboxedToolExecutor {
@@ -95,16 +100,42 @@ impl SandboxedToolExecutor {
         memory: Arc<ScopedMemoryStore>,
         search_cfg: Option<SearchApiConfig>,
     ) -> Self {
-        let search_client = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(4))
-            .timeout(Duration::from_secs(10))
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
+        let search: Option<Arc<dyn SearchSeam>> = search_cfg.map(|cfg| {
+            Arc::new(TavilySearchProvider::new(
+                "tavily-compat",
+                cfg.endpoint,
+                cfg.api_key,
+                SearchDepth::Basic,
+                Duration::from_secs(8),
+            )) as Arc<dyn SearchSeam>
+        });
+        Self::with_search_seam(firewall, memory, search)
+    }
+
+    pub fn with_search_seam(
+        firewall: ScopeFirewall,
+        memory: Arc<ScopedMemoryStore>,
+        search: Option<Arc<dyn SearchSeam>>,
+    ) -> Self {
         Self {
             firewall,
             memory,
-            search_cfg,
-            search_client,
+            search,
+            embedding: None,
+        }
+    }
+
+    pub fn with_seams(
+        firewall: ScopeFirewall,
+        memory: Arc<ScopedMemoryStore>,
+        search: Option<Arc<dyn SearchSeam>>,
+        embedding: Option<Arc<dyn EmbeddingSeam>>,
+    ) -> Self {
+        Self {
+            firewall,
+            memory,
+            search,
+            embedding,
         }
     }
 
@@ -118,99 +149,64 @@ impl SandboxedToolExecutor {
             inner: Arc::clone(self),
             allow_reminder_for_member,
             reminders_used: AtomicUsize::new(0),
+            committed_reminder_receipt: std::sync::Mutex::new(None),
         })
     }
 
     async fn run_web_search(
         &self,
         query: &str,
+        depth: SearchDepth,
         cancel: CancellationToken,
     ) -> Result<String, String> {
-        let Some(cfg) = self.search_cfg.as_ref() else {
-            return Err("web_search is not configured (set SEARCH_API_ENDPOINT)".to_string());
+        let Some(search) = self.search.as_ref() else {
+            return Err(
+                "web_search is not configured (configure roles.search or SEARCH_API_ENDPOINT)"
+                    .to_string(),
+            );
         };
-        let trimmed = query.trim();
-        if trimmed.is_empty() {
-            return Err("query must not be empty".to_string());
+        let out = search
+            .search(SearchInput {
+                query: query.to_string(),
+                max_results: 5,
+                depth,
+                cancel,
+            })
+            .await?;
+
+        let mut lines = Vec::new();
+        if let Some(ans) = out
+            .synthesized_answer
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let (clipped, _) = truncate_plain_chars(ans, 1_200);
+            lines.push(format!(
+                "<synthesized_answer provider=\"{}\">{}</synthesized_answer>",
+                escape_xml_text(&out.provider_used),
+                escape_xml_text(&clipped)
+            ));
         }
-
-        let fut = async {
-            let mut req = self
-                .search_client
-                .post(&cfg.endpoint)
-                .json(&serde_json::json!({
-                    "query": trimmed,
-                    "max_results": 5,
-                }));
-            if let Some(key) = cfg.api_key.as_deref().filter(|k| !k.is_empty()) {
-                req = req.bearer_auth(key);
-            }
-            let mut resp = req
-                .send()
-                .await
-                .map_err(|e| format!("search request failed: {e}"))?;
-            if !resp.status().is_success() {
-                return Err(format!("search API HTTP {}", resp.status()));
-            }
-            // Stream bounded response body (<= 256 KiB) to prevent memory exhaustion on oversized responses
-            let mut buf = Vec::new();
-            while let Some(chunk) = resp
-                .chunk()
-                .await
-                .map_err(|e| format!("search stream error: {e}"))?
-            {
-                let remaining = MAX_SEARCH_RESPONSE_BYTES.saturating_sub(buf.len());
-                if remaining == 0 {
-                    break;
-                }
-                if chunk.len() > remaining {
-                    buf.extend_from_slice(&chunk[..remaining]);
-                    break;
-                }
-                buf.extend_from_slice(&chunk);
-            }
-            let body: serde_json::Value =
-                serde_json::from_slice(&buf).map_err(|e| format!("invalid search JSON: {e}"))?;
-
-            let mut lines = Vec::new();
-            let results = body["results"]
-                .as_array()
-                .or_else(|| body["web"]["results"].as_array());
-            if let Some(arr) = results {
-                for item in arr.iter().take(5) {
-                    let (title, _) =
-                        truncate_plain_chars(item["title"].as_str().unwrap_or(""), 120);
-                    let (url, _) = truncate_plain_chars(item["url"].as_str().unwrap_or(""), 300);
-                    let raw_snip = item["content"]
-                        .as_str()
-                        .or_else(|| item["snippet"].as_str())
-                        .or_else(|| item["description"].as_str())
-                        .unwrap_or("");
-                    let (snippet, _) = truncate_plain_chars(raw_snip, 360);
-                    lines.push(format!(
-                        "<result url=\"{}\" title=\"{}\">{}</result>",
-                        escape_xml_text(&url),
-                        escape_xml_text(&title),
-                        escape_xml_text(&snippet)
-                    ));
-                }
-            }
-            if lines.is_empty() {
-                Ok("<search_results empty=\"true\"/>".to_string())
-            } else {
-                Ok(format!(
-                    "<search_results>\n{}\n</search_results>",
-                    lines.join("\n")
-                ))
-            }
-        };
-
-        tokio::select! {
-            _ = cancel.cancelled() => Err("cancelled".to_string()),
-            res = tokio::time::timeout(Duration::from_secs(8), fut) => match res {
-                Ok(inner) => inner,
-                Err(_) => Err("web_search timed out".to_string()),
-            }
+        for item in out.items.iter().take(5) {
+            let (title, _) = truncate_plain_chars(&item.title, 120);
+            let (url, _) = truncate_plain_chars(&item.url, 300);
+            let (snippet, _) = truncate_plain_chars(&item.snippet, 360);
+            lines.push(format!(
+                "<result url=\"{}\" title=\"{}\">{}</result>",
+                escape_xml_text(&url),
+                escape_xml_text(&title),
+                escape_xml_text(&snippet)
+            ));
+        }
+        if lines.is_empty() {
+            Ok("<search_results empty=\"true\"/>".to_string())
+        } else {
+            Ok(format!(
+                "<search_results provider=\"{}\">\n{}\n</search_results>",
+                escape_xml_text(&out.provider_used),
+                lines.join("\n")
+            ))
         }
     }
 
@@ -261,7 +257,7 @@ impl SandboxedToolExecutor {
                 }),
             });
         }
-        if self.search_cfg.is_some() {
+        if self.search.is_some() {
             specs.push(ToolSpec {
                 name: "web_search".to_string(),
                 description:
@@ -313,7 +309,7 @@ impl SandboxedToolExecutor {
                 let query = arguments["query"]
                     .as_str()
                     .ok_or_else(|| "missing string parameter `query`".to_string())?;
-                self.run_web_search(query, cancel).await
+                self.run_web_search(query, ctx.search_depth, cancel).await
             }
             "memory_recall" => {
                 let query = arguments["query"]
@@ -321,13 +317,66 @@ impl SandboxedToolExecutor {
                     .ok_or_else(|| "missing string parameter `query`".to_string())?
                     .to_string();
                 let limit = arguments["limit"].as_u64().unwrap_or(3).clamp(1, 5) as usize;
+                // StandaloneTool mode: SlowWorker does NOT receive Zone 2/3 or `people.md`, so KEEP
+                // `INDEX.md`, `people.md`, and recent events, excluding only triggering `source_event_ids`.
+                let mut exclude_ids = ctx.source_event_ids.clone();
+                if !ctx.trigger_event_id.is_empty() && !exclude_ids.contains(&ctx.trigger_event_id)
+                {
+                    exclude_ids.push(ctx.trigger_event_id.clone());
+                }
+                let filter = RecallFilter {
+                    exclude_index_md: false,
+                    exclude_people_actor_ids: Vec::new(),
+                    exclude_events_from_seq: None,
+                    exclude_event_seqs: Vec::new(),
+                    exclude_event_ids: exclude_ids,
+                };
+                let recall_query = RecallQuery {
+                    primary_text: query.clone(),
+                    reference_ts: Some(now_ms()),
+                    ..Default::default()
+                };
+                // Optional Stage B query embedding (strictly outside SQLite lock; fail-soft to pure FTS5)
+                let dense = if let Some(emb) = self.embedding.as_ref() {
+                    let q_clip: String = query.chars().take(300).collect();
+                    match emb
+                        .embed(
+                            &[q_clip],
+                            EmbeddingPurpose::Query,
+                            Duration::from_millis(500),
+                            cancel.clone(),
+                        )
+                        .await
+                    {
+                        Ok(mut out) if !out.vectors.is_empty() => Some(DenseQueryVector {
+                            model_fingerprint: out.model_fingerprint,
+                            vector: out.vectors.swap_remove(0),
+                            min_cosine: out.min_cosine,
+                        }),
+                        Ok(_) => None,
+                        Err(e) => {
+                            tracing::debug!(error = %e, "memory_recall query embedding failed; falling back to FTS5");
+                            None
+                        }
+                    }
+                } else {
+                    None
+                };
                 let mem = Arc::clone(&self.memory);
                 let scope = ctx.active_scope.clone();
-                let res =
-                    tokio::task::spawn_blocking(move || mem.recall(&scope, &query, None, limit))
-                        .await
-                        .map_err(|e| format!("join error: {e}"))?
-                        .map_err(|e| e.to_string())?;
+                let res = tokio::task::spawn_blocking(move || {
+                    mem.recall_with_options(
+                        &scope,
+                        &recall_query,
+                        &filter,
+                        dense.as_ref(),
+                        None,
+                        limit,
+                    )
+                })
+                .await
+                .map_err(|e| format!("join error: {e}"))?
+                .map_err(|e| e.to_string())?;
                 let mut lines = Vec::new();
                 for w in res.wiki_chunks {
                     let (excerpt, _) = truncate_plain_chars(&w.excerpt, MAX_RECALL_LINE_CHARS);
@@ -377,16 +426,18 @@ impl SandboxedToolExecutor {
                 let scope = ctx.active_scope.clone();
                 let channel_id = ctx.channel_id.clone();
                 let trig = ctx.trigger_event_id.clone();
+                let sources = ctx.source_event_ids.clone();
                 let req_id = ctx.requester_id.clone();
                 let tier = ctx.effective_tier;
                 let msg_c = msg.clone();
                 let tid_c = task_id.clone();
                 tokio::task::spawn_blocking(move || {
-                    mem.schedule_reminder_atomic(
+                    mem.schedule_reminder_atomic_with_sources(
                         &tid_c,
                         &scope,
                         &channel_id,
                         &trig,
+                        &sources,
                         &req_id,
                         tier,
                         &msg_c,
@@ -423,12 +474,15 @@ impl ToolExecutor for SandboxedToolExecutor {
     }
 }
 
-/// Per-`SlowWorker`-execution wrapper enforcing reminder-intent gating and max 1 reminder per task run
-/// (prevents indirect prompt injection from web pages spamming reminders or locking out scope quota).
+/// Per-`SlowWorker`-execution wrapper enforcing reminder-intent gating, max 1 reminder per task run
+/// (prevents indirect prompt injection from web pages spamming reminders or locking out scope quota),
+/// and committed side-effect receipts so mid-loop model failover never creates duplicate reminders
+/// or lies that a committed reminder failed.
 struct TaskScopedToolExecutor {
     inner: Arc<SandboxedToolExecutor>,
     allow_reminder_for_member: bool,
     reminders_used: AtomicUsize,
+    committed_reminder_receipt: std::sync::Mutex<Option<String>>,
 }
 
 #[async_trait]
@@ -438,6 +492,13 @@ impl ToolExecutor for TaskScopedToolExecutor {
             self.allow_reminder_for_member || effective_tier >= TrustTier::Trusted;
         self.inner
             .definitions_inner(effective_tier, include_reminder)
+    }
+
+    fn has_committed_side_effects(&self) -> bool {
+        self.committed_reminder_receipt
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
     }
 
     async fn execute(
@@ -465,9 +526,17 @@ impl ToolExecutor for TaskScopedToolExecutor {
                 .inner
                 .execute_inner(tool_name, arguments, ctx, cancel)
                 .await;
-            if res.is_err() {
-                // Refund slot on validation/policy error so the model can correct bad arguments in-turn
-                self.reminders_used.fetch_sub(1, Ordering::SeqCst);
+            match &res {
+                Ok(receipt) => {
+                    *self
+                        .committed_reminder_receipt
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()) = Some(receipt.clone());
+                }
+                Err(_) => {
+                    // Refund slot on validation/policy error so the model can correct bad arguments in-turn
+                    self.reminders_used.fetch_sub(1, Ordering::SeqCst);
+                }
             }
             return res;
         }
@@ -504,8 +573,10 @@ mod tests {
             active_scope: group.clone(),
             channel_id: "1001".into(),
             trigger_event_id: "ev-u".into(),
+            source_event_ids: vec!["ev-u".into()],
             requester_id: "stranger".into(),
             effective_tier: TrustTier::Unknown,
+            search_depth: SearchDepth::Basic,
         };
         assert!(
             exec.execute(
@@ -522,8 +593,10 @@ mod tests {
             active_scope: group.clone(),
             channel_id: "1001".into(),
             trigger_event_id: "ev-1".into(),
+            source_event_ids: vec!["ev-1".into()],
             requester_id: "u1".into(),
             effective_tier: TrustTier::Member,
+            search_depth: SearchDepth::Basic,
         };
         // Anti-SSRF blocks local web_read
         assert!(

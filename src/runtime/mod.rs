@@ -13,6 +13,8 @@ use crate::core::types::{
 use crate::harness::firewall::ScopeFirewall;
 use crate::harness::scheduler::{ChannelScheduler, DebounceConfig, ScheduledFrame};
 use crate::memory::dreaming::DreamingRunner;
+use crate::memory::embedding::EmbeddingIndexer;
+use crate::memory::store::{ReplyLookup, ScopedMemoryStore};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -65,6 +67,7 @@ type ActiveSlowMap = Arc<Mutex<HashMap<(String, String), ActiveSlowEntry>>>;
 pub struct RuntimeHandle {
     scheduler: ChannelScheduler,
     firewall: ScopeFirewall,
+    memory: Arc<ScopedMemoryStore>,
     active_slow_cancels: ActiveSlowMap,
 }
 
@@ -78,6 +81,19 @@ impl RuntimeHandle {
 
     pub fn firewall(&self) -> &ScopeFirewall {
         &self.firewall
+    }
+
+    /// Recall-safe local lookup for a replied-to message (runs off the async worker via `spawn_blocking`).
+    pub async fn lookup_reply_target(
+        &self,
+        scope: ActiveScope,
+        event_id: String,
+    ) -> Option<ReplyLookup> {
+        let mem = Arc::clone(&self.memory);
+        tokio::task::spawn_blocking(move || mem.lookup_reply_target(&scope, &event_id))
+            .await
+            .ok()
+            .and_then(Result::ok)
     }
 
     pub fn ingest(&self, ev: InboundEvent) {
@@ -136,6 +152,7 @@ impl AgentRuntime {
         let handle = RuntimeHandle {
             scheduler,
             firewall: engine.firewall.clone(),
+            memory: Arc::clone(&engine.memory),
             active_slow_cancels: Arc::clone(&active_slow_cancels),
         };
         let runtime = Self {
@@ -210,6 +227,15 @@ impl AgentRuntime {
                         }
                     }
                 }
+            })
+        });
+
+        // 2b. Optional Stage B Background Wiki Embedding Indexer (zero-lock, CAS-guarded, fail-soft)
+        let embed_handle = self.engine.embedding_seam().map(|emb| {
+            let mem = Arc::clone(&self.engine.memory);
+            let cancel = shutdown.clone();
+            tokio::spawn(async move {
+                EmbeddingIndexer::run_background_loop(mem, emb, cancel).await;
             })
         });
 
@@ -356,20 +382,36 @@ impl AgentRuntime {
                     let channel_id = pending.channel_id.clone();
                     let slow_cancel = global_shutdown.child_token();
 
-                    // Register `slow_key` in `active_slow_cancels` BEFORE checking `scheduled.cancel` and
-                    // BEFORE dropping `scheduled` (`InFlightGuard`), eliminating any window where a Recall
-                    // could miss both `in_flight` and `active_slow_cancels`!
-                    let slow_key = (scope_key.clone(), trigger_id.clone());
+                    // Register EVERY contributing burst `source_event_id` in `active_slow_cancels` with its
+                    // true author BEFORE checking `scheduled.cancel` and BEFORE dropping `scheduled`
+                    // (`InFlightGuard`), so recalling ANY message in a multi-speaker burst cancels cleanly!
+                    let mut source_authors = pending.task_input.source_event_authors.clone();
+                    for eid in &pending.task_input.source_event_ids {
+                        if !source_authors.iter().any(|(id, _)| id == eid) {
+                            source_authors.push((eid.clone(), pending.primary_actor_id.clone()));
+                        }
+                    }
+                    if !source_authors.iter().any(|(id, _)| id == &trigger_id) {
+                        source_authors.push((trigger_id.clone(), pending.primary_actor_id.clone()));
+                    }
+                    let source_ids: Vec<String> =
+                        source_authors.iter().map(|(id, _)| id.clone()).collect();
+                    let slow_keys: Vec<(String, String)> = source_ids
+                        .iter()
+                        .map(|eid| (scope_key.clone(), eid.clone()))
+                        .collect();
                     {
                         let mut guard = slow_map.lock().unwrap_or_else(|e| e.into_inner());
-                        guard.insert(
-                            slow_key.clone(),
-                            ActiveSlowEntry {
-                                requester_id: pending.primary_actor_id.clone(),
-                                requester_tier: pending.primary_tier,
-                                cancel: slow_cancel.clone(),
-                            },
-                        );
+                        for (eid, author_id) in &source_authors {
+                            guard.insert(
+                                (scope_key.clone(), eid.clone()),
+                                ActiveSlowEntry {
+                                    requester_id: author_id.clone(),
+                                    requester_tier: pending.primary_tier,
+                                    cancel: slow_cancel.clone(),
+                                },
+                            );
+                        }
                     }
 
                     let was_frame_cancelled = scheduled.cancel.is_cancelled();
@@ -381,18 +423,27 @@ impl AgentRuntime {
                     } else {
                         let mem_chk = Arc::clone(&engine.memory);
                         let sc = pending.scope.clone();
-                        let tid = trigger_id.clone();
-                        tokio::task::spawn_blocking(move || mem_chk.is_event_recalled(&sc, &tid))
-                            .await
-                            .ok()
-                            .and_then(Result::ok)
-                            .unwrap_or(false)
+                        let ids = source_ids.clone();
+                        tokio::task::spawn_blocking(move || {
+                            for eid in &ids {
+                                if mem_chk.is_event_recalled(&sc, eid)? {
+                                    return Ok::<_, crate::memory::store::MemoryError>(true);
+                                }
+                            }
+                            Ok(false)
+                        })
+                        .await
+                        .ok()
+                        .and_then(Result::ok)
+                        .unwrap_or(false)
                     };
 
                     if recalled_before_start {
                         slow_cancel.cancel();
                         let mut guard = slow_map.lock().unwrap_or_else(|e| e.into_inner());
-                        guard.remove(&slow_key);
+                        for key in &slow_keys {
+                            guard.remove(key);
+                        }
                         return;
                     }
 
@@ -405,7 +456,9 @@ impl AgentRuntime {
 
                     {
                         let mut guard = slow_map.lock().unwrap_or_else(|e| e.into_inner());
-                        guard.remove(&slow_key);
+                        for key in &slow_keys {
+                            guard.remove(key);
+                        }
                     }
 
                     match slow_res {
@@ -413,14 +466,19 @@ impl AgentRuntime {
                             if !slow_cancel.is_cancelled()
                                 && let Some(action) = slow_out.outbound
                             {
-                                // Final recall check immediately prior to sending detached slow output
+                                // Final recall check across ALL contributing burst events prior to sending
                                 let recalled_now = if let Some(ref plan) = slow_out.persistence_plan
                                 {
                                     let mem_chk = Arc::clone(&engine.memory);
                                     let sc = plan.scope.clone();
-                                    let tid = plan.reply_to_event_id.clone();
+                                    let ids = source_ids.clone();
                                     tokio::task::spawn_blocking(move || {
-                                        mem_chk.is_event_recalled(&sc, &tid)
+                                        for eid in &ids {
+                                            if mem_chk.is_event_recalled(&sc, eid)? {
+                                                return Ok::<_, crate::memory::store::MemoryError>(true);
+                                            }
+                                        }
+                                        Ok(false)
                                     })
                                     .await
                                     .ok()
@@ -468,6 +526,9 @@ impl AgentRuntime {
                 let _ = h.await;
             }
             if let Some(h) = dream_handle {
+                let _ = h.await;
+            }
+            if let Some(h) = embed_handle {
                 let _ = h.await;
             }
         };
@@ -770,6 +831,9 @@ mod tests {
             target_event_id: None,
             mentions_bot: true,
             attachments: vec![],
+            reply_context: None,
+            forward_context: None,
+            media_group_id: None,
         });
         handle.ingest(InboundEvent {
             event_id: "e2".into(),
@@ -787,6 +851,9 @@ mod tests {
             target_event_id: None,
             mentions_bot: false,
             attachments: vec![],
+            reply_context: None,
+            forward_context: None,
+            media_group_id: None,
         });
 
         tokio::time::sleep(Duration::from_millis(160)).await;
@@ -955,6 +1022,9 @@ mod tests {
             target_event_id: None,
             mentions_bot: true,
             attachments: vec![],
+            reply_context: None,
+            forward_context: None,
+            media_group_id: None,
         });
         tokio::time::sleep(Duration::from_millis(40)).await;
 
@@ -974,6 +1044,9 @@ mod tests {
             target_event_id: None,
             mentions_bot: true,
             attachments: vec![],
+            reply_context: None,
+            forward_context: None,
+            media_group_id: None,
         });
 
         tokio::time::sleep(Duration::from_millis(200)).await;
@@ -1083,6 +1156,9 @@ mod tests {
             target_event_id: None,
             mentions_bot,
             attachments: vec![],
+            reply_context: None,
+            forward_context: None,
+            media_group_id: None,
         };
 
         handle.ingest(mk("b1", "@martin 问你个事。", true));
@@ -1190,6 +1266,9 @@ mod tests {
                 target_event_id: None,
                 mentions_bot: true,
                 attachments: vec![],
+                reply_context: None,
+                forward_context: None,
+                media_group_id: None,
             });
         }
 
@@ -1206,6 +1285,181 @@ mod tests {
             peak.load(Ordering::SeqCst),
             2,
             "no more than max_concurrent_frames generations may overlap"
+        );
+    }
+
+    #[tokio::test]
+    async fn recalling_non_primary_burst_event_cancels_detached_slow_worker() {
+        struct AlwaysDelegateSlow;
+        #[async_trait]
+        impl DecisionSeam for AlwaysDelegateSlow {
+            fn provider_id(&self) -> &str {
+                "always-slow"
+            }
+            fn capabilities(&self) -> &DecisionCapabilities {
+                static CAPS: DecisionCapabilities = DecisionCapabilities {
+                    supports_native_batch: true,
+                    max_batch_questions: 16,
+                    supports_vision: false,
+                    supports_structured_input: true,
+                    locality: Locality::InProcess,
+                };
+                &CAPS
+            }
+            async fn evaluate(
+                &self,
+                _input: DecisionEvalInput,
+            ) -> Result<DecisionEvalOutput, SeamError> {
+                let mut probs = HashMap::new();
+                probs.insert("DELEGATE_TASK".into(), 0.96);
+                probs.insert("IGNORE".into(), 0.04);
+                let mut answers = HashMap::new();
+                answers.insert(
+                    "gate_action".into(),
+                    DecisionAnswer::Choice {
+                        status: AnswerStatus::Ok,
+                        choice: "DELEGATE_TASK".into(),
+                        raw_probabilities: probs.clone(),
+                        calibrated_probabilities: probs,
+                        entropy: 0.1,
+                    },
+                );
+                Ok(DecisionEvalOutput {
+                    answers,
+                    latency_ms: 1,
+                    provider_used: self.provider_id().into(),
+                    degraded_reason: None,
+                })
+            }
+        }
+
+        struct CancellableSlowLlm;
+        #[async_trait]
+        impl LlmSeam for CancellableSlowLlm {
+            async fn generate_text(
+                &self,
+                input: GenerateTextInput,
+            ) -> Result<GenerateTextOutput, SeamError> {
+                tokio::select! {
+                    _ = input.cancel.cancelled() => Err(SeamError::Cancelled),
+                    _ = tokio::time::sleep(Duration::from_millis(300)) => Ok(GenerateTextOutput {
+                        text: r#"{"conclusion":"不该发出的慢脑结果","exact_anchors":[]}"#.into(),
+                        usage: TokenUsage::default(),
+                    }),
+                }
+            }
+        }
+
+        let dir = tempdir().unwrap();
+        let fw = ScopeFirewall::default();
+        let store = Arc::new(ScopedMemoryStore::open_in_memory(dir.path(), fw.clone()).unwrap());
+        let router = Arc::new(DecisionRouter::new(
+            vec![Arc::new(AlwaysDelegateSlow)],
+            Duration::from_millis(200),
+        ));
+        let engine = Arc::new(SocialEngine::new(
+            fw,
+            Arc::clone(&store),
+            router,
+            Arc::new(CancellableSlowLlm),
+            "persona".into(),
+        ));
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let adapter = Arc::new(RecordingAdapter::new(Arc::clone(&sent)));
+        let group = ActiveScope::group("test-sim", "burst-rec").unwrap();
+        let cfg = RuntimeConfig {
+            debounce: DebounceConfig {
+                group_base: Duration::from_millis(25),
+                group_extended: Duration::from_millis(35),
+                private_base: Duration::from_millis(25),
+                private_extended: Duration::from_millis(35),
+                hard_cap: Duration::from_millis(50),
+            },
+            reminder_poll_interval: None,
+            dream_interval: None,
+            send_max_retries: 1,
+            defer_slow_worker: true,
+            shadow: false,
+            max_concurrent_frames: 4,
+        };
+
+        let (runtime, handle) = AgentRuntime::new(engine, adapter, cfg);
+        let shutdown = CancellationToken::new();
+        let rt_task = tokio::spawn(runtime.run(shutdown.clone()));
+
+        // Burst `[e1, e2]`: `e2` carries `@martin` and becomes `primary_event_id`, while `e1`
+        // contributed sensitive context into `slow_goal`!
+        handle.ingest(InboundEvent {
+            event_id: "e1".into(),
+            seq: None,
+            ts: now_ms(),
+            platform: "test-sim".into(),
+            scope: group.clone(),
+            channel_id: "burst-rec".into(),
+            actor_id: "u1".into(),
+            actor_name: "老王".into(),
+            trust_tier: TrustTier::Member,
+            kind: InboundEventKind::Message,
+            text: Some("这是我要撤回的敏感背景信息".into()),
+            reply_to_event_id: None,
+            target_event_id: None,
+            mentions_bot: false,
+            attachments: vec![],
+            reply_context: None,
+            forward_context: None,
+            media_group_id: None,
+        });
+        handle.ingest(InboundEvent {
+            event_id: "e2".into(),
+            seq: None,
+            ts: now_ms(),
+            platform: "test-sim".into(),
+            scope: group.clone(),
+            channel_id: "burst-rec".into(),
+            actor_id: "u1".into(),
+            actor_name: "老王".into(),
+            trust_tier: TrustTier::Member,
+            kind: InboundEventKind::Message,
+            text: Some("@martin 帮我调研一下这个。".into()),
+            reply_to_event_id: None,
+            target_event_id: None,
+            mentions_bot: true,
+            attachments: vec![],
+            reply_context: None,
+            forward_context: None,
+            media_group_id: None,
+        });
+
+        // Wait for debounce to flush and detached slow task to start running, then recall NON-PRIMARY `e1`!
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        handle.ingest(InboundEvent {
+            event_id: "rec-e1".into(),
+            seq: None,
+            ts: now_ms(),
+            platform: "test-sim".into(),
+            scope: group,
+            channel_id: "burst-rec".into(),
+            actor_id: "u1".into(),
+            actor_name: "老王".into(),
+            trust_tier: TrustTier::Member,
+            kind: InboundEventKind::Recall,
+            text: None,
+            reply_to_event_id: None,
+            target_event_id: Some("e1".into()),
+            mentions_bot: false,
+            attachments: vec![],
+            reply_context: None,
+            forward_context: None,
+            media_group_id: None,
+        });
+
+        tokio::time::sleep(Duration::from_millis(320)).await;
+        shutdown.cancel();
+        let _ = rt_task.await;
+
+        assert!(
+            sent.lock().unwrap().is_empty(),
+            "recalling non-primary burst event e1 MUST cancel the detached slow task and send nothing!"
         );
     }
 }

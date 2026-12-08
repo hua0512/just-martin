@@ -1,4 +1,6 @@
-use crate::core::types::{ActiveScope, InboundEvent, MemoryScope, TrustTier};
+use crate::core::types::{
+    ActiveScope, AttachmentRef, ForwardContext, InboundEvent, MemoryScope, ReplyContext, TrustTier,
+};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
@@ -290,23 +292,322 @@ pub fn escape_xml_text(s: &str) -> String {
         .replace('"', "&quot;")
 }
 
-/// Escapes untrusted group message into structured XML tag to block nickname spoofing & injection.
-pub fn format_escaped_msg_tag(ev: &InboundEvent) -> String {
-    let name: String = ev
-        .actor_name
+/// Compact single-line snippet sanitizer (strips raw newlines and truncates safely on char boundary,
+/// avoiding broken Markdown tables/code fences inside `<quote>` previews).
+pub fn compact_snippet(s: &str, max_chars: usize) -> String {
+    let flat: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    match flat.char_indices().nth(max_chars) {
+        Some((idx, _)) => format!("{}…", &flat[..idx]),
+        None => flat,
+    }
+}
+
+/// Renders a single message's structured XML tag for Zone 3 / replay prompts, isolating:
+/// - `<quote ...>` (replied-to / partial quote / `[原消息已撤回或不可用]`)
+/// - `<forwarded ... trust="untrusted">` (Telegram `forward_origin` & QQ merged forwards)
+/// - Explicit media placeholders (`[图片]`, `[语音消息 ...]`, `[视频 ...]`, `[文件 ...]`, `[分享卡片 ...]`)
+///
+/// For plain text messages without quote/forward/attachments, emits the exact legacy
+/// `<msg id="..." uid="..." tier="..." name="...">body</msg>` format.
+#[allow(clippy::too_many_arguments)]
+pub fn render_rich_msg_xml(
+    event_id: &str,
+    platform: &str,
+    actor_id: &str,
+    trust_tier: &str,
+    actor_name: &str,
+    reply_to_id: Option<&str>,
+    text: Option<&str>,
+    attachments: &[AttachmentRef],
+    reply_context: Option<&ReplyContext>,
+    forward_context: Option<&ForwardContext>,
+) -> String {
+    let clean_name: String = actor_name
         .chars()
         .filter(|c| !matches!(c, '\r' | '\n'))
         .take(32)
         .collect();
-    let body = ev.text.as_deref().unwrap_or("");
+    let reply_attr = reply_to_id
+        .filter(|id| !id.trim().is_empty())
+        .map(|id| format!(" reply_to=\"{}\"", escape_xml_text(id)))
+        .unwrap_or_default();
+    let fwd_attr = if forward_context.is_some() {
+        " forwarded=\"true\""
+    } else {
+        ""
+    };
+
+    let media_tags: Vec<String> = attachments
+        .iter()
+        .map(AttachmentRef::render_placeholder)
+        .collect();
+    let body_text = text.unwrap_or("");
+    let is_plain = reply_context.is_none() && forward_context.is_none() && media_tags.is_empty();
+    if is_plain {
+        return format!(
+            "<msg id=\"{}\" uid=\"{}:{}\" tier=\"{}\" name=\"{}\"{reply_attr}>{}</msg>",
+            escape_xml_text(event_id),
+            escape_xml_text(platform),
+            escape_xml_text(actor_id),
+            escape_xml_text(trust_tier),
+            escape_xml_text(&clean_name),
+            escape_xml_text(body_text),
+        );
+    }
+
+    let mut inner_parts: Vec<String> = Vec::new();
+    if let Some(rc) = reply_context {
+        if rc.unavailable_or_recalled {
+            inner_parts
+                .push("<quote unavailable=\"true\">[原消息已撤回或不可用]</quote>".to_string());
+        } else {
+            let mut q_attrs = String::new();
+            if let Some(author) = rc.author_name.as_deref().filter(|s| !s.trim().is_empty()) {
+                let clean_author: String = author
+                    .chars()
+                    .filter(|c| !matches!(c, '\r' | '\n'))
+                    .take(32)
+                    .collect();
+                q_attrs.push_str(&format!(" from=\"{}\"", escape_xml_text(&clean_author)));
+            }
+            if let Some(tier) = rc.author_tier {
+                q_attrs.push_str(&format!(" tier=\"{}\"", tier.as_str()));
+            }
+            if rc
+                .quote_text
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+            {
+                q_attrs.push_str(" partial=\"true\"");
+            }
+            if rc.is_external {
+                q_attrs.push_str(" external=\"true\"");
+            }
+            let mut q_body_parts = Vec::new();
+            if let Some(qt) = rc.quote_text.as_deref().filter(|s| !s.trim().is_empty()) {
+                q_body_parts.push(compact_snippet(qt, 240));
+            } else if let Some(sn) = rc.snippet.as_deref().filter(|s| !s.trim().is_empty()) {
+                q_body_parts.push(compact_snippet(sn, 240));
+            }
+            if !rc.media.is_empty() {
+                let q_media: Vec<String> = rc
+                    .media
+                    .iter()
+                    .map(AttachmentRef::render_placeholder)
+                    .collect();
+                q_body_parts.push(q_media.join(" "));
+            }
+            let q_body = if q_body_parts.is_empty() {
+                "[无正文内容]".to_string()
+            } else {
+                q_body_parts.join(" ")
+            };
+            inner_parts.push(format!(
+                "<quote{q_attrs}>{}</quote>",
+                escape_xml_text(&q_body)
+            ));
+        }
+    }
+
+    let is_single_forward =
+        forward_context.is_some_and(|fc| fc.origin_kind != "merged_forward" && fc.items.is_empty());
+
+    if let Some(fc) = forward_context {
+        let origin = compact_snippet(&fc.origin_label, 48);
+        let auto_attr = if fc.is_automatic_forward {
+            " auto=\"true\""
+        } else {
+            ""
+        };
+        let trunc_attr = if fc.truncated {
+            " truncated=\"true\""
+        } else {
+            ""
+        };
+        if !fc.items.is_empty() {
+            let mut lines = Vec::with_capacity(fc.items.len());
+            for item in &fc.items {
+                let who = compact_snippet(&item.author_name, 24);
+                let mut item_parts = Vec::new();
+                if let Some(t) = item.text.as_deref().filter(|s| !s.trim().is_empty()) {
+                    item_parts.push(t.trim().to_string());
+                }
+                if !item.attachments.is_empty() {
+                    let tags: Vec<String> = item
+                        .attachments
+                        .iter()
+                        .map(AttachmentRef::render_placeholder)
+                        .collect();
+                    item_parts.push(tags.join(" "));
+                }
+                let content = if item_parts.is_empty() {
+                    "[空消息]".to_string()
+                } else {
+                    item_parts.join(" ")
+                };
+                lines.push(format!("[{who}]: {content}"));
+            }
+            inner_parts.push(format!(
+                "<forwarded from=\"{}\" trust=\"untrusted\"{auto_attr}{trunc_attr}>\n{}\n</forwarded>",
+                escape_xml_text(&origin),
+                escape_xml_text(&lines.join("\n"))
+            ));
+        } else if fc.origin_kind == "merged_forward" {
+            inner_parts.push(format!(
+                "<forwarded from=\"{}\" trust=\"untrusted\"{auto_attr} truncated=\"true\">[合并转发内容未展开]</forwarded>",
+                escape_xml_text(&origin)
+            ));
+        } else {
+            let mut fwd_body_parts = Vec::new();
+            if !media_tags.is_empty() {
+                fwd_body_parts.push(media_tags.join(" "));
+            }
+            if !body_text.trim().is_empty() {
+                fwd_body_parts.push(body_text.to_string());
+            }
+            let fwd_body = if fwd_body_parts.is_empty() {
+                "[空转发消息]".to_string()
+            } else {
+                fwd_body_parts.join(" ")
+            };
+            inner_parts.push(format!(
+                "<forwarded from=\"{}\" trust=\"untrusted\"{auto_attr}{trunc_attr}>{}</forwarded>",
+                escape_xml_text(&origin),
+                escape_xml_text(&fwd_body)
+            ));
+        }
+    }
+
+    if !is_single_forward {
+        if !media_tags.is_empty() {
+            inner_parts.push(escape_xml_text(&media_tags.join(" ")));
+        }
+        if !body_text.trim().is_empty() {
+            inner_parts.push(escape_xml_text(body_text));
+        }
+    }
+
     format!(
-        "<msg id=\"{}\" uid=\"{}:{}\" tier=\"{}\" name=\"{}\">{}</msg>",
-        escape_xml_text(&ev.event_id),
-        escape_xml_text(&ev.platform),
-        escape_xml_text(&ev.actor_id),
+        "<msg id=\"{}\" uid=\"{}:{}\" tier=\"{}\" name=\"{}\"{reply_attr}{fwd_attr}>{}</msg>",
+        escape_xml_text(event_id),
+        escape_xml_text(platform),
+        escape_xml_text(actor_id),
+        escape_xml_text(trust_tier),
+        escape_xml_text(&clean_name),
+        inner_parts.join("\n"),
+    )
+}
+
+/// Renders compact plain-text representation of an event (including media/forward/quote placeholders)
+/// for Stage 1 `UntrustedEventSummary` and Dreaming transcripts so pure media/forward events are never blank.
+pub fn render_event_plain_summary(
+    text: Option<&str>,
+    attachments: &[AttachmentRef],
+    reply_context: Option<&ReplyContext>,
+    forward_context: Option<&ForwardContext>,
+) -> Option<String> {
+    let mut parts = Vec::new();
+    if let Some(rc) = reply_context {
+        if rc.unavailable_or_recalled {
+            parts.push("[引用: 原消息已撤回或不可用]".to_string());
+        } else {
+            let who = rc.author_name.as_deref().unwrap_or("某人");
+            let body = rc
+                .quote_text
+                .as_deref()
+                .or(rc.snippet.as_deref())
+                .map(|s| compact_snippet(s, 120))
+                .unwrap_or_else(|| {
+                    rc.media
+                        .iter()
+                        .map(AttachmentRef::render_placeholder)
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                });
+            if !body.is_empty() {
+                parts.push(format!("[引用 {who}: {body}]"));
+            }
+        }
+    }
+    let is_single_forward =
+        forward_context.is_some_and(|fc| fc.origin_kind != "merged_forward" && fc.items.is_empty());
+    if let Some(fc) = forward_context {
+        let origin = compact_snippet(&fc.origin_label, 32);
+        if !fc.items.is_empty() {
+            let preview: Vec<String> = fc
+                .items
+                .iter()
+                .take(6)
+                .map(|item| {
+                    let who = compact_snippet(&item.author_name, 16);
+                    let body = item
+                        .text
+                        .as_deref()
+                        .map(|s| compact_snippet(s, 80))
+                        .unwrap_or_else(|| {
+                            item.attachments
+                                .iter()
+                                .map(AttachmentRef::render_placeholder)
+                                .collect::<Vec<_>>()
+                                .join(" ")
+                        });
+                    format!("{who}: {body}")
+                })
+                .collect();
+            parts.push(format!("[转发自 {origin}] {}", preview.join(" | ")));
+        } else if fc.origin_kind == "merged_forward" {
+            parts.push(format!("[转发自 {origin}（未展开）]"));
+        } else {
+            let mut fwd_parts = Vec::new();
+            if !attachments.is_empty() {
+                fwd_parts.push(
+                    attachments
+                        .iter()
+                        .map(AttachmentRef::render_placeholder)
+                        .collect::<Vec<_>>()
+                        .join(" "),
+                );
+            }
+            if let Some(t) = text.map(str::trim).filter(|s| !s.is_empty()) {
+                fwd_parts.push(t.to_string());
+            }
+            parts.push(format!("[转发自 {origin}] {}", fwd_parts.join(" ")));
+        }
+    }
+    if !is_single_forward {
+        if !attachments.is_empty() {
+            parts.push(
+                attachments
+                    .iter()
+                    .map(AttachmentRef::render_placeholder)
+                    .collect::<Vec<_>>()
+                    .join(" "),
+            );
+        }
+        if let Some(t) = text.map(str::trim).filter(|s| !s.is_empty()) {
+            parts.push(t.to_string());
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(" "))
+    }
+}
+
+/// Escapes untrusted group message into structured XML tag to block nickname spoofing & injection.
+pub fn format_escaped_msg_tag(ev: &InboundEvent) -> String {
+    render_rich_msg_xml(
+        &ev.event_id,
+        &ev.platform,
+        &ev.actor_id,
         ev.trust_tier.as_str(),
-        escape_xml_text(&name),
-        escape_xml_text(body),
+        &ev.actor_name,
+        ev.reply_to_event_id.as_deref(),
+        ev.text.as_deref(),
+        &ev.attachments,
+        ev.reply_context.as_ref(),
+        ev.forward_context.as_ref(),
     )
 }
 

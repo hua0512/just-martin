@@ -168,13 +168,15 @@ impl TrustTier {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AttachmentKind {
     Image,
     Sticker,
+    Voice,
     Audio,
     Video,
+    Animation,
     File,
     Link,
 }
@@ -187,6 +189,265 @@ pub struct AttachmentRef {
     pub phash: Option<String>,
     pub mime_type: Option<String>,
     pub caption: Option<String>,
+    /// Platform-stable deduplication key (e.g. Telegram `file_unique_id` or QQ `emoji_id`).
+    #[serde(default)]
+    pub file_unique_id: Option<String>,
+    #[serde(default)]
+    pub file_name: Option<String>,
+    #[serde(default)]
+    pub file_size: Option<u64>,
+    #[serde(default)]
+    pub duration_secs: Option<u32>,
+    /// Static preview thumbnail (`data:image/...;base64,...` or platform file_id before hydration).
+    #[serde(default)]
+    pub thumbnail_url: Option<String>,
+    /// Verified STT transcript (for Voice/Audio), sticker label, or share-card title/summary.
+    #[serde(default)]
+    pub summary: Option<String>,
+    /// True for animated/video stickers (`.tgs` / `.webm`) that cannot be sent raw to static VLMs.
+    #[serde(default)]
+    pub is_animated: bool,
+}
+
+impl AttachmentRef {
+    pub fn new(kind: AttachmentKind) -> Self {
+        Self {
+            kind,
+            local_path: None,
+            url: None,
+            phash: None,
+            mime_type: None,
+            caption: None,
+            file_unique_id: None,
+            file_name: None,
+            file_size: None,
+            duration_secs: None,
+            thumbnail_url: None,
+            summary: None,
+            is_animated: false,
+        }
+    }
+
+    /// Short machine-readable tag for Stage 1 `UntrustedEventSummary` (e.g. `"image"`, `"voice:12s"`).
+    pub fn short_tag(&self) -> String {
+        match self.kind {
+            AttachmentKind::Image => "image".to_string(),
+            AttachmentKind::Sticker => {
+                if self.is_animated {
+                    "sticker:animated".to_string()
+                } else {
+                    "sticker".to_string()
+                }
+            }
+            AttachmentKind::Voice => match self.duration_secs {
+                Some(d) => format!("voice:{d}s"),
+                None => "voice".to_string(),
+            },
+            AttachmentKind::Audio => match self.duration_secs {
+                Some(d) => format!("audio:{d}s"),
+                None => "audio".to_string(),
+            },
+            AttachmentKind::Video => match self.duration_secs {
+                Some(d) => format!("video:{d}s"),
+                None => "video".to_string(),
+            },
+            AttachmentKind::Animation => "animation".to_string(),
+            AttachmentKind::File => "file".to_string(),
+            AttachmentKind::Link => "share_card".to_string(),
+        }
+    }
+
+    /// Human- and LLM-readable inline placeholder rendered into Zone 3 & Stage 1 so pure non-text
+    /// messages are never invisible even when Vision/STT/video decoding is unavailable.
+    pub fn render_placeholder(&self) -> String {
+        let dur = self
+            .duration_secs
+            .map(|d| format!(" {d}s"))
+            .unwrap_or_default();
+        let size = self.file_size.map(format_compact_bytes).unwrap_or_default();
+        match self.kind {
+            AttachmentKind::Image => match self.file_name.as_deref().filter(|s| !s.is_empty()) {
+                Some(name) => format!("[图片: {name}]"),
+                None => "[图片]".to_string(),
+            },
+            AttachmentKind::Sticker => {
+                let label = self
+                    .summary
+                    .as_deref()
+                    .or(self.caption.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                match (self.is_animated, label) {
+                    (true, Some(l)) => format!("[动态表情: {l}]"),
+                    (true, None) => "[动态表情]".to_string(),
+                    (false, Some(l)) => format!("[表情: {l}]"),
+                    (false, None) => "[表情]".to_string(),
+                }
+            }
+            AttachmentKind::Voice => match self
+                .summary
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(tx) => format!("[语音转文字{dur}: {tx}]"),
+                None => format!("[语音消息{dur}，未开启语音转文字]"),
+            },
+            AttachmentKind::Audio => {
+                let name = self
+                    .file_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                match (
+                    self.summary
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty()),
+                    name,
+                ) {
+                    (Some(tx), _) => format!("[音频转文字{dur}: {tx}]"),
+                    (None, Some(n)) => format!("[音频: {n}{dur}{size}]"),
+                    (None, None) => format!("[音频{dur}{size}]"),
+                }
+            }
+            AttachmentKind::Video => {
+                let has_thumb = self.thumbnail_url.as_deref().is_some_and(|u| {
+                    let t = u.trim();
+                    !t.is_empty() && t != "[inline_data_uri_redacted]"
+                });
+                let suffix = if has_thumb {
+                    "，仅可见封面缩略图"
+                } else {
+                    "，暂无法播放视频"
+                };
+                match self
+                    .file_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    Some(n) => format!("[视频: {n}{dur}{size}{suffix}]"),
+                    None => format!("[视频{dur}{size}{suffix}]"),
+                }
+            }
+            AttachmentKind::Animation => {
+                let has_thumb = self.thumbnail_url.as_deref().is_some_and(|u| {
+                    let t = u.trim();
+                    !t.is_empty() && t != "[inline_data_uri_redacted]"
+                });
+                if has_thumb {
+                    format!("[动图/GIF{dur}，仅可见封面缩略图]")
+                } else {
+                    format!("[动图/GIF{dur}]")
+                }
+            }
+            AttachmentKind::File => {
+                let name = self
+                    .file_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("未命名文件");
+                format!("[文件: {name}{size}]")
+            }
+            AttachmentKind::Link => {
+                let title = self
+                    .summary
+                    .as_deref()
+                    .or(self.caption.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("分享卡片");
+                match self
+                    .url
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
+                {
+                    Some(u) => format!("[分享卡片: {title} ({u})]"),
+                    None => format!("[分享卡片: {title}]"),
+                }
+            }
+        }
+    }
+}
+
+fn format_compact_bytes(bytes: u64) -> String {
+    if bytes == 0 {
+        String::new()
+    } else if bytes >= 1024 * 1024 {
+        format!(" {:.1}MB", bytes as f64 / (1024.0 * 1024.0))
+    } else if bytes >= 1024 {
+        format!(" {}KB", bytes / 1024)
+    } else {
+        format!(" {bytes}B")
+    }
+}
+
+/// Structured context for a quoted / replied-to message (unifying Telegram `reply_to_message` /
+/// `quote` / `external_reply`, QQ `reply` + `get_msg`, and local recall-safe SQLite lookup).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ReplyContext {
+    pub target_event_id: String,
+    #[serde(default)]
+    pub author_id: Option<String>,
+    #[serde(default)]
+    pub author_name: Option<String>,
+    #[serde(default)]
+    pub author_tier: Option<TrustTier>,
+    /// Partial highlighted quote (`msg.quote.text` on Telegram) — takes precedence over full snippet.
+    #[serde(default)]
+    pub quote_text: Option<String>,
+    /// Compact snippet of the replied-to message body.
+    #[serde(default)]
+    pub snippet: Option<String>,
+    /// True when replying to a message from another chat or forum topic (`external_reply`).
+    #[serde(default)]
+    pub is_external: bool,
+    /// True when the target was recalled (tombstoned) or unavailable; text/media MUST stay empty.
+    #[serde(default)]
+    pub unavailable_or_recalled: bool,
+    /// Attachments on the replied-to message (enables inspecting quoted photos/stickers).
+    #[serde(default)]
+    pub media: Vec<AttachmentRef>,
+}
+
+/// One entry inside a merged/multi-message forward (e.g. QQ OneBot `get_forward_msg`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ForwardedItem {
+    pub author_name: String,
+    #[serde(default)]
+    pub author_id: Option<String>,
+    #[serde(default)]
+    pub ts: Option<i64>,
+    #[serde(default)]
+    pub text: Option<String>,
+    #[serde(default)]
+    pub attachments: Vec<AttachmentRef>,
+}
+
+/// Structured provenance for forwarded messages (Telegram `forward_origin` / `is_automatic_forward`
+/// and QQ OneBot `forward` merged chat records).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ForwardContext {
+    /// Human-readable origin label (e.g. `"Alice"`, `"channel:Rust Weekly"`, `"合并转发(4条)"`).
+    pub origin_label: String,
+    /// Origin kind: `"user"` | `"hidden_user"` | `"chat"` | `"channel"` | `"merged_forward"`.
+    #[serde(default)]
+    pub origin_kind: String,
+    /// True for Telegram `is_automatic_forward` (linked channel posts synced to discussion groups).
+    #[serde(default)]
+    pub is_automatic_forward: bool,
+    /// True if nested/oversized forward expansion hit safety caps or was skipped.
+    #[serde(default)]
+    pub truncated: bool,
+    /// Optional platform forward resource ID (e.g. OneBot `forward.data.id`) used for async expansion.
+    #[serde(default)]
+    pub forward_id: Option<String>,
+    /// Flattened bounded entries for merged forwards (`items.is_empty()` for single-message Telegram forwards).
+    #[serde(default)]
+    pub items: Vec<ForwardedItem>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -230,6 +491,32 @@ pub struct InboundEvent {
     pub target_event_id: Option<String>,
     pub mentions_bot: bool,
     pub attachments: Vec<AttachmentRef>,
+    #[serde(default)]
+    pub reply_context: Option<ReplyContext>,
+    #[serde(default)]
+    pub forward_context: Option<ForwardContext>,
+    #[serde(default)]
+    pub media_group_id: Option<String>,
+}
+
+impl InboundEvent {
+    pub fn is_forwarded(&self) -> bool {
+        self.forward_context.is_some()
+    }
+
+    pub fn is_automatic_forward(&self) -> bool {
+        self.forward_context
+            .as_ref()
+            .is_some_and(|f| f.is_automatic_forward)
+    }
+
+    /// True when this event is a single-message forward (Telegram `forward_origin`) where `self.text`
+    /// itself is third-party forwarded content rather than a direct comment typed by the forwarder.
+    pub fn is_single_message_forward(&self) -> bool {
+        self.forward_context
+            .as_ref()
+            .is_some_and(|f| f.origin_kind != "merged_forward" && f.items.is_empty())
+    }
 }
 
 /// Aggregated burst frame produced after deterministic Debounce.
@@ -295,7 +582,7 @@ pub struct DecisionCapabilities {
 pub struct DecisionMediaPart {
     pub phash: String,
     pub mime_type: String,
-    /// Resized <= 512px URL or base64 data URI.
+    /// System-0 Anti-SSRF verified, magic-byte checked (`<= 4 MiB`) base64 `data:image/...` URI or candidate URL.
     pub data_or_url: String,
 }
 
@@ -307,6 +594,16 @@ pub struct UntrustedEventSummary {
     pub mentions_bot: bool,
     pub reply_to_bot: bool,
     pub text: Option<String>,
+    #[serde(default)]
+    pub has_media: bool,
+    #[serde(default)]
+    pub attachment_tags: Vec<String>,
+    #[serde(default)]
+    pub is_forwarded: bool,
+    #[serde(default)]
+    pub is_automatic_forward: bool,
+    #[serde(default)]
+    pub reply_summary: Option<String>,
 }
 
 /// Trust-partitioned shared context for `DecisionSeam::evaluate`.
@@ -453,6 +750,16 @@ impl WikiFilename {
             Self::Lore => "lore.md",
             Self::Timeline => "timeline.md",
             Self::People => "people.md",
+        }
+    }
+
+    pub fn from_str_name(s: &str) -> Option<Self> {
+        match s {
+            "INDEX.md" => Some(Self::Index),
+            "lore.md" => Some(Self::Lore),
+            "timeline.md" => Some(Self::Timeline),
+            "people.md" => Some(Self::People),
+            _ => None,
         }
     }
 }
@@ -682,12 +989,74 @@ pub struct GateModulation {
 // System 2 Four-Zone Prompt & Single-Turn Eval Snapshot
 // ============================================================================
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LlmTier {
+    /// Daily conversational persona (`VoiceFast`, zero tools, natural tone, KV-cache optimized).
     Fast,
+    /// Lightweight 1–3 step tool calling (`FastTools`: reminders, memory_recall, quick search/read).
+    FastTools,
+    /// Deep multi-step planning, research, and exact artifacts (`PlannerStrong`).
     Strong,
+    /// Multimodal image/sticker/video-thumbnail understanding (`Vision`).
     Vision,
+    /// Offline batch memory distillation (`Dreaming`, decoupled from live SLA).
+    Dreaming,
+}
+
+/// Alias emphasizing capability-based model routing (`voiceFast`, `fastTools`, `plannerStrong`, `vision`, `dreaming`).
+pub type ModelRole = LlmTier;
+
+impl LlmTier {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Fast => "voice_fast",
+            Self::FastTools => "fast_tools",
+            Self::Strong => "planner_strong",
+            Self::Vision => "vision",
+            Self::Dreaming => "dreaming",
+        }
+    }
+
+    /// Ordered cross-role fallback preferences when a role has no explicitly configured provider.
+    /// Note: `Vision` deliberately does NOT fall back to `Fast` here so callers can retry text-only cleanly.
+    pub fn fallback_roles(self) -> &'static [Self] {
+        match self {
+            Self::Fast => &[Self::FastTools, Self::Strong],
+            Self::FastTools => &[Self::Strong, Self::Fast],
+            Self::Strong => &[Self::FastTools, Self::Fast],
+            Self::Vision => &[Self::Strong],
+            Self::Dreaming => &[Self::Strong, Self::Fast],
+        }
+    }
+}
+
+/// Task complexity tier used by `SlowWorker` to route lightweight 1–3 step tool calls (`FastTool`)
+/// separately from multi-step research/planning/code-artifact jobs (`DeepPlan`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskComplexity {
+    /// 1–3 step quick tools (`schedule_reminder`, `memory_recall`, single `web_search` / `web_read`).
+    FastTool,
+    /// Multi-step deep research, media analysis, or runnable code/config artifacts (`DELEGATE_ARTIFACT`).
+    #[default]
+    DeepPlan,
+}
+
+impl TaskComplexity {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::FastTool => "fast_tool",
+            Self::DeepPlan => "deep_plan",
+        }
+    }
+
+    pub fn llm_tier(self) -> LlmTier {
+        match self {
+            Self::FastTool => LlmTier::FastTools,
+            Self::DeepPlan => LlmTier::Strong,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

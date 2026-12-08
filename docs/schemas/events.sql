@@ -133,10 +133,32 @@ CREATE TABLE IF NOT EXISTS wiki_chunks (
   heading        TEXT NOT NULL,
   raw_excerpt    TEXT NOT NULL,
   text_segmented TEXT NOT NULL,
-  source_sha256  TEXT NOT NULL
+  source_sha256  TEXT NOT NULL,
+  chunk_hash     TEXT NOT NULL DEFAULT '',
+  section_prior  REAL NOT NULL DEFAULT 1.0
 );
 
 CREATE INDEX IF NOT EXISTS idx_wiki_chunks_scope_file ON wiki_chunks(scope, filename);
+CREATE INDEX IF NOT EXISTS idx_wiki_chunks_scope_hash ON wiki_chunks(scope, chunk_hash);
+
+-- 100% rebuildable, zero-plaintext derived vector projection for optional Stage B hybrid recall.
+-- Keyed by `(scope, source_kind, source_key)` (for wiki: `source_key = chunk_hash`), so unchanged
+-- entries keep their vectors across Dreaming rewrites while recalled/edited/forgotten entries are
+-- deleted atomically in the same SQLite transaction.
+CREATE TABLE IF NOT EXISTS memory_embeddings (
+  scope             TEXT NOT NULL,
+  source_kind       TEXT NOT NULL CHECK (source_kind IN ('wiki', 'event')),
+  source_key        TEXT NOT NULL,
+  source_sha256     TEXT NOT NULL,
+  model_fingerprint TEXT NOT NULL,
+  dims              INTEGER NOT NULL CHECK (dims BETWEEN 64 AND 1536),
+  vec_i8            BLOB NOT NULL,
+  updated_at        INTEGER NOT NULL,
+  PRIMARY KEY (scope, source_kind, source_key)
+);
+
+CREATE INDEX IF NOT EXISTS idx_mem_emb_scope_model
+  ON memory_embeddings(scope, source_kind, model_fingerprint);
 
 CREATE VIRTUAL TABLE IF NOT EXISTS wiki_chunks_fts USING fts5(
   heading,
@@ -186,20 +208,21 @@ CREATE TABLE IF NOT EXISTS actor_stance (
 -- 4. Async Slow-Brain Worker Tasks & Intraday Scheduled Reminders
 -- ============================================================================
 CREATE TABLE IF NOT EXISTS worker_tasks (
-  task_id          TEXT PRIMARY KEY,
-  scope            TEXT NOT NULL CHECK (scope LIKE 'group/%/%' OR scope LIKE 'private/%/%'),
-  channel_id       TEXT NOT NULL DEFAULT '',
-  trigger_event_id TEXT NOT NULL,
-  requester_id     TEXT NOT NULL,
-  effective_tier   TEXT NOT NULL CHECK (effective_tier IN ('OWNER','TRUSTED','MEMBER','UNKNOWN','BOT')),
-  goal             TEXT NOT NULL,
-  skills_loaded    TEXT NOT NULL DEFAULT '[]',
-  status           TEXT NOT NULL CHECK (status IN ('QUEUED','SCHEDULED','RUNNING','FOLDED','FAILED','CANCELLED')),
-  run_at           INTEGER,
-  folded_result    TEXT,
-  raw_trace_path   TEXT,
-  created_at       INTEGER NOT NULL,
-  finished_at      INTEGER
+  task_id               TEXT PRIMARY KEY,
+  scope                 TEXT NOT NULL CHECK (scope LIKE 'group/%/%' OR scope LIKE 'private/%/%'),
+  channel_id            TEXT NOT NULL DEFAULT '',
+  trigger_event_id      TEXT NOT NULL,
+  source_event_ids_json TEXT NOT NULL DEFAULT '[]',
+  requester_id          TEXT NOT NULL,
+  effective_tier        TEXT NOT NULL CHECK (effective_tier IN ('OWNER','TRUSTED','MEMBER','UNKNOWN','BOT')),
+  goal                  TEXT NOT NULL,
+  skills_loaded         TEXT NOT NULL DEFAULT '[]',
+  status                TEXT NOT NULL CHECK (status IN ('QUEUED','SCHEDULED','RUNNING','FOLDED','FAILED','CANCELLED')),
+  run_at                INTEGER,
+  folded_result         TEXT,
+  raw_trace_path        TEXT,
+  created_at            INTEGER NOT NULL,
+  finished_at           INTEGER
 );
 
 CREATE INDEX IF NOT EXISTS idx_worker_scope_status ON worker_tasks(scope, status);

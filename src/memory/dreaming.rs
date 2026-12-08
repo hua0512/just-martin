@@ -196,8 +196,8 @@ impl DreamingRunner {
                      规则：\n\
                      1. 必须返回严格 JSON：{{\"index_md\": string|null, \"lore_or_timeline_md\": string|null, \"people_patches\": {{\"<actor_id>\": [\"- 称呼: ...\", \"- 画像: ... [fact|claim|opinion | ev:SEQ]\"]}}}}。\n\
                      2. `index_md` 严格控制在 400 tokens 以内；条目附带 `[fact|claim|opinion | ev:<seq>]`（ev 编号必须来自下方日志）。\n\
-                     3. `UNKNOWN` 发言最高标 `claim`，`BOT` 发言禁止晋升为事实；如果后文出现“开玩笑/逗你玩”辟谣，禁止写入事实。\n\
-                     3b. `people_patches` 中某成员卡片的 `fact` 只能引用该成员本人的发言；别人对其的描述、转述或调侃最高标 `claim`。\n\
+                     3. `UNKNOWN` 发言或任何转发消息（`[转发自 ...]`）最高标 `claim`，`BOT` 发言禁止晋升为事实；如果后文出现“开玩笑/逗你玩”辟谣，禁止写入事实。\n\
+                     3b. `people_patches` 中某成员卡片的 `fact` 只能引用该成员本人直接说出的非转发发言；别人对其的描述、转述、调侃最高标 `claim`。\n\
                      4. 仅输出变动文件，无需变动填 null 或空对象。\n\
                      5. 不要直接删除 `index_md` / `lore_or_timeline_md` 里已有的条目。需要淘汰或腾出篇幅时，把原句一字不改地移到 `## Retired Lore`（群）或 `## Chronology`（私聊）；一次改写或删除过多旧条目，整次更新会被拒绝。",
                     scope.to_key()
@@ -215,7 +215,7 @@ impl DreamingRunner {
                 let llm_out = match self
                     .llm
                     .generate_text(GenerateTextInput {
-                        tier: LlmTier::Strong,
+                        tier: LlmTier::Dreaming,
                         prompt: FourZonePrompt {
                             static_prefix: system_prompt,
                             low_freq_memory_block: String::new(),
@@ -256,19 +256,47 @@ impl DreamingRunner {
 
                         // Prepare ALL candidate file contents first, then validate & commit atomically in ONE batch
                         // (eliminates partial multi-file writes if `lore.md` or `people.md` fails guardrails!).
-                        let filtered_index = patch
+                        let demote_untrusted_facts =
+                            |doc: &str, existing_doc: &str| -> Result<String, MemoryError> {
+                                let existing_set: HashSet<&str> =
+                                    existing_doc.lines().map(str::trim).collect();
+                                let mut out_lines = Vec::new();
+                                for line in doc.lines() {
+                                    if !existing_set.contains(line.trim())
+                                        && line.to_ascii_lowercase().contains("[fact")
+                                        && !mem_w.line_cites_only_direct_trusted_messages(
+                                            &scope_w, line,
+                                        )?
+                                    {
+                                        out_lines.push(demote_fact_tags(line));
+                                    } else {
+                                        out_lines.push(line.to_string());
+                                    }
+                                }
+                                Ok(format!("{}\n", out_lines.join("\n")))
+                            };
+
+                        let filtered_index = match patch
                             .index_md
                             .as_deref()
                             .filter(|s| !s.trim().is_empty())
                             .map(strip_override_directive_lines)
-                            .filter(|s| !s.trim().is_empty());
+                            .filter(|s| !s.trim().is_empty())
+                        {
+                            Some(s) => Some(demote_untrusted_facts(&s, &index_md)?),
+                            None => None,
+                        };
 
-                        let filtered_sec = patch
+                        let filtered_sec = match patch
                             .lore_or_timeline_md
                             .as_deref()
                             .filter(|s| !s.trim().is_empty())
                             .map(strip_override_directive_lines)
-                            .filter(|s| !s.trim().is_empty());
+                            .filter(|s| !s.trim().is_empty())
+                        {
+                            Some(s) => Some(demote_untrusted_facts(&s, &sec_md)?),
+                            None => None,
+                        };
 
                         // Supervised forgetting: `INDEX.md` and lore/timeline are rewritten whole,
                         // so check what each rewrite would erase. An entry moved verbatim to the
@@ -825,6 +853,9 @@ mod tests {
                     target_event_id: None,
                     mentions_bot: true,
                     attachments: vec![],
+                    reply_context: None,
+                    forward_context: None,
+                    media_group_id: None,
                 },
                 1.0,
             )
@@ -849,6 +880,9 @@ mod tests {
                     target_event_id: None,
                     mentions_bot: false,
                     attachments: vec![],
+                    reply_context: None,
+                    forward_context: None,
+                    media_group_id: None,
                 },
                 0.1,
             )
@@ -959,6 +993,9 @@ mod tests {
                     target_event_id: None,
                     mentions_bot: false,
                     attachments: vec![],
+                    reply_context: None,
+                    forward_context: None,
+                    media_group_id: None,
                 },
                 0.8,
             )
@@ -1099,6 +1136,9 @@ mod tests {
                     target_event_id: None,
                     mentions_bot: true,
                     attachments: vec![],
+                    reply_context: None,
+                    forward_context: None,
+                    media_group_id: None,
                 },
                 1.0,
             )
@@ -1124,6 +1164,9 @@ mod tests {
                     target_event_id: None,
                     mentions_bot: false,
                     attachments: vec![],
+                    reply_context: None,
+                    forward_context: None,
+                    media_group_id: None,
                 },
                 0.1,
             )
@@ -1253,6 +1296,9 @@ mod tests {
             target_event_id: None,
             mentions_bot: false,
             attachments: vec![],
+            reply_context: None,
+            forward_context: None,
+            media_group_id: None,
         }
     }
 
@@ -1412,5 +1458,120 @@ mod tests {
                 .contains("- 旧事实8")
         );
         assert!(store.get_dream_cursor(&group).unwrap() >= seq);
+    }
+
+    #[tokio::test]
+    async fn forwarded_message_cannot_back_people_card_facts() {
+        use crate::core::types::ForwardContext;
+
+        let dir = tempdir().unwrap();
+        let store = Arc::new(
+            ScopedMemoryStore::open_in_memory(dir.path(), ScopeFirewall::default()).unwrap(),
+        );
+        let group = ActiveScope::group("telegram", "-10099").unwrap();
+
+        // Alice forwards someone else's message ("我刚辞职准备移居火星"):
+        // even though Alice (`u_alice`) is the message actor, it is forwarded third-party text
+        // and MUST NOT harden into a `[fact]` on Alice's people.md card!
+        let fwd_seq = store
+            .append_inbound_event(
+                &InboundEvent {
+                    event_id: "tg-fwd-1".into(),
+                    seq: None,
+                    ts: now_ms(),
+                    platform: "telegram".into(),
+                    scope: group.clone(),
+                    channel_id: "-10099".into(),
+                    actor_id: "u_alice".into(),
+                    actor_name: "Alice".into(),
+                    trust_tier: TrustTier::Member,
+                    kind: InboundEventKind::Message,
+                    text: Some("我刚辞职准备移居火星".into()),
+                    reply_to_event_id: None,
+                    target_event_id: None,
+                    mentions_bot: false,
+                    attachments: vec![],
+                    reply_context: None,
+                    forward_context: Some(ForwardContext {
+                        origin_label: "channel:Tech News".into(),
+                        origin_kind: "channel".into(),
+                        ..Default::default()
+                    }),
+                    media_group_id: None,
+                },
+                0.9,
+            )
+            .unwrap();
+
+        // 1. Direct store write attempting `[fact | ev:<fwd_seq>]` MUST be rejected on ALL wiki files
+        //    (`people.md`, `INDEX.md`, `lore.md`)!
+        let bad_people = format!(
+            "# Group People Cards\n\n## @u_alice\n- 刚辞职准备移居火星 [fact | ev:{fwd_seq}]\n"
+        );
+        for (fname, body) in [
+            (WikiFilename::People, bad_people.as_str()),
+            (
+                WikiFilename::Index,
+                &format!("# Index\n- 火星新闻 [fact | ev:{fwd_seq}]\n"),
+            ),
+            (
+                WikiFilename::Lore,
+                &format!("# Lore\n## Active Lore\n- 火星传闻 [fact | ev:{fwd_seq}]\n"),
+            ),
+        ] {
+            assert!(
+                store
+                    .atomic_write_wiki_with_cas(
+                        &group.as_memory_scope(),
+                        TrustTier::Trusted,
+                        &group.as_memory_scope(),
+                        fname,
+                        CasExpectation::Unchecked,
+                        body,
+                        false,
+                    )
+                    .is_err(),
+                "store must reject {fname:?} [fact] citing a forwarded message"
+            );
+        }
+
+        // 2. DreamingRunner automatically demotes forwarded `[fact]` to `[claim]` across `INDEX.md`,
+        //    `lore.md`, AND `people.md` without aborting the batch!
+        struct ForwardFactDreamLlm(i64);
+        #[async_trait]
+        impl LlmSeam for ForwardFactDreamLlm {
+            async fn generate_text(
+                &self,
+                _input: GenerateTextInput,
+            ) -> Result<GenerateTextOutput, SeamError> {
+                Ok(GenerateTextOutput {
+                    text: serde_json::json!({
+                        "index_md": format!("# Index\n- 火星计划 [fact | ev:{}]", self.0),
+                        "lore_or_timeline_md": format!("# Lore\n## Active Lore\n- 火星公告 [fact | ev:{}]", self.0),
+                        "people_patches": {
+                            "u_alice": [format!("- 刚辞职准备移居火星 [fact | ev:{}]", self.0)]
+                        }
+                    })
+                    .to_string(),
+                    usage: TokenUsage::default(),
+                })
+            }
+        }
+
+        let runner =
+            DreamingRunner::new(Arc::clone(&store), Arc::new(ForwardFactDreamLlm(fwd_seq)));
+        let out = runner
+            .run_once(None, CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(out.scope_errors.is_empty(), "{:?}", out.scope_errors);
+        let group_dir = dir.path().join("groups").join("telegram").join("-10099");
+        for fname in ["INDEX.md", "lore.md", "people.md"] {
+            let content = fs::read_to_string(group_dir.join(fname)).unwrap();
+            assert!(
+                content.contains(&format!("[claim | ev:{fwd_seq}]")) && !content.contains("[fact"),
+                "Dreaming must demote forwarded [fact] to [claim] in {fname}: {content}"
+            );
+        }
     }
 }
