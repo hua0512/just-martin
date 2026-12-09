@@ -333,6 +333,12 @@ pub async fn run_local_sim(
         if let Some(out) = outcome.outbound {
             let _ = adapter.send(out).await;
         }
+        for extra in outcome.extra_outbounds {
+            let _ = adapter.send(extra).await;
+        }
+        if let Some(followup) = outcome.followup_outbound {
+            let _ = adapter.send(followup).await;
+        }
     }
     Ok(())
 }

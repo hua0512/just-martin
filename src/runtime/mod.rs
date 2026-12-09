@@ -502,6 +502,24 @@ impl AgentRuntime {
                             tracing::warn!(error = %e, "failed to commit delivered bot_reply");
                         }
 
+                        // Additional paced text bubbles (`#2..N`) when multi-bubble is enabled
+                        if !outcome.extra_outbounds.is_empty() {
+                            let src_ids = outcome
+                                .persistence_plan
+                                .as_ref()
+                                .map(|p| p.source_event_ids.as_slice())
+                                .unwrap_or(&[]);
+                            deliver_extra_text_bubbles(
+                                &engine,
+                                &adapter,
+                                outcome.extra_outbounds,
+                                src_ids,
+                                retries,
+                                &child_cancel,
+                            )
+                            .await;
+                        }
+
                         // Paired follow-up Sticker delivery (cancellation-guarded human pacing, no double loop-guard!)
                         if let Some(followup) = outcome.followup_outbound {
                             let src_ids = outcome
@@ -691,6 +709,17 @@ impl AgentRuntime {
                                     {
                                         tracing::warn!(error = %e, "failed to commit detached slow reply");
                                     }
+                                    if !slow_out.extra_outbounds.is_empty() {
+                                        deliver_extra_text_bubbles(
+                                            &engine,
+                                            &adapter,
+                                            slow_out.extra_outbounds,
+                                            &source_ids,
+                                            retries,
+                                            &slow_cancel,
+                                        )
+                                        .await;
+                                    }
                                     if let Some(followup) = slow_out.followup_outbound {
                                         deliver_followup_sticker(
                                             &engine,
@@ -747,6 +776,67 @@ impl AgentRuntime {
         {
             tracing::warn!("shutdown drain timed out; aborting remaining background tasks");
             active_tasks.abort_all();
+        }
+    }
+}
+
+/// Delivers follow-up text bubbles (`#2..N`) for casual multi-bubble replies with realistic
+/// human typing pauses, cancellation checks, and Recall TOCTOU checks before each bubble.
+async fn deliver_extra_text_bubbles(
+    engine: &Arc<SocialEngine>,
+    adapter: &Arc<dyn AdapterSeam>,
+    bubbles: Vec<OutboundAction>,
+    source_event_ids: &[String],
+    max_retries: usize,
+    cancel: &CancellationToken,
+) {
+    for action in bubbles {
+        if cancel.is_cancelled() {
+            return;
+        }
+        let OutboundAction::Text {
+            ref scope,
+            ref channel_id,
+            ref text,
+            typing_delay_ms,
+            ..
+        } = action
+        else {
+            continue;
+        };
+        let pause_ms = typing_delay_ms.unwrap_or(650).clamp(300, 1_500);
+        let _ = adapter
+            .set_typing(channel_id, Duration::from_millis(pause_ms))
+            .await;
+        tokio::select! {
+            _ = cancel.cancelled() => return,
+            _ = tokio::time::sleep(Duration::from_millis(pause_ms)) => {}
+        }
+        if cancel.is_cancelled() || engine.has_any_recalled_event(scope, source_event_ids).await {
+            return;
+        }
+        let sc = scope.clone();
+        let ch = channel_id.clone();
+        let txt = text.clone();
+        let send_action = OutboundAction::Text {
+            scope: sc.clone(),
+            channel_id: ch.clone(),
+            text: txt.clone(),
+            reply_to_event_id: None,
+            typing_delay_ms: None,
+        };
+        if let Some(receipt) = deliver_outbound(adapter, send_action, max_retries, cancel).await
+            && let Err(e) = engine
+                .commit_extra_bubble_delivery(
+                    &sc,
+                    &ch,
+                    &txt,
+                    source_event_ids,
+                    receipt.message_id.as_deref(),
+                )
+                .await
+        {
+            tracing::warn!(error = %e, "failed to commit extra multi-bubble text");
         }
     }
 }

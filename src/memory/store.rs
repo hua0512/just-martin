@@ -1170,6 +1170,29 @@ impl ScopedMemoryStore {
         )
     }
 
+    /// Persists a follow-up text bubble from a multi-bubble casual turn (`event_type = 'bot_followup'`).
+    /// Appears in Zone 3 as `assistant` and matches `is_reply_to_bot`, while NOT double-counting
+    /// `count_recent_bot_replies` (1 logical turn = 1 speaking-fatigue increment).
+    pub fn append_bot_followup_with_id(
+        &self,
+        scope: &ActiveScope,
+        channel_id: &str,
+        sent_event_id: Option<&str>,
+        text: &str,
+        ts: i64,
+    ) -> Result<i64, MemoryError> {
+        self.append_internal_event(
+            scope,
+            channel_id,
+            "bot_followup",
+            "OWNER",
+            None,
+            sent_event_id,
+            text,
+            ts,
+        )
+    }
+
     /// Persists a read-only message sent by a sibling bot sharing the same platform account
     /// (e.g. Karta link previews observed via OneBot `message_sent`). Deduplicates automatically
     /// against `just-martin`'s own `bot_reply` rows via `(scope, event_id)`, renders in Zone 3 as
@@ -1659,7 +1682,7 @@ impl ScopedMemoryStore {
             let row: Option<(i64, String)> = tx
                 .query_row(
                     "SELECT seq, actor_id FROM events
-                     WHERE scope = ?1 AND event_id = ?2 AND event_type IN ('message', 'bot_reply', 'external_self_msg')",
+                     WHERE scope = ?1 AND event_id = ?2 AND event_type IN ('message', 'bot_reply', 'bot_followup', 'external_self_msg')",
                     params![scope_key, target_event_id],
                     |r| Ok((r.get(0)?, r.get(1)?)),
                 )
@@ -2913,7 +2936,7 @@ impl ScopedMemoryStore {
             .query_row(
                 "SELECT COUNT(*) FROM events
                  WHERE scope = ?1 AND seq >= ?2 AND seq <= ?3 AND recalled_at IS NULL
-                   AND event_type IN ('message', 'bot_reply', 'external_self_msg', 'compaction', 'worker_fold')
+                   AND event_type IN ('message', 'bot_reply', 'bot_followup', 'external_self_msg', 'compaction', 'worker_fold')
                    AND (text_content IS NOT NULL OR (event_type = 'message' AND payload_json != '{}' AND payload_json != ''))",
                 params![active_scope.to_key(), anchor_seq, max_seq],
                 |r| r.get::<_, i64>(0),
@@ -2933,7 +2956,7 @@ impl ScopedMemoryStore {
             .query_row(
                 "SELECT seq FROM events
                  WHERE scope = ?1 AND seq >= ?2 AND seq <= ?3 AND recalled_at IS NULL
-                   AND event_type IN ('message', 'bot_reply', 'external_self_msg', 'compaction', 'worker_fold')
+                   AND event_type IN ('message', 'bot_reply', 'bot_followup', 'external_self_msg', 'compaction', 'worker_fold')
                    AND (text_content IS NOT NULL OR (event_type = 'message' AND payload_json != '{}' AND payload_json != ''))
                  ORDER BY seq ASC LIMIT 1 OFFSET ?4",
                 params![active_scope.to_key(), anchor_seq, max_seq, offset as i64],
@@ -2969,7 +2992,7 @@ impl ScopedMemoryStore {
             "SELECT COALESCE(actor_name, actor_id), text_content
              FROM events
              WHERE scope = ?1 AND seq <= ?2 AND recalled_at IS NULL
-               AND event_type IN ('message', 'bot_reply', 'external_self_msg')
+               AND event_type IN ('message', 'bot_reply', 'bot_followup', 'external_self_msg')
                AND text_content IS NOT NULL AND TRIM(text_content) != ''
              ORDER BY seq DESC
              LIMIT ?3",
@@ -3124,7 +3147,7 @@ impl ScopedMemoryStore {
             .query_row(
                 "SELECT COUNT(*) FROM events
                  WHERE scope = ?1 AND seq >= ?2 AND seq <= ?3 AND recalled_at IS NULL
-                   AND event_type IN ('message', 'bot_reply', 'external_self_msg', 'compaction', 'worker_fold')
+                   AND event_type IN ('message', 'bot_reply', 'bot_followup', 'external_self_msg', 'compaction', 'worker_fold')
                    AND (text_content IS NOT NULL OR (event_type = 'message' AND payload_json != '{}' AND payload_json != ''))",
                 params![active_scope.to_key(), anchor_seq, max_seq],
                 |r| r.get::<_, i64>(0),
@@ -3149,7 +3172,7 @@ impl ScopedMemoryStore {
                     ) THEN 1 ELSE 0 END
              FROM events e
              WHERE e.scope = ?1 AND e.seq >= ?2 AND e.seq <= ?3 AND e.recalled_at IS NULL
-               AND e.event_type IN ('message', 'bot_reply', 'external_self_msg', 'compaction', 'worker_fold')
+               AND e.event_type IN ('message', 'bot_reply', 'bot_followup', 'external_self_msg', 'compaction', 'worker_fold')
                AND (e.text_content IS NOT NULL OR (e.event_type = 'message' AND e.payload_json != '{}' AND e.payload_json != ''))
              ORDER BY e.seq ASC LIMIT ?4 OFFSET ?5",
         )?;
@@ -3174,7 +3197,10 @@ impl ScopedMemoryStore {
                     let text: Option<String> = r.get(7)?;
                     let payload_json: String = r.get(8)?;
                     let reply_recalled: i64 = r.get(9)?;
-                    if ev_type == "bot_reply" || ev_type == "external_self_msg" {
+                    if ev_type == "bot_reply"
+                        || ev_type == "bot_followup"
+                        || ev_type == "external_self_msg"
+                    {
                         Ok(text.map(|t| ChatTurn {
                             role: "assistant".to_string(),
                             content: t,

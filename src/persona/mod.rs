@@ -317,6 +317,14 @@ pub struct ScopeMaskConfig {
     /// and any inherited presets).
     #[serde(default)]
     pub forbidden_terms: Vec<String>,
+    /// Optional casual multi-bubble cap (`1` = single message, `2..=4` = split casual newlines/breaks
+    /// into separate paced chat bubbles). Ignored on somber or technical/markdown turns.
+    #[serde(default)]
+    pub multi_bubble_max: Option<usize>,
+    /// Optional per-scope coarse timezone offset in hours (`-12..=14`, e.g. `8` for Beijing UTC+8)
+    /// used in Zone 4 `[粗粒度时间]` without affecting Zones 1–3 Prefix KV-Cache.
+    #[serde(default)]
+    pub timezone_offset_hours: Option<i8>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -339,6 +347,10 @@ pub struct ResolvedScopeMask {
     pub gate_bias: Option<f64>,
     /// Effective merged hard outbound taboo terms for this scope.
     pub forbidden_terms: Vec<String>,
+    /// Effective casual multi-bubble cap (`1..=4`, `None` defaults to `1`).
+    pub multi_bubble_max: Option<usize>,
+    /// Effective Zone 4 coarse timezone offset in hours (`-12..=14`).
+    pub timezone_offset_hours: Option<i8>,
 }
 
 #[derive(Debug, Clone)]
@@ -756,6 +768,8 @@ impl PersonaRegistry {
         let mut merged_vp: Option<ScopeVoicePolicyOverride> = None;
         let mut forbidden_terms: Vec<String> = Vec::new();
         let mut seen_forbidden: HashSet<String> = HashSet::new();
+        let mut multi_bubble_max: Option<usize> = None;
+        let mut timezone_offset_hours: Option<i8> = None;
 
         for (md_opt, cfg) in layers {
             if let Some(md) = md_opt {
@@ -791,6 +805,12 @@ impl PersonaRegistry {
             }
             if let Some(b) = cfg.gate_bias.filter(|b| b.is_finite()) {
                 gate_bias = Some(b.clamp(-1.5, 1.5));
+            }
+            if let Some(m) = cfg.multi_bubble_max {
+                multi_bubble_max = Some(m.clamp(1, 4));
+            }
+            if let Some(tz) = cfg.timezone_offset_hours {
+                timezone_offset_hours = Some(tz.clamp(-12, 14));
             }
             for term in cfg.forbidden_terms {
                 let norm = normalize_forbidden_term(&term);
@@ -856,6 +876,8 @@ impl PersonaRegistry {
                 sticker_enabled,
                 gate_bias,
                 forbidden_terms,
+                multi_bubble_max,
+                timezone_offset_hours,
             },
             watched,
         )
@@ -1534,6 +1556,58 @@ fn sha256_hex(s: &str) -> String {
     hex::encode(hasher.finalize())
 }
 
+/// Splits a casual outbound reply into up to `max_bubbles` short human-paced chat bubbles.
+/// Refuses to split structured markdown/lists/code blocks so list walls remain single messages
+/// (and stay visible to drift detection).
+pub fn split_casual_bubbles(text: &str, max_bubbles: usize) -> Vec<String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    if max_bubbles <= 1 {
+        return vec![trimmed.to_string()];
+    }
+    let has_structured_markdown = trimmed.lines().any(|l| {
+        let t = l.trim_start();
+        t.starts_with("```")
+            || t.starts_with('#')
+            || t.starts_with("- ")
+            || t.starts_with("* ")
+            || t.starts_with("• ")
+            || t.starts_with("> ")
+            || t.starts_with("1.")
+            || t.starts_with("2.")
+            || t.starts_with("3.")
+    });
+    if has_structured_markdown {
+        return vec![trimmed.to_string()];
+    }
+
+    let mut parts: Vec<String> = trimmed
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect();
+    if parts.len() <= 1 && (trimmed.contains('\u{3000}') || trimmed.contains("||")) {
+        parts = trimmed
+            .split('\u{3000}')
+            .flat_map(|s| s.split("||"))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect();
+    }
+    if parts.len() <= 1 {
+        return vec![trimmed.to_string()];
+    }
+    if parts.len() > max_bubbles {
+        let tail = parts.split_off(max_bubbles - 1).join(" ");
+        parts.push(tail);
+    }
+    parts
+}
+
 /// Normalizes text for per-scope hard taboo comparison: strips whitespace & zero-width/invisible
 /// chars, folds fullwidth ASCII (`Ａ-Ｚａ-ｚ０-９`) to ASCII, and lowercases.
 fn normalize_forbidden_term(s: &str) -> String {
@@ -1920,5 +1994,27 @@ mod tests {
         let other_ok =
             reg.sanitize_and_audit_outbound("ywh test", &other, RoomTempoTag::Neutral, &[], false);
         assert!(other_ok.blocked_reason.is_none());
+    }
+
+    #[test]
+    fn split_casual_bubbles_handles_newlines_fullwidth_space_cap_and_skips_lists() {
+        assert_eq!(
+            split_casual_bubbles("？\n你再说一遍试试", 3),
+            vec!["？", "你再说一遍试试"]
+        );
+        assert_eq!(
+            split_casual_bubbles("上班也能喝\u{3000}少喝两杯就行了", 3),
+            vec!["上班也能喝", "少喝两杯就行了"]
+        );
+        // Capped at max_bubbles=2: 3rd line merges into bubble 2
+        assert_eq!(
+            split_casual_bubbles("草\n真的假的\n这也太离谱了", 2),
+            vec!["草", "真的假的 这也太离谱了"]
+        );
+        // Structured numbered/bulleted lists MUST NOT be split into bubbles
+        let list = "1. 第一点\n2. 第二点";
+        assert_eq!(split_casual_bubbles(list, 3), vec![list]);
+        // max_bubbles=1 disables splitting
+        assert_eq!(split_casual_bubbles("a\nb", 1), vec!["a\nb"]);
     }
 }

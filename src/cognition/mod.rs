@@ -677,12 +677,21 @@ pub struct TurnOutcome {
     pub decision_latency_ms: u64,
     pub degraded_reason: Option<DegradedReason>,
     pub outbound: Option<OutboundAction>,
+    /// Additional paced text bubbles (`#2..N`) when casual multi-bubble splitting is enabled.
+    pub extra_outbounds: Vec<OutboundAction>,
     /// Optional paired follow-up action (e.g. a `<sticker vibe="..."/>` delivered 350–700ms after `Text`).
     pub followup_outbound: Option<OutboundAction>,
     pub persistence_plan: Option<OutboundPersistencePlan>,
     pub salience: f64,
     pub token_usage: Option<TokenUsage>,
     pub pending_slow_task: Option<PendingSlowTask>,
+}
+
+struct PreparedOutbound {
+    outbound: Option<OutboundAction>,
+    extra_outbounds: Vec<OutboundAction>,
+    followup_outbound: Option<OutboundAction>,
+    persistence_plan: Option<OutboundPersistencePlan>,
 }
 
 const MAX_DRIFT_STATE_ENTRIES: usize = 4_096;
@@ -816,6 +825,7 @@ impl TurnOutcome {
             decision_latency_ms: 0,
             degraded_reason: None,
             outbound: None,
+            extra_outbounds: Vec::new(),
             followup_outbound: None,
             persistence_plan: None,
             salience: 0.1,
@@ -1776,6 +1786,7 @@ impl SocialEngine {
                 decision_latency_ms: dec_out.latency_ms,
                 degraded_reason: dec_out.degraded_reason,
                 outbound: None,
+                extra_outbounds: Vec::new(),
                 followup_outbound: None,
                 persistence_plan: None,
                 salience,
@@ -1804,6 +1815,7 @@ impl SocialEngine {
                     decision_latency_ms: dec_out.latency_ms,
                     degraded_reason: dec_out.degraded_reason,
                     outbound: None,
+                    extra_outbounds: Vec::new(),
                     followup_outbound: None,
                     persistence_plan: None,
                     salience,
@@ -1831,6 +1843,7 @@ impl SocialEngine {
                         target_event_id: primary_ev.event_id.clone(),
                         emoji: "👀".to_string(),
                     }),
+                    extra_outbounds: Vec::new(),
                     followup_outbound: None,
                     persistence_plan: None,
                     salience,
@@ -1976,6 +1989,7 @@ impl SocialEngine {
                             decision_latency_ms: dec_out.latency_ms,
                             degraded_reason: dec_out.degraded_reason,
                             outbound: None,
+                            extra_outbounds: Vec::new(),
                             followup_outbound: None,
                             persistence_plan: None,
                             salience,
@@ -2175,7 +2189,7 @@ impl SocialEngine {
                         .count()
                         >= 2;
 
-                let (outbound, followup_outbound, persistence_plan) = self
+                let prepared = self
                     .prepare_outbound(
                         &frame.scope,
                         &frame.channel_id,
@@ -2211,9 +2225,10 @@ impl SocialEngine {
                     decision_provider: dec_out.provider_used,
                     decision_latency_ms: dec_out.latency_ms,
                     degraded_reason: dec_out.degraded_reason,
-                    outbound,
-                    followup_outbound,
-                    persistence_plan,
+                    outbound: prepared.outbound,
+                    extra_outbounds: prepared.extra_outbounds,
+                    followup_outbound: prepared.followup_outbound,
+                    persistence_plan: prepared.persistence_plan,
                     salience,
                     token_usage: Some(out.usage),
                     pending_slow_task: None,
@@ -2730,7 +2745,15 @@ impl SocialEngine {
         use_memory: bool,
         persist_events: bool,
     ) -> Vec<String> {
-        let mut tail_parts = vec![format!("[粗粒度时间: {}]", coarse_15m_timestamp(now_ts))];
+        let tz_offset = self
+            .persona
+            .load_scope_config(scope)
+            .timezone_offset_hours
+            .or_else(env_tz_offset_hours);
+        let mut tail_parts = vec![format!(
+            "[粗粒度时间: {}]",
+            coarse_15m_timestamp_with_tz(now_ts, tz_offset)
+        )];
         if let Some(bot_id) = self.bot_identity.snapshot_for_scope(scope)
             && let Some(line) = format_bot_self_identity_tail(&bot_id)
         {
@@ -3018,7 +3041,7 @@ impl SocialEngine {
             }
         }
 
-        let (outbound, followup_outbound, persistence_plan) = self
+        let prepared = self
             .prepare_outbound(
                 &pending.scope,
                 &pending.channel_id,
@@ -3054,13 +3077,76 @@ impl SocialEngine {
             decision_provider: pending.decision_provider,
             decision_latency_ms: pending.decision_latency_ms,
             degraded_reason: pending.degraded_reason,
-            outbound,
-            followup_outbound,
-            persistence_plan,
+            outbound: prepared.outbound,
+            extra_outbounds: prepared.extra_outbounds,
+            followup_outbound: prepared.followup_outbound,
+            persistence_plan: prepared.persistence_plan,
             salience: pending.salience,
             token_usage: Some(total_usage),
             pending_slow_task: None,
         })
+    }
+
+    /// Checks whether any of `source_event_ids` in `scope` has been recalled (used before sending
+    /// paced multi-bubble follow-ups so a mid-pause Recall aborts remaining bubbles cleanly).
+    pub async fn has_any_recalled_event(
+        &self,
+        scope: &ActiveScope,
+        source_event_ids: &[String],
+    ) -> bool {
+        if source_event_ids.is_empty() {
+            return false;
+        }
+        let mem = Arc::clone(&self.memory);
+        let scope_c = scope.clone();
+        let ids = source_event_ids.to_vec();
+        tokio::task::spawn_blocking(move || {
+            for eid in &ids {
+                if mem.is_event_recalled(&scope_c, eid).unwrap_or(false) {
+                    return true;
+                }
+            }
+            false
+        })
+        .await
+        .unwrap_or(false)
+    }
+
+    /// Commits a delivered follow-up text bubble (`#2..N`) into SQLite with its real platform
+    /// `message_id` WITHOUT double-counting `SingleActorLoopGuard`, speaking fatigue, or drift turns.
+    pub async fn commit_extra_bubble_delivery(
+        &self,
+        scope: &ActiveScope,
+        channel_id: &str,
+        text: &str,
+        source_event_ids: &[String],
+        platform_message_id: Option<&str>,
+    ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
+        let mem = Arc::clone(&self.memory);
+        let scope_c = scope.clone();
+        let ch_c = channel_id.to_string();
+        let text_c = text.to_string();
+        let check_ids = source_event_ids.to_vec();
+        let sent_id = platform_message_id.map(str::to_string);
+        let reply_ts = host_now_ms();
+        tokio::task::spawn_blocking(
+            move || -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
+                for eid in &check_ids {
+                    if mem.is_event_recalled(&scope_c, eid)? {
+                        return Ok(false);
+                    }
+                }
+                mem.append_bot_followup_with_id(
+                    &scope_c,
+                    &ch_c,
+                    sent_id.as_deref(),
+                    &text_c,
+                    reply_ts,
+                )?;
+                Ok(true)
+            },
+        )
+        .await?
     }
 
     /// Commits a delivered outbound reply into SQLite + `SingleActorLoopGuard` + `persona_drift_state`
@@ -3725,14 +3811,7 @@ impl SocialEngine {
         preserve_markdown: bool,
         artifact_placeholder: Option<String>,
         cancel: &CancellationToken,
-    ) -> Result<
-        (
-            Option<OutboundAction>,
-            Option<OutboundAction>,
-            Option<OutboundPersistencePlan>,
-        ),
-        Box<dyn std::error::Error + Send + Sync>,
-    > {
+    ) -> Result<PreparedOutbound, Box<dyn std::error::Error + Send + Sync>> {
         let audit = self.persona.sanitize_and_audit_outbound(
             raw_output_text,
             scope,
@@ -3751,8 +3830,8 @@ impl SocialEngine {
         }
         let corrective_hint = audit.drift.to_corrective_hint();
 
-        let scope_sticker_allowed =
-            self.persona.load_scope_config(scope).sticker_enabled != Some(false);
+        let scope_cfg = self.persona.load_scope_config(scope);
+        let scope_sticker_allowed = scope_cfg.sticker_enabled != Some(false);
         // Optional `<sticker vibe="..."/>` resolution (0 extra LLM calls by default, `<2ms`)
         let resolved_sticker = if !preserve_markdown
             && scope_sticker_allowed
@@ -3835,29 +3914,53 @@ impl SocialEngine {
                             None,
                         )
                         .await;
-                    return Ok((Some(sticker_action), None, None));
+                    return Ok(PreparedOutbound {
+                        outbound: Some(sticker_action),
+                        extra_outbounds: Vec::new(),
+                        followup_outbound: None,
+                        persistence_plan: None,
+                    });
                 }
-                return Ok((
-                    Some(sticker_action),
-                    None,
-                    persist_events.then_some(standalone_plan),
-                ));
+                return Ok(PreparedOutbound {
+                    outbound: Some(sticker_action),
+                    extra_outbounds: Vec::new(),
+                    followup_outbound: None,
+                    persistence_plan: persist_events.then_some(standalone_plan),
+                });
             }
             // If model emitted pure `<sticker vibe="..."/>` (not Somber) but no sticker cleared the
             // confidence floor, degrade cleanly to a cross-platform allowlisted emoji reaction.
             if audit.sticker_vibe.is_some() && tempo_tag != RoomTempoTag::Somber {
-                return Ok((
-                    Some(OutboundAction::Reaction {
+                return Ok(PreparedOutbound {
+                    outbound: Some(OutboundAction::Reaction {
                         scope: scope.clone(),
                         channel_id: channel_id.to_string(),
                         target_event_id: primary_event_id.to_string(),
                         emoji: "😂".to_string(),
                     }),
-                    None,
-                    None,
-                ));
+                    extra_outbounds: Vec::new(),
+                    followup_outbound: None,
+                    persistence_plan: None,
+                });
             }
-            return Ok((None, None, None));
+            return Ok(PreparedOutbound {
+                outbound: None,
+                extra_outbounds: Vec::new(),
+                followup_outbound: None,
+                persistence_plan: None,
+            });
+        };
+
+        let multi_bubble_max = if preserve_markdown || tempo_tag == RoomTempoTag::Somber {
+            1
+        } else {
+            scope_cfg.multi_bubble_max.unwrap_or(1)
+        };
+        let mut bubbles = crate::persona::split_casual_bubbles(&text, multi_bubble_max);
+        let first_text = if bubbles.is_empty() {
+            text
+        } else {
+            bubbles.remove(0)
         };
 
         let plan = OutboundPersistencePlan {
@@ -3867,7 +3970,7 @@ impl SocialEngine {
             source_event_ids: source_event_ids.to_vec(),
             primary_actor_id: primary_actor_id.to_string(),
             primary_tier,
-            text: text.clone(),
+            text: first_text.clone(),
             artifact_placeholder,
             corrective_hint,
             now_ts,
@@ -3876,13 +3979,39 @@ impl SocialEngine {
         let outbound = OutboundAction::Text {
             scope: scope.clone(),
             channel_id: channel_id.to_string(),
-            text,
+            text: first_text,
             reply_to_event_id: Some(primary_event_id.to_string()),
             typing_delay_ms: Some(400),
         };
+        let extra_outbounds: Vec<OutboundAction> = bubbles
+            .into_iter()
+            .map(|b| {
+                let pause = (450 + (b.chars().count() as u64) * 35).clamp(550, 1_400);
+                OutboundAction::Text {
+                    scope: scope.clone(),
+                    channel_id: channel_id.to_string(),
+                    text: b,
+                    reply_to_event_id: None,
+                    typing_delay_ms: Some(pause),
+                }
+            })
+            .collect();
 
         if persist_events && !defer_outbound_persist {
             let _ = self.commit_outbound_delivery(&plan, None).await?;
+            for extra in &extra_outbounds {
+                if let OutboundAction::Text { text: ref btxt, .. } = *extra {
+                    let _ = self
+                        .commit_extra_bubble_delivery(
+                            scope,
+                            channel_id,
+                            btxt,
+                            source_event_ids,
+                            None,
+                        )
+                        .await;
+                }
+            }
             if let Some(OutboundAction::Sticker {
                 ref sticker_scope,
                 ref phash,
@@ -3906,11 +4035,26 @@ impl SocialEngine {
                     )
                     .await;
             }
-            Ok((Some(outbound), resolved_sticker, None))
+            Ok(PreparedOutbound {
+                outbound: Some(outbound),
+                extra_outbounds,
+                followup_outbound: resolved_sticker,
+                persistence_plan: None,
+            })
         } else if persist_events {
-            Ok((Some(outbound), resolved_sticker, Some(plan)))
+            Ok(PreparedOutbound {
+                outbound: Some(outbound),
+                extra_outbounds,
+                followup_outbound: resolved_sticker,
+                persistence_plan: Some(plan),
+            })
         } else {
-            Ok((Some(outbound), resolved_sticker, None))
+            Ok(PreparedOutbound {
+                outbound: Some(outbound),
+                extra_outbounds,
+                followup_outbound: resolved_sticker,
+                persistence_plan: None,
+            })
         }
     }
 }
@@ -4358,15 +4502,50 @@ fn log_turn_telemetry(
     );
 }
 
+fn env_tz_offset_hours() -> Option<i8> {
+    std::env::var("JUST_MARTIN_TZ_OFFSET_HOURS")
+        .ok()
+        .and_then(|v| v.trim().parse::<i8>().ok())
+        .map(|h| h.clamp(-12, 14))
+}
+
+#[cfg(test)]
 fn coarse_15m_timestamp(epoch_ms: i64) -> String {
-    let secs = epoch_ms.div_euclid(1_000);
-    let days = secs.div_euclid(86_400);
-    let secs_of_day = secs.rem_euclid(86_400) as u32;
-    let hour = secs_of_day / 3_600;
-    let minute = (secs_of_day % 3_600) / 60;
-    let rounded_min = (minute / 15) * 15;
-    let (year, month, day) = civil_from_days(days);
-    format!("{year:04}-{month:02}-{day:02} {hour:02}:{rounded_min:02} UTC")
+    coarse_15m_timestamp_with_tz(epoch_ms, None)
+}
+
+/// Formats a 15-minute coarse timestamp for Zone 4 (`<runtime_context_readonly>`).
+/// Because Zone 4 sits strictly at the tail AFTER Zones 1–3, this NEVER invalidates Prefix
+/// KV-Cache, and 15-minute bucketing keeps Zone 4 stable across rapid bursts too.
+fn coarse_15m_timestamp_with_tz(epoch_ms: i64, tz_offset_hours: Option<i8>) -> String {
+    let utc_secs = epoch_ms.div_euclid(1_000);
+    let utc_days = utc_secs.div_euclid(86_400);
+    let utc_sod = utc_secs.rem_euclid(86_400) as u32;
+    let utc_hour = utc_sod / 3_600;
+    let utc_rounded_min = ((utc_sod % 3_600) / 60 / 15) * 15;
+    let (u_year, u_month, u_day) = civil_from_days(utc_days);
+    let Some(offset) = tz_offset_hours else {
+        return format!(
+            "{u_year:04}-{u_month:02}-{u_day:02} {utc_hour:02}:{utc_rounded_min:02} UTC"
+        );
+    };
+    let local_secs = utc_secs + i64::from(offset) * 3_600;
+    let local_days = local_secs.div_euclid(86_400);
+    let local_sod = local_secs.rem_euclid(86_400) as u32;
+    let local_hour = local_sod / 3_600;
+    let local_rounded_min = ((local_sod % 3_600) / 60 / 15) * 15;
+    let (l_year, l_month, l_day) = civil_from_days(local_days);
+    // 1970-01-01 was Thursday (index 4 when Sunday = 0)
+    const WEEKDAYS: [&str; 7] = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"];
+    let weekday = WEEKDAYS[(local_days + 4).rem_euclid(7) as usize];
+    let tz_label = if offset == 0 {
+        "UTC".to_string()
+    } else {
+        format!("UTC{offset:+}")
+    };
+    format!(
+        "{l_year:04}-{l_month:02}-{l_day:02} {local_hour:02}:{local_rounded_min:02} {weekday} {tz_label} (UTC {utc_hour:02}:{utc_rounded_min:02})"
+    )
 }
 
 /// Howard Hinnant's branch-free Euclidean algorithm converting Unix epoch days (`1970-01-01 = 0`)
@@ -4823,6 +5002,16 @@ mod tests {
         assert_eq!(
             coarse_15m_timestamp(1_795_445_099_000),
             "2026-11-23 14:30 UTC"
+        );
+        // UTC+8 Beijing time & weekday check: 1970-01-01 00:00 UTC -> 08:00 周四 UTC+8
+        assert_eq!(
+            coarse_15m_timestamp_with_tz(0, Some(8)),
+            "1970-01-01 08:00 周四 UTC+8 (UTC 00:00)"
+        );
+        // 2026-11-23 14:30 UTC -> 22:30 周一 UTC+8
+        assert_eq!(
+            coarse_15m_timestamp_with_tz(1_795_445_099_000, Some(8)),
+            "2026-11-23 22:30 周一 UTC+8 (UTC 14:30)"
         );
     }
 
