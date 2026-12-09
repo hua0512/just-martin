@@ -17,7 +17,7 @@ use crate::skills::web_read::{
 use crate::stickers::hash::read_confined_sticker_bytes;
 use async_trait::async_trait;
 use futures_util::{SinkExt, StreamExt};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -37,6 +37,7 @@ const MAX_FORWARD_DEPTH: usize = 2;
 const MAX_FORWARD_ITEMS: usize = 20;
 const MAX_FORWARD_TOTAL_CHARS: usize = 3_000;
 const BOT_GROUP_CARD_TTL: Duration = Duration::from_secs(600);
+const MAX_OWN_SENT_MSG_IDS: usize = 256;
 
 #[derive(Clone)]
 pub struct OneBotV11Config {
@@ -101,6 +102,10 @@ pub struct OneBotV11Adapter {
     bot_identity: Arc<BotIdentityStore>,
     /// Deduplicates concurrent `get_group_member_info` refreshes per `scope_key`.
     refreshing_group_cards: Mutex<HashSet<String>>,
+    /// Bounded ring of `just-martin`'s own sent `message_id`s so sibling-bot `message_sent`
+    /// events (e.g. Karta link previews when NapCat `reportSelfMessage` is enabled) can be
+    /// passively recorded without duplicating `just-martin`'s own replies.
+    own_sent_msg_ids: Mutex<VecDeque<String>>,
 }
 
 struct InFlightRefreshGuard<'a> {
@@ -133,7 +138,33 @@ impl OneBotV11Adapter {
             ws_pending: Mutex::new(HashMap::new()),
             bot_identity,
             refreshing_group_cards: Mutex::new(HashSet::new()),
+            own_sent_msg_ids: Mutex::new(VecDeque::new()),
         }
+    }
+
+    fn remember_own_sent_msg_id(&self, msg_id: Option<&str>) {
+        let Some(id) = msg_id.map(str::trim).filter(|s| !s.is_empty()) else {
+            return;
+        };
+        let mut ring = self
+            .own_sent_msg_ids
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if ring.iter().any(|existing| existing == id) {
+            return;
+        }
+        if ring.len() >= MAX_OWN_SENT_MSG_IDS {
+            ring.pop_front();
+        }
+        ring.push_back(id.to_string());
+    }
+
+    fn is_own_sent_msg_id(&self, msg_id: &str) -> bool {
+        let ring = self
+            .own_sent_msg_ids
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        ring.iter().any(|existing| existing == msg_id)
     }
 
     pub fn with_bot_identity(mut self, store: Arc<BotIdentityStore>) -> Self {
@@ -818,6 +849,67 @@ impl OneBotV11Adapter {
                                 if json["post_type"].as_str() == Some("meta_event") {
                                     continue;
                                 }
+                                // Passive read-only capture of sibling-bot `message_sent` events
+                                // (e.g. Karta link previews on the same QQ account when NapCat
+                                // `reportSelfMessage: true` is enabled). Never enters `scheduler`.
+                                if json["post_type"].as_str() == Some("message_sent") {
+                                    if let Some(msg_id) = json_id_to_string(&json["message_id"])
+                                        && !self.is_own_sent_msg_id(&msg_id)
+                                    {
+                                        let msg_type =
+                                            json["message_type"].as_str().unwrap_or("private");
+                                        let target = if msg_type == "group" {
+                                            json_id_to_string(&json["group_id"]).and_then(|gid| {
+                                                ActiveScope::group("qq", &gid)
+                                                    .ok()
+                                                    .map(|sc| (sc, gid))
+                                            })
+                                        } else {
+                                            json_id_to_string(&json["target_id"])
+                                                .or_else(|| json_id_to_string(&json["user_id"]))
+                                                .and_then(|uid| {
+                                                    ActiveScope::private("qq", &uid)
+                                                        .ok()
+                                                        .map(|sc| (sc, uid))
+                                                })
+                                        };
+                                        if let Some((scope, channel_id)) = target {
+                                            let self_id = self.effective_self_id();
+                                            let parsed = parse_onebot_message_body(
+                                                &json["message"],
+                                                json["raw_message"].as_str(),
+                                                &self_id,
+                                                &[],
+                                            );
+                                            let mut pieces = Vec::new();
+                                            if !parsed.text.trim().is_empty() {
+                                                pieces.push(parsed.text.trim().to_string());
+                                            }
+                                            for att in &parsed.attachments {
+                                                pieces.push(att.render_placeholder());
+                                            }
+                                            let summary = pieces.join(" ");
+                                            if !summary.is_empty() {
+                                                let raw_ts = json["time"]
+                                                    .as_i64()
+                                                    .unwrap_or(0)
+                                                    .saturating_mul(1_000);
+                                                let ts = if raw_ts > 0 { raw_ts } else { now_ms() };
+                                                handle.record_external_self_message(
+                                                    scope,
+                                                    channel_id,
+                                                    msg_id,
+                                                    format!(
+                                                        "[同号模块输出] {}",
+                                                        compact_snippet(&summary, 600)
+                                                    ),
+                                                    ts,
+                                                );
+                                            }
+                                        }
+                                    }
+                                    continue;
+                                }
                                 // Live group card changes: update bot's own card immediately or
                                 // passively record other group members' new card aliases.
                                 if json["post_type"].as_str() == Some("notice")
@@ -1037,6 +1129,7 @@ impl AdapterSeam for OneBotV11Adapter {
                     .as_i64()
                     .map(|i| i.to_string())
                     .or_else(|| resp["data"]["message_id"].as_str().map(str::to_string));
+                self.remember_own_sent_msg_id(msg_id.as_deref());
                 Ok(msg_id)
             }
             OutboundAction::Reaction {
@@ -1112,6 +1205,7 @@ impl AdapterSeam for OneBotV11Adapter {
                     .as_i64()
                     .map(|i| i.to_string())
                     .or_else(|| resp["data"]["message_id"].as_str().map(str::to_string));
+                self.remember_own_sent_msg_id(msg_id.as_deref());
                 Ok(msg_id)
             }
         }

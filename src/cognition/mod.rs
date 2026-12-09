@@ -2080,9 +2080,40 @@ impl SocialEngine {
                     Vec::new()
                 };
                 let used_vision = !vision_media.is_empty();
-                let out = self
-                    .generate_voice_reply(&frame.scope, prompt, vision_media, &cancel)
+                let mut out = self
+                    .generate_voice_reply(
+                        &frame.scope,
+                        prompt.clone(),
+                        vision_media.clone(),
+                        &cancel,
+                    )
                     .await?;
+                // 1-shot automatic corrective retry when a draft hits per-scope hard `forbiddenTerms`
+                // (never mentions the forbidden term itself; if retry still fails, `prepare_outbound`
+                // drops the reply Fail-Closed).
+                if !cancel.is_cancelled()
+                    && self
+                        .persona
+                        .hits_scope_forbidden_term(&out.text, &frame.scope)
+                {
+                    tracing::warn!(
+                        scope = %frame.scope,
+                        "fast voice draft hit per-scope forbidden term; retrying once"
+                    );
+                    let mut retry_prompt = prompt;
+                    if !retry_prompt.transient_tail.is_empty() {
+                        retry_prompt.transient_tail.push_str("\n\n");
+                    }
+                    retry_prompt.transient_tail.push_str(
+                        "[CORRECTIVE] 上一版草稿触犯了本群绝对禁忌，请换一种完全不同的自然说法重新回复，严禁提及、拼写或影射任何禁忌称呼。",
+                    );
+                    if let Ok(retry_out) = self
+                        .generate_voice_reply(&frame.scope, retry_prompt, vision_media, &cancel)
+                        .await
+                    {
+                        out = retry_out;
+                    }
+                }
 
                 // L2 Scoped Media Cache write-through for online Vision turns: caches bounded
                 // `<=512px` thumbnails (`is_complex_detail=true`) bound to `event_id` for zero-download
@@ -3709,6 +3740,15 @@ impl SocialEngine {
             &self.forbidden_canaries,
             preserve_markdown,
         );
+        if let Some(ref reason) = audit.blocked_reason
+            && *reason != crate::persona::OutboundBlockReason::EmptyAfterSanitize
+        {
+            tracing::warn!(
+                scope = %scope,
+                reason = ?reason,
+                "outbound reply blocked by System 0 audit"
+            );
+        }
         let corrective_hint = audit.drift.to_corrective_hint();
 
         let scope_sticker_allowed =

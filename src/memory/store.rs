@@ -1170,6 +1170,31 @@ impl ScopedMemoryStore {
         )
     }
 
+    /// Persists a read-only message sent by a sibling bot sharing the same platform account
+    /// (e.g. Karta link previews observed via OneBot `message_sent`). Deduplicates automatically
+    /// against `just-martin`'s own `bot_reply` rows via `(scope, event_id)`, renders in Zone 3 as
+    /// an `assistant` turn + supports quote lookup (`is_reply_to_bot`), and does NOT increment
+    /// `count_recent_bot_replies` (so sibling link cards never distort speaking fatigue).
+    pub fn append_external_self_message(
+        &self,
+        scope: &ActiveScope,
+        channel_id: &str,
+        sent_event_id: &str,
+        text: &str,
+        ts: i64,
+    ) -> Result<i64, MemoryError> {
+        self.append_internal_event(
+            scope,
+            channel_id,
+            "external_self_msg",
+            "TRUSTED",
+            None,
+            Some(sent_event_id),
+            text,
+            ts,
+        )
+    }
+
     /// Persists a delivered bot sticker turn at `TRUSTED` tier (never `OWNER`) formatted as
     /// `<sticker vibe="..."/>` so Zone 3 preserves sticker memory without `[bot_sticker:...]`
     /// self-imitation or untrusted OCR promotion.
@@ -1634,7 +1659,7 @@ impl ScopedMemoryStore {
             let row: Option<(i64, String)> = tx
                 .query_row(
                     "SELECT seq, actor_id FROM events
-                     WHERE scope = ?1 AND event_id = ?2 AND event_type IN ('message', 'bot_reply')",
+                     WHERE scope = ?1 AND event_id = ?2 AND event_type IN ('message', 'bot_reply', 'external_self_msg')",
                     params![scope_key, target_event_id],
                     |r| Ok((r.get(0)?, r.get(1)?)),
                 )
@@ -2888,7 +2913,7 @@ impl ScopedMemoryStore {
             .query_row(
                 "SELECT COUNT(*) FROM events
                  WHERE scope = ?1 AND seq >= ?2 AND seq <= ?3 AND recalled_at IS NULL
-                   AND event_type IN ('message', 'bot_reply', 'compaction', 'worker_fold')
+                   AND event_type IN ('message', 'bot_reply', 'external_self_msg', 'compaction', 'worker_fold')
                    AND (text_content IS NOT NULL OR (event_type = 'message' AND payload_json != '{}' AND payload_json != ''))",
                 params![active_scope.to_key(), anchor_seq, max_seq],
                 |r| r.get::<_, i64>(0),
@@ -2908,7 +2933,7 @@ impl ScopedMemoryStore {
             .query_row(
                 "SELECT seq FROM events
                  WHERE scope = ?1 AND seq >= ?2 AND seq <= ?3 AND recalled_at IS NULL
-                   AND event_type IN ('message', 'bot_reply', 'compaction', 'worker_fold')
+                   AND event_type IN ('message', 'bot_reply', 'external_self_msg', 'compaction', 'worker_fold')
                    AND (text_content IS NOT NULL OR (event_type = 'message' AND payload_json != '{}' AND payload_json != ''))
                  ORDER BY seq ASC LIMIT 1 OFFSET ?4",
                 params![active_scope.to_key(), anchor_seq, max_seq, offset as i64],
@@ -2944,7 +2969,7 @@ impl ScopedMemoryStore {
             "SELECT COALESCE(actor_name, actor_id), text_content
              FROM events
              WHERE scope = ?1 AND seq <= ?2 AND recalled_at IS NULL
-               AND event_type IN ('message', 'bot_reply')
+               AND event_type IN ('message', 'bot_reply', 'external_self_msg')
                AND text_content IS NOT NULL AND TRIM(text_content) != ''
              ORDER BY seq DESC
              LIMIT ?3",
@@ -3099,7 +3124,7 @@ impl ScopedMemoryStore {
             .query_row(
                 "SELECT COUNT(*) FROM events
                  WHERE scope = ?1 AND seq >= ?2 AND seq <= ?3 AND recalled_at IS NULL
-                   AND event_type IN ('message', 'bot_reply', 'compaction', 'worker_fold')
+                   AND event_type IN ('message', 'bot_reply', 'external_self_msg', 'compaction', 'worker_fold')
                    AND (text_content IS NOT NULL OR (event_type = 'message' AND payload_json != '{}' AND payload_json != ''))",
                 params![active_scope.to_key(), anchor_seq, max_seq],
                 |r| r.get::<_, i64>(0),
@@ -3124,7 +3149,7 @@ impl ScopedMemoryStore {
                     ) THEN 1 ELSE 0 END
              FROM events e
              WHERE e.scope = ?1 AND e.seq >= ?2 AND e.seq <= ?3 AND e.recalled_at IS NULL
-               AND e.event_type IN ('message', 'bot_reply', 'compaction', 'worker_fold')
+               AND e.event_type IN ('message', 'bot_reply', 'external_self_msg', 'compaction', 'worker_fold')
                AND (e.text_content IS NOT NULL OR (e.event_type = 'message' AND e.payload_json != '{}' AND e.payload_json != ''))
              ORDER BY e.seq ASC LIMIT ?4 OFFSET ?5",
         )?;
@@ -3149,7 +3174,7 @@ impl ScopedMemoryStore {
                     let text: Option<String> = r.get(7)?;
                     let payload_json: String = r.get(8)?;
                     let reply_recalled: i64 = r.get(9)?;
-                    if ev_type == "bot_reply" {
+                    if ev_type == "bot_reply" || ev_type == "external_self_msg" {
                         Ok(text.map(|t| ChatTurn {
                             role: "assistant".to_string(),
                             content: t,
@@ -7314,5 +7339,58 @@ mod tests {
                 .match_lorebook_entries(&group, &[], "那参数是什么", &[sticky_key], 2)
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn external_self_messages_appear_in_zone3_without_inflating_fatigue_or_duplicating() {
+        let dir = tempfile::tempdir().unwrap();
+        let store =
+            ScopedMemoryStore::open_in_memory(dir.path(), ScopeFirewall::default()).unwrap();
+        let group = ActiveScope::group("qq", "591789178").unwrap();
+
+        // 1. Sibling bot (e.g. Karta) message recorded passively
+        let seq1 = store
+            .append_external_self_message(
+                &group,
+                "591789178",
+                "karta-9001",
+                "[同号模块输出] B站视频：某某教程",
+                1_000,
+            )
+            .unwrap();
+        // Duplicate delivery is ignored
+        let seq1_dup = store
+            .append_external_self_message(
+                &group,
+                "591789178",
+                "karta-9001",
+                "[同号模块输出] B站视频：某某教程",
+                1_001,
+            )
+            .unwrap();
+        assert_eq!(seq1, seq1_dup);
+
+        // Must appear in Zone 3 as assistant turn and be recognized by `is_reply_to_bot`,
+        // yet MUST NOT increment `count_recent_bot_replies`!
+        assert_eq!(store.count_recent_bot_replies(&group, 0).unwrap(), 0);
+        assert!(store.is_reply_to_bot(&group, "karta-9001").unwrap());
+        let turns = store.load_zone3_transcript_turns(&group, 20, None).unwrap();
+        assert_eq!(turns.len(), 1);
+        assert_eq!(turns[0].role, "assistant");
+        assert!(turns[0].content.contains("B站视频"));
+
+        // 2. Own bot_reply with same event_id is never duplicated by a later `message_sent` echo
+        store
+            .append_bot_reply_with_id(&group, "591789178", None, Some("own-555"), "收到", 2_000)
+            .unwrap();
+        store
+            .append_external_self_message(&group, "591789178", "own-555", "收到", 2_001)
+            .unwrap();
+        assert_eq!(store.count_recent_bot_replies(&group, 0).unwrap(), 1);
+        let turns2 = store.load_zone3_transcript_turns(&group, 20, None).unwrap();
+        // Consecutive assistant turns merge cleanly, and duplicate `own-555` MUST NOT appear twice!
+        assert_eq!(turns2.len(), 1);
+        assert!(turns2[0].content.contains("B站视频"));
+        assert_eq!(turns2[0].content.matches("收到").count(), 1);
     }
 }

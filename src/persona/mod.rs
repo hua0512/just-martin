@@ -195,6 +195,7 @@ impl Default for PersonaManifest {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OutboundBlockReason {
     CanaryLeak,
+    ForbiddenTerm,
     SoulPromptLeak,
     EmptyAfterSanitize,
 }
@@ -257,6 +258,10 @@ pub struct ScopeVoicePolicyOverride {
     pub forbidden_slop_prefixes: Vec<String>,
     #[serde(default)]
     pub forbidden_slop_substrings: Vec<String>,
+    /// Per-scope hard outbound taboo terms (case-insensitive, fullwidth/zero-width/whitespace
+    /// normalized). Any outbound reply matching one of these terms is blocked (and retried once).
+    #[serde(default)]
+    pub forbidden_terms: Vec<String>,
     #[serde(default)]
     pub extra_reinforce_rule: Option<String>,
 }
@@ -308,6 +313,10 @@ pub struct ScopeMaskConfig {
     pub sticker_enabled: Option<bool>,
     #[serde(default)]
     pub gate_bias: Option<f64>,
+    /// Optional top-level per-scope hard outbound taboo terms (merged with `voicePolicy.forbiddenTerms`
+    /// and any inherited presets).
+    #[serde(default)]
+    pub forbidden_terms: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -328,6 +337,8 @@ pub struct ResolvedScopeMask {
     pub sticker_enabled: Option<bool>,
     /// Optional per-scope Stage-1 gate bias strictly clamped to `[-1.5, 1.5]`.
     pub gate_bias: Option<f64>,
+    /// Effective merged hard outbound taboo terms for this scope.
+    pub forbidden_terms: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -743,6 +754,8 @@ impl PersonaRegistry {
         let mut sticker_enabled: Option<bool> = None;
         let mut gate_bias: Option<f64> = None;
         let mut merged_vp: Option<ScopeVoicePolicyOverride> = None;
+        let mut forbidden_terms: Vec<String> = Vec::new();
+        let mut seen_forbidden: HashSet<String> = HashSet::new();
 
         for (md_opt, cfg) in layers {
             if let Some(md) = md_opt {
@@ -779,6 +792,12 @@ impl PersonaRegistry {
             if let Some(b) = cfg.gate_bias.filter(|b| b.is_finite()) {
                 gate_bias = Some(b.clamp(-1.5, 1.5));
             }
+            for term in cfg.forbidden_terms {
+                let norm = normalize_forbidden_term(&term);
+                if !norm.is_empty() && seen_forbidden.insert(norm) && forbidden_terms.len() < 64 {
+                    forbidden_terms.push(term.trim().to_string());
+                }
+            }
             if let Some(ov) = cfg.voice_policy {
                 let dst = merged_vp.get_or_insert_with(ScopeVoicePolicyOverride::default);
                 if ov.casual_max_chars.is_some() {
@@ -807,6 +826,13 @@ impl PersonaRegistry {
                         dst.forbidden_slop_substrings.push(t.to_string());
                     }
                 }
+                for term in ov.forbidden_terms {
+                    let norm = normalize_forbidden_term(&term);
+                    if !norm.is_empty() && seen_forbidden.insert(norm) && forbidden_terms.len() < 64
+                    {
+                        forbidden_terms.push(term.trim().to_string());
+                    }
+                }
             }
         }
 
@@ -829,6 +855,7 @@ impl PersonaRegistry {
                 voice_policy: merged_vp,
                 sticker_enabled,
                 gate_bias,
+                forbidden_terms,
             },
             watched,
         )
@@ -941,6 +968,26 @@ impl PersonaRegistry {
         }
     }
 
+    /// Returns `true` if `raw` (after stripping thought blocks) matches any per-scope hard
+    /// `forbiddenTerms` entry (case-insensitive, fullwidth/whitespace/zero-width normalized).
+    pub fn hits_scope_forbidden_term(&self, raw: &str, scope: &ActiveScope) -> bool {
+        let scope_cfg = self.load_scope_config(scope);
+        if scope_cfg.forbidden_terms.is_empty() {
+            return false;
+        }
+        let policy = self.effective_voice_policy(scope);
+        let text = if policy.strip_thought_tags {
+            strip_thought_blocks(raw, true)
+        } else {
+            raw.to_string()
+        };
+        let norm_text = normalize_forbidden_term(&text);
+        scope_cfg.forbidden_terms.iter().any(|term| {
+            let norm_term = normalize_forbidden_term(term);
+            !norm_term.is_empty() && norm_text.contains(norm_term.as_str())
+        })
+    }
+
     /// Deterministic System 0 outbound sanitizer, OWASP LLM07 leak tripwire, and 0ms self-drift detector.
     pub fn sanitize_and_audit_outbound(
         &self,
@@ -950,6 +997,7 @@ impl PersonaRegistry {
         forbidden_canaries: &[String],
         preserve_markdown: bool,
     ) -> OutboundAuditResult {
+        let scope_cfg = self.load_scope_config(scope);
         let policy = self.effective_voice_policy(scope);
         let mut text = if policy.strip_thought_tags {
             strip_thought_blocks(raw, !preserve_markdown)
@@ -971,6 +1019,23 @@ impl PersonaRegistry {
                         text: None,
                         sticker_vibe: None,
                         blocked_reason: Some(OutboundBlockReason::CanaryLeak),
+                        drift: DriftReport::default(),
+                    };
+                }
+            }
+        }
+
+        // 1b. Per-scope hard forbidden terms (case-insensitive, fullwidth + zero-width + whitespace
+        //     normalized; runs BEFORE `<sticker>` extraction so taboo strings cannot be smuggled).
+        if !scope_cfg.forbidden_terms.is_empty() {
+            let norm_text = normalize_forbidden_term(&text);
+            for term in &scope_cfg.forbidden_terms {
+                let norm_term = normalize_forbidden_term(term);
+                if !norm_term.is_empty() && norm_text.contains(norm_term.as_str()) {
+                    return OutboundAuditResult {
+                        text: None,
+                        sticker_vibe: None,
+                        blocked_reason: Some(OutboundBlockReason::ForbiddenTerm),
                         drift: DriftReport::default(),
                     };
                 }
@@ -1469,6 +1534,19 @@ fn sha256_hex(s: &str) -> String {
     hex::encode(hasher.finalize())
 }
 
+/// Normalizes text for per-scope hard taboo comparison: strips whitespace & zero-width/invisible
+/// chars, folds fullwidth ASCII (`Ａ-Ｚａ-ｚ０-９`) to ASCII, and lowercases.
+fn normalize_forbidden_term(s: &str) -> String {
+    strip_invisible_and_whitespace(s)
+        .chars()
+        .map(|c| match c {
+            '\u{FF01}'..='\u{FF5E}' => char::from_u32((c as u32) - 0xFEE0).unwrap_or(c),
+            other => other,
+        })
+        .collect::<String>()
+        .to_lowercase()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1793,5 +1871,54 @@ mod tests {
                 .contains("全局技术底座风格V2热更新")
         );
         assert_eq!(reloaded.sticker_enabled, Some(true));
+    }
+
+    #[test]
+    fn scope_forbidden_terms_block_case_fullwidth_and_zero_width_evasion() {
+        let dir = tempfile::tempdir().unwrap();
+        let masks_dir = dir.path().join("masks");
+        fs::create_dir_all(&masks_dir).unwrap();
+        fs::write(
+            masks_dir.join("group__qq__591789178.json"),
+            r#"{ "forbiddenTerms": ["ywh"] }"#,
+        )
+        .unwrap();
+
+        let reg = PersonaRegistry::load_from_dir(dir.path()).unwrap();
+        let g591 = ActiveScope::group("qq", "591789178").unwrap();
+        let other = ActiveScope::group("qq", "10001").unwrap();
+
+        for evasive in [
+            "别喊ywh啦",
+            "哈哈 YWH 来了",
+            "叫他 ＹＷＨ 吧",
+            "y\u{200b} w\u{200b} h 笑死",
+            "好耶 <sticker vibe=\"ywh\"/>",
+        ] {
+            let res =
+                reg.sanitize_and_audit_outbound(evasive, &g591, RoomTempoTag::Neutral, &[], false);
+            assert_eq!(
+                res.blocked_reason,
+                Some(OutboundBlockReason::ForbiddenTerm),
+                "must block evasive forbidden term in {evasive:?}"
+            );
+            assert!(res.text.is_none());
+            assert!(res.sticker_vibe.is_none());
+        }
+
+        // Normal replies in 591789178 pass cleanly, and other groups are unaffected
+        let ok = reg.sanitize_and_audit_outbound(
+            "烟花在西班牙倒时差呢",
+            &g591,
+            RoomTempoTag::Neutral,
+            &[],
+            false,
+        );
+        assert!(ok.blocked_reason.is_none());
+        assert_eq!(ok.text.as_deref(), Some("烟花在西班牙倒时差呢"));
+
+        let other_ok =
+            reg.sanitize_and_audit_outbound("ywh test", &other, RoomTempoTag::Neutral, &[], false);
+        assert!(other_ok.blocked_reason.is_none());
     }
 }

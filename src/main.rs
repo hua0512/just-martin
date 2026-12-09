@@ -1481,7 +1481,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                         cfg.text.as_deref().map(|s| s.chars().count()).unwrap_or(0)
                     );
                     println!(
-                        "Policy overrides: casualMaxChars={}, reinforceEveryNTurns={}, stickerEnabled={}, gateBias={}",
+                        "Policy overrides: casualMaxChars={}, reinforceEveryNTurns={}, stickerEnabled={}, gateBias={}, forbiddenTerms={}",
                         eff_policy.casual_max_chars,
                         eff_policy.reinforce_every_n_turns,
                         cfg.sticker_enabled
@@ -1490,6 +1490,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                         cfg.gate_bias
                             .map(|b| format!("{b:+.2}"))
                             .unwrap_or_else(|| "0.00".to_string()),
+                        cfg.forbidden_terms.len(),
                     );
                     if let Some(extra) = cfg
                         .voice_policy

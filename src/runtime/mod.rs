@@ -128,6 +128,30 @@ impl RuntimeHandle {
         });
     }
 
+    /// Passively persists a message sent by a sibling bot sharing the same platform account
+    /// (e.g. Karta link previews from OneBot `message_sent`) into Zone 3 history WITHOUT
+    /// triggering `ChannelScheduler`, guaranteeing zero self-triggering reply loops.
+    pub fn record_external_self_message(
+        &self,
+        scope: ActiveScope,
+        channel_id: String,
+        event_id: String,
+        text: String,
+        ts: i64,
+    ) {
+        if event_id.trim().is_empty() || text.trim().is_empty() {
+            return;
+        }
+        let mem = Arc::clone(&self.memory);
+        tokio::task::spawn_blocking(move || {
+            if let Err(e) =
+                mem.append_external_self_message(&scope, &channel_id, &event_id, &text, ts)
+            {
+                tracing::debug!(error = %e, "failed to persist external_self_msg");
+            }
+        });
+    }
+
     pub fn ingest(&self, ev: InboundEvent) {
         if ev.kind == InboundEventKind::Recall
             && let Some(target_id) = ev.target_event_id.as_deref()
