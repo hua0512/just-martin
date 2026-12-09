@@ -1,3 +1,6 @@
+use crate::config::{
+    ContentLimits, HARD_CAP_REPLY_FORWARD_SNIPPET_MAX_CHARS, HARD_CAP_SLOW_BUDGET_WINDOW_SECS,
+};
 use crate::core::types::{
     ActiveScope, AttachmentRef, ForwardContext, InboundEvent, MemoryScope, ReplyContext, TrustTier,
 };
@@ -447,7 +450,10 @@ pub fn render_rich_msg_xml(
             if let Some(qt) = rc.quote_text.as_deref().filter(|s| !s.trim().is_empty()) {
                 q_body_parts.push(compact_snippet(qt, 240));
             } else if let Some(sn) = rc.snippet.as_deref().filter(|s| !s.trim().is_empty()) {
-                q_body_parts.push(compact_snippet(sn, 1_200));
+                q_body_parts.push(compact_snippet(
+                    sn,
+                    HARD_CAP_REPLY_FORWARD_SNIPPET_MAX_CHARS,
+                ));
             }
             if !rc.media.is_empty() {
                 let q_media: Vec<String> = rc
@@ -671,14 +677,18 @@ pub fn format_escaped_msg_tag(ev: &InboundEvent) -> String {
     )
 }
 
-/// Breaks unlabeled Bot-to-Bot infinite loops in BOTH groups and non-Owner DMs without penalizing ignored self-talk:
+/// Breaks unlabeled Bot-to-Bot infinite loops in BOTH groups and non-Owner DMs without penalizing
+/// normal paced human conversation or ignored self-talk:
 /// - `observe_speaker`: resets streak when a different speaker intervenes, while preserving active cooldowns
-///   against low-trust/bystander chatter (`now_ts < entry.2` is preserved unless a `>= Member` human speaks in a separate turn).
-/// - `is_cooled_down`: checks backoff before replying (exempts `Owner` in private DMs).
-/// - `record_bot_reply_to`: ONLY increments streak when the Bot ACTUALLY delivers a reply!
+///   against low-trust/bystander chatter (`now_ts < cooldown_until` is preserved unless a `>= Member` human speaks).
+/// - `cooldown_remaining_ms` / `is_cooled_down`: checks backoff before replying (exempts `Owner` in DMs,
+///   and optionally exempts `Trusted`/`Owner` in groups when `loop_guard_exempt_trusted` is true).
+/// - `record_bot_reply_to_with_limits`: ONLY increments streak when the Bot ACTUALLY delivers a reply,
+///   and resets stale streaks once `loop_guard_window_secs` has elapsed without a rapid ping-pong reply!
 #[derive(Debug, Default)]
 pub struct SingleActorLoopGuard {
-    state: HashMap<String, (String, u32, i64)>, // scope -> (last_replied_actor, consecutive_replies, cooldown_until_ts)
+    // scope -> (last_replied_actor, consecutive_replies, cooldown_until_ts, last_reply_ts)
+    state: HashMap<String, (String, u32, i64, i64)>,
 }
 
 const MAX_GUARD_ENTRIES: usize = 4_096;
@@ -704,6 +714,7 @@ impl SingleActorLoopGuard {
             entry.0 = actor_id.to_string();
             entry.1 = 0;
             entry.2 = 0;
+            entry.3 = 0;
             return cleared;
         }
         false
@@ -711,10 +722,12 @@ impl SingleActorLoopGuard {
 
     /// Current `(last_replied_actor, consecutive_replies, cooldown_until_ts)` for `scope`.
     pub fn entry(&self, scope: &ActiveScope) -> Option<(String, u32, i64)> {
-        self.state.get(&scope.to_key()).cloned()
+        self.state
+            .get(&scope.to_key())
+            .map(|(actor, streak, until, _)| (actor.clone(), *streak, *until))
     }
 
-    /// Reinstates one entry loaded from SQLite at startup.
+    /// Reinstates one entry loaded from SQLite at startup (legacy signature without `last_reply_ts`).
     pub fn restore_entry(
         &mut self,
         scope_key: String,
@@ -722,10 +735,51 @@ impl SingleActorLoopGuard {
         streak: u32,
         cooldown_until: i64,
     ) {
+        self.restore_entry_with_ts(scope_key, actor_id, streak, cooldown_until, cooldown_until);
+    }
+
+    /// Reinstates one entry loaded from SQLite at startup including its last reply timestamp.
+    pub fn restore_entry_with_ts(
+        &mut self,
+        scope_key: String,
+        actor_id: String,
+        streak: u32,
+        cooldown_until: i64,
+        last_reply_ts: i64,
+    ) {
         if self.state.len() < MAX_GUARD_ENTRIES {
             self.state
-                .insert(scope_key, (actor_id, streak, cooldown_until));
+                .insert(scope_key, (actor_id, streak, cooldown_until, last_reply_ts));
         }
+    }
+
+    fn is_exempt(scope: &ActiveScope, actor_tier: TrustTier, limits: &ContentLimits) -> bool {
+        if !limits.loop_guard_enabled {
+            return true;
+        }
+        if scope.is_private() && actor_tier == TrustTier::Owner {
+            return true;
+        }
+        limits.loop_guard_exempt_trusted && actor_tier >= TrustTier::Trusted
+    }
+
+    /// Returns `Some(remaining_ms)` when `actor_id` is actively cooled down under `limits`.
+    pub fn cooldown_remaining_ms(
+        &self,
+        scope: &ActiveScope,
+        actor_id: &str,
+        actor_tier: TrustTier,
+        now_ts: i64,
+        limits: &ContentLimits,
+    ) -> Option<i64> {
+        if Self::is_exempt(scope, actor_tier, limits) {
+            return None;
+        }
+        self.state
+            .get(&scope.to_key())
+            .and_then(|(last, _, until, _)| {
+                (last == actor_id && now_ts < *until).then_some(*until - now_ts)
+            })
     }
 
     pub fn is_cooled_down(
@@ -735,12 +789,14 @@ impl SingleActorLoopGuard {
         actor_tier: TrustTier,
         now_ts: i64,
     ) -> bool {
-        if scope.is_private() && actor_tier == TrustTier::Owner {
-            return false;
-        }
-        self.state
-            .get(&scope.to_key())
-            .is_some_and(|(last, _, until)| last == actor_id && now_ts < *until)
+        self.cooldown_remaining_ms(
+            scope,
+            actor_id,
+            actor_tier,
+            now_ts,
+            &ContentLimits::default(),
+        )
+        .is_some()
     }
 
     pub fn record_bot_reply_to(
@@ -750,47 +806,80 @@ impl SingleActorLoopGuard {
         actor_tier: TrustTier,
         now_ts: i64,
     ) {
-        if scope.is_private() && actor_tier == TrustTier::Owner {
+        self.record_bot_reply_to_with_limits(
+            scope,
+            actor_id,
+            actor_tier,
+            now_ts,
+            &ContentLimits::default(),
+        );
+    }
+
+    pub fn record_bot_reply_to_with_limits(
+        &mut self,
+        scope: &ActiveScope,
+        actor_id: &str,
+        actor_tier: TrustTier,
+        now_ts: i64,
+        limits: &ContentLimits,
+    ) {
+        let limits = limits.sanitized();
+        if Self::is_exempt(scope, actor_tier, &limits) {
             return;
         }
         let scope_key = scope.to_key();
         if self.state.len() >= MAX_GUARD_ENTRIES && !self.state.contains_key(&scope_key) {
             // Evict expired/zero-streak entries first before dropping any active cooldowns
             self.state
-                .retain(|_, (_, streak, until)| *streak > 0 && *until > now_ts);
+                .retain(|_, (_, streak, until, _)| *streak > 0 && *until > now_ts);
             if self.state.len() >= MAX_GUARD_ENTRIES {
                 let oldest_key = self
                     .state
                     .iter()
-                    .min_by_key(|(_, (_, _, until))| *until)
+                    .min_by_key(|(_, (_, _, until, _))| *until)
                     .map(|(k, _)| k.clone());
                 if let Some(k) = oldest_key {
                     self.state.remove(&k);
                 }
             }
         }
+        let window_ms = (limits.loop_guard_window_secs as i64).saturating_mul(1_000);
+        let base_backoff_ms = (limits.loop_guard_base_backoff_secs as i64).saturating_mul(1_000);
+        let threshold = limits.loop_guard_streak_threshold.max(2);
+
         let entry = self
             .state
             .entry(scope_key)
-            .or_insert_with(|| (actor_id.to_string(), 0, 0));
+            .or_insert_with(|| (actor_id.to_string(), 0, 0, 0));
         if entry.0 != actor_id {
             entry.0 = actor_id.to_string();
             entry.1 = 1;
             entry.2 = 0;
+            entry.3 = now_ts;
             return;
         }
-        entry.1 += 1;
-        if entry.1 >= 4 {
-            let backoff_ms = 60_000_i64 * (1_i64 << (entry.1 - 4).min(4));
-            entry.2 = now_ts + backoff_ms;
+        // Reset streak when the gap since both the last reply and any prior cooldown exceeds `window_ms`.
+        let anchor_ts = entry.3.max(entry.2);
+        if now_ts >= entry.2 && anchor_ts > 0 && now_ts.saturating_sub(anchor_ts) > window_ms {
+            entry.1 = 1;
+            entry.2 = 0;
+            entry.3 = now_ts;
+            return;
+        }
+        entry.1 = entry.1.saturating_add(1);
+        entry.3 = now_ts;
+        if entry.1 >= threshold {
+            let shift = (entry.1 - threshold).min(4);
+            let backoff_ms = base_backoff_ms.saturating_mul(1_i64 << shift);
+            entry.2 = now_ts.saturating_add(backoff_ms);
         }
     }
 }
 
 /// Dual-layer Slow-Brain Budget Guard (blocks single-account AND multi-alt-account flooding):
 /// - Max 1 concurrent running slow task per scope;
-/// - Per-scope sliding window cap (default: 4 slow tasks / 10 min);
-/// - Per-actor sliding window cap (default: 2 slow tasks / 10 min).
+/// - Per-scope sliding window cap (default: 4 slow tasks / 10 min, configurable via `ContentLimits`);
+/// - Per-actor sliding window cap (default: 2 slow tasks / 10 min, configurable via `ContentLimits`).
 #[derive(Debug)]
 pub struct SlowBrainBudgetGuard {
     window_ms: i64,
@@ -827,6 +916,48 @@ impl SlowBrainBudgetGuard {
         effective_tier: TrustTier,
         now_ts: i64,
     ) -> Result<(), &'static str> {
+        self.can_acquire_with_caps(
+            scope,
+            actor_id,
+            effective_tier,
+            now_ts,
+            self.window_ms,
+            self.max_per_scope,
+            self.max_per_actor,
+        )
+    }
+
+    pub fn can_acquire_with_limits(
+        &self,
+        scope: &ActiveScope,
+        actor_id: &str,
+        effective_tier: TrustTier,
+        now_ts: i64,
+        limits: &ContentLimits,
+    ) -> Result<(), &'static str> {
+        let limits = limits.sanitized();
+        self.can_acquire_with_caps(
+            scope,
+            actor_id,
+            effective_tier,
+            now_ts,
+            (limits.slow_budget_window_secs as i64).saturating_mul(1_000),
+            limits.slow_budget_max_per_scope,
+            limits.slow_budget_max_per_actor,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn can_acquire_with_caps(
+        &self,
+        scope: &ActiveScope,
+        actor_id: &str,
+        effective_tier: TrustTier,
+        now_ts: i64,
+        window_ms: i64,
+        max_per_scope: usize,
+        max_per_actor: usize,
+    ) -> Result<(), &'static str> {
         if effective_tier < TrustTier::Member {
             return Err("tier below MEMBER denied slow brain");
         }
@@ -834,14 +965,14 @@ impl SlowBrainBudgetGuard {
         if self.running_scopes.contains(&scope_key) {
             return Err("scope already has an active slow task");
         }
-        let cutoff = now_ts - self.window_ms;
+        let cutoff = now_ts - window_ms;
         if effective_tier < TrustTier::Owner {
             let scope_active = self
                 .scope_hits
                 .get(&scope_key)
                 .map(|q| q.iter().filter(|&&t| t >= cutoff).count())
                 .unwrap_or(0);
-            if scope_active >= self.max_per_scope {
+            if scope_active >= max_per_scope {
                 return Err("per-scope slow brain budget exhausted");
             }
             let actor_key = format!("{scope_key}::{actor_id}");
@@ -850,7 +981,7 @@ impl SlowBrainBudgetGuard {
                 .get(&actor_key)
                 .map(|q| q.iter().filter(|&&t| t >= cutoff).count())
                 .unwrap_or(0);
-            if actor_active >= self.max_per_actor {
+            if actor_active >= max_per_actor {
                 return Err("per-actor slow brain budget exhausted");
             }
         }
@@ -864,6 +995,48 @@ impl SlowBrainBudgetGuard {
         effective_tier: TrustTier,
         now_ts: i64,
     ) -> Result<(), &'static str> {
+        self.try_acquire_with_caps(
+            scope,
+            actor_id,
+            effective_tier,
+            now_ts,
+            self.window_ms,
+            self.max_per_scope,
+            self.max_per_actor,
+        )
+    }
+
+    pub fn try_acquire_with_limits(
+        &mut self,
+        scope: &ActiveScope,
+        actor_id: &str,
+        effective_tier: TrustTier,
+        now_ts: i64,
+        limits: &ContentLimits,
+    ) -> Result<(), &'static str> {
+        let limits = limits.sanitized();
+        self.try_acquire_with_caps(
+            scope,
+            actor_id,
+            effective_tier,
+            now_ts,
+            (limits.slow_budget_window_secs as i64).saturating_mul(1_000),
+            limits.slow_budget_max_per_scope,
+            limits.slow_budget_max_per_actor,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_acquire_with_caps(
+        &mut self,
+        scope: &ActiveScope,
+        actor_id: &str,
+        effective_tier: TrustTier,
+        now_ts: i64,
+        window_ms: i64,
+        max_per_scope: usize,
+        max_per_actor: usize,
+    ) -> Result<(), &'static str> {
         if effective_tier < TrustTier::Member {
             return Err("tier below MEMBER denied slow brain");
         }
@@ -872,26 +1045,30 @@ impl SlowBrainBudgetGuard {
             return Err("scope already has an active slow task");
         }
 
-        let cutoff = now_ts - self.window_ms;
+        let cutoff = now_ts - window_ms;
+        let retain_cutoff =
+            now_ts - (HARD_CAP_SLOW_BUDGET_WINDOW_SECS as i64 * 1_000).max(window_ms);
         if self.scope_hits.len() >= MAX_GUARD_ENTRIES || self.actor_hits.len() >= MAX_GUARD_ENTRIES
         {
-            self.prune_expired(cutoff);
+            self.prune_expired(retain_cutoff);
         }
 
         let s_hist = self.scope_hits.entry(scope_key.clone()).or_default();
-        while s_hist.front().is_some_and(|&t| t < cutoff) {
+        while s_hist.front().is_some_and(|&t| t < retain_cutoff) {
             s_hist.pop_front();
         }
-        if effective_tier < TrustTier::Owner && s_hist.len() >= self.max_per_scope {
+        let scope_active = s_hist.iter().filter(|&&t| t >= cutoff).count();
+        if effective_tier < TrustTier::Owner && scope_active >= max_per_scope {
             return Err("per-scope slow brain budget exhausted");
         }
 
         let actor_key = format!("{scope_key}::{actor_id}");
         let a_hist = self.actor_hits.entry(actor_key).or_default();
-        while a_hist.front().is_some_and(|&t| t < cutoff) {
+        while a_hist.front().is_some_and(|&t| t < retain_cutoff) {
             a_hist.pop_front();
         }
-        if effective_tier < TrustTier::Owner && a_hist.len() >= self.max_per_actor {
+        let actor_active = a_hist.iter().filter(|&&t| t >= cutoff).count();
+        if effective_tier < TrustTier::Owner && actor_active >= max_per_actor {
             return Err("per-actor slow brain budget exhausted");
         }
 
@@ -1069,29 +1246,30 @@ mod tests {
         let group = ActiveScope::group("qq", "999").unwrap();
         let dm_stranger = ActiveScope::private("qq", "stranger").unwrap();
         let dm_owner = ActiveScope::private("qq", "owner").unwrap();
+        let default_threshold = crate::config::DEFAULT_LOOP_GUARD_STREAK_THRESHOLD;
 
-        // User sends 5 ignored messages -> NEVER cooled down!
-        for _ in 0..5 {
+        // User sends ignored messages -> NEVER cooled down!
+        for _ in 0..8 {
             guard.observe_speaker(&group, "alice", TrustTier::Member, 1_000);
             assert!(!guard.is_cooled_down(&group, "alice", TrustTier::Member, 1_000));
         }
 
-        // Actual 4 consecutive Bot replies to bot_b trigger backoff
-        for i in 0..4 {
+        // Rapid consecutive Bot replies to bot_b within window trigger backoff
+        for i in 0..default_threshold as i64 {
             guard.record_bot_reply_to(&group, "bot_b", TrustTier::Bot, 2_000 + i * 1_000);
         }
-        assert!(guard.is_cooled_down(&group, "bot_b", TrustTier::Bot, 6_000));
+        assert!(guard.is_cooled_down(&group, "bot_b", TrustTier::Bot, 10_000));
 
         // Unknown bystander MUST NOT wipe active bot_b cooldown!
-        guard.observe_speaker(&group, "troll_alt", TrustTier::Unknown, 6_500);
-        assert!(guard.is_cooled_down(&group, "bot_b", TrustTier::Bot, 6_600));
+        guard.observe_speaker(&group, "troll_alt", TrustTier::Unknown, 10_500);
+        assert!(guard.is_cooled_down(&group, "bot_b", TrustTier::Bot, 10_600));
 
         // Intervening Member human resets streak
-        guard.observe_speaker(&group, "human_c", TrustTier::Member, 7_000);
-        assert!(!guard.is_cooled_down(&group, "bot_b", TrustTier::Bot, 7_000));
+        guard.observe_speaker(&group, "human_c", TrustTier::Member, 11_000);
+        assert!(!guard.is_cooled_down(&group, "bot_b", TrustTier::Bot, 11_000));
 
         // Non-Owner DM userbot ping-pong ALSO triggers backoff; Owner DM is exempt!
-        for i in 0..4 {
+        for i in 0..default_threshold as i64 {
             guard.record_bot_reply_to(
                 &dm_stranger,
                 "stranger",
@@ -1100,8 +1278,65 @@ mod tests {
             );
             guard.record_bot_reply_to(&dm_owner, "owner", TrustTier::Owner, 2_000 + i * 1_000);
         }
-        assert!(guard.is_cooled_down(&dm_stranger, "stranger", TrustTier::Unknown, 6_000));
-        assert!(!guard.is_cooled_down(&dm_owner, "owner", TrustTier::Owner, 6_000));
+        assert!(guard.is_cooled_down(&dm_stranger, "stranger", TrustTier::Unknown, 10_000));
+        assert!(!guard.is_cooled_down(&dm_owner, "owner", TrustTier::Owner, 10_000));
+
+        // Spaced human conversation (> loop_guard_window_secs apart) resets streak naturally & NEVER triggers cooldown!
+        let mut spaced_guard = SingleActorLoopGuard::default();
+        let limits = ContentLimits {
+            loop_guard_streak_threshold: 4,
+            loop_guard_window_secs: 60,
+            loop_guard_base_backoff_secs: 30,
+            loop_guard_exempt_trusted: true,
+            ..ContentLimits::default()
+        };
+        for i in 0..10_i64 {
+            // 90 seconds between each reply -> exceeds 60s window every time!
+            let ts = 10_000 + i * 90_000;
+            spaced_guard.record_bot_reply_to_with_limits(
+                &group,
+                "human_member",
+                TrustTier::Member,
+                ts,
+                &limits,
+            );
+            assert!(
+                spaced_guard
+                    .cooldown_remaining_ms(
+                        &group,
+                        "human_member",
+                        TrustTier::Member,
+                        ts + 1_000,
+                        &limits
+                    )
+                    .is_none(),
+                "paced human chat spaced > window_secs must never trigger loop-guard cooldown"
+            );
+        }
+
+        // Trusted/Owner in group is exempt when `loop_guard_exempt_trusted = true`
+        for i in 0..10_i64 {
+            let ts = 10_000 + i * 1_000;
+            spaced_guard.record_bot_reply_to_with_limits(
+                &group,
+                "group_owner",
+                TrustTier::Trusted,
+                ts,
+                &limits,
+            );
+            assert!(
+                spaced_guard
+                    .cooldown_remaining_ms(
+                        &group,
+                        "group_owner",
+                        TrustTier::Trusted,
+                        ts + 500,
+                        &limits
+                    )
+                    .is_none(),
+                "trusted actor must be exempt when loop_guard_exempt_trusted=true"
+            );
+        }
     }
 
     #[test]

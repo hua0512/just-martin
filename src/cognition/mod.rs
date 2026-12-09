@@ -5,6 +5,7 @@ pub mod worker;
 pub use router::{RoleBackend, RoleLlmRouter};
 
 use crate::cognition::worker::{SlowTaskInput, SlowTaskOutput, SlowWorker};
+use crate::config::{ContentLimits, HARD_CAP_SLOW_BUDGET_WINDOW_SECS};
 use crate::core::seams::{
     DecisionEvalInput, DegradedReason, EmbeddingPurpose, EmbeddingSeam, GenerateTextInput,
     GenerateTextOutput, LlmSeam, LogitBias, SeamError, SearchSeam, ToolCallContext, ToolLoopInput,
@@ -35,7 +36,7 @@ use crate::memory::v2_store::{AliasCollisionWarning, LorebookMatch};
 use crate::persona::PersonaRegistry;
 use crate::skills::SearchApiConfig;
 use crate::skills::mcp::McpGateway;
-use crate::skills::web_read::{MAX_IMAGE_BYTES, extract_http_urls, fetch_public_image_as_data_uri};
+use crate::skills::web_read::{extract_http_urls, fetch_public_image_as_data_uri};
 use crate::stickers::{StickerEngine, StickerSelectInput};
 use async_trait::async_trait;
 use serde::Deserialize;
@@ -46,8 +47,6 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio_util::sync::CancellationToken;
 
-const MAX_DATA_URI_LEN: usize = 6 * 1024 * 1024; // ~4 MiB raw image base64-encoded
-const MAX_VISION_MEDIA_PER_FRAME: usize = 4; // Supports multi-photo Telegram `media_group_id` albums
 const MAX_RECENT_MEDIA_CACHE_ENTRIES: usize = 32; // Bounded RAM cache for quoting recent photos (scrubbed on Recall!)
 const DEFAULT_GLOBAL_SLOW_CONCURRENCY: usize = 8;
 /// Wiki chunks are whole heading sections, so one keyword hit in a long section (for example a
@@ -800,6 +799,7 @@ pub struct SocialEngine {
     pub provider_vision_thresholds: HashMap<String, f64>,
     pub fast_max_output_tokens: u32,
     pub voiced_max_output_tokens: u32,
+    pub content_limits: ContentLimits,
     loop_guard: Mutex<SingleActorLoopGuard>,
     slow_budget: Arc<Mutex<SlowBrainBudgetGuard>>,
     global_slow_semaphore: Arc<Semaphore>,
@@ -862,6 +862,7 @@ impl SocialEngine {
             provider_vision_thresholds: HashMap::new(),
             fast_max_output_tokens: 240,
             voiced_max_output_tokens: 320,
+            content_limits: ContentLimits::default(),
             loop_guard: Mutex::new(SingleActorLoopGuard::default()),
             slow_budget: Arc::new(Mutex::new(SlowBrainBudgetGuard::default())),
             global_slow_semaphore: Arc::new(Semaphore::new(DEFAULT_GLOBAL_SLOW_CONCURRENCY)),
@@ -951,6 +952,16 @@ impl SocialEngine {
         self
     }
 
+    pub fn with_content_limits(mut self, limits: ContentLimits) -> Self {
+        self.content_limits = limits.sanitized();
+        self
+    }
+
+    pub fn effective_content_limits(&self, scope: &ActiveScope) -> ContentLimits {
+        self.persona
+            .effective_content_limits(scope, &self.content_limits)
+    }
+
     pub fn with_search_config(mut self, search_cfg: Option<SearchApiConfig>) -> Self {
         self.slow_worker = self.slow_worker.with_search_config(search_cfg);
         self
@@ -1018,15 +1029,24 @@ impl SocialEngine {
         {
             let entries = self
                 .memory
-                .load_loop_guard_entries(MAX_DRIFT_STATE_ENTRIES)?;
+                .load_loop_guard_entries_with_ts(MAX_DRIFT_STATE_ENTRIES)?;
             let mut guard = self.loop_guard.lock().unwrap_or_else(|e| e.into_inner());
-            for (scope_key, actor_id, streak, cooldown_until) in entries {
-                guard.restore_entry(scope_key, actor_id, streak, cooldown_until);
+            for (scope_key, actor_id, streak, cooldown_until, updated_ts) in entries {
+                guard.restore_entry_with_ts(
+                    scope_key,
+                    actor_id,
+                    streak,
+                    cooldown_until,
+                    updated_ts,
+                );
             }
         }
         {
             let mut budget = self.slow_budget.lock().unwrap_or_else(|e| e.into_inner());
-            let since = now_ts - budget.window_ms();
+            let max_window_ms = budget
+                .window_ms()
+                .max((HARD_CAP_SLOW_BUDGET_WINDOW_SECS as i64).saturating_mul(1_000));
+            let since = now_ts - max_window_ms;
             for (scope_key, actor_id, ts) in self.memory.list_slow_task_starts_since(since)? {
                 budget.restore_hit(&scope_key, &actor_id, ts);
             }
@@ -1172,6 +1192,10 @@ impl SocialEngine {
         // Stage 0.3: Offload ALL local DB/disk reads (pre-fetch, alias resolution, anti-spoofing,
         // custom read-only knowledge sync, reply_to_bot check, affect state + per-scope turn counts)
         let scope_cfg = self.persona.load_scope_config(&frame.scope);
+        let limits = match scope_cfg.limits.as_ref() {
+            Some(ov) => self.content_limits.apply_override(ov),
+            None => self.content_limits.sanitized(),
+        };
         let msg_first_seq_opt = msg_seqs.first().map(|(_, s)| *s);
         let msg_last_seq_opt = msg_seqs.last().map(|(_, s)| *s);
         let LocalPrefetch {
@@ -1263,25 +1287,26 @@ impl SocialEngine {
             .zip(decision_eligible.iter())
             .any(|((e, &rtb), &eligible)| eligible && (e.mentions_bot || rtb));
 
-        // Check `is_cooled_down` on `primary_ev` BEFORE observing bystander speakers in the same frame!
-        let (cooled_down, loop_streak_cleared) = if persist_events {
+        // Check `cooldown_remaining_ms` on `primary_ev` BEFORE observing bystander speakers in the same frame!
+        let (cooldown_remaining, loop_streak_cleared) = if persist_events {
             let mut guard = self.loop_guard.lock().unwrap_or_else(|e| e.into_inner());
-            if guard.is_cooled_down(
+            if let Some(remaining_ms) = guard.cooldown_remaining_ms(
                 &frame.scope,
                 &primary_ev.actor_id,
                 primary_tier,
                 rate_now_ts,
+                &limits,
             ) {
-                (true, false)
+                (Some(remaining_ms), false)
             } else {
                 let mut cleared = false;
                 for (ev, &tier) in msg_events.iter().zip(effective_tiers.iter()) {
                     cleared |= guard.observe_speaker(&frame.scope, &ev.actor_id, tier, rate_now_ts);
                 }
-                (false, cleared)
+                (None, cleared)
             }
         } else {
-            (false, false)
+            (None, false)
         };
         if loop_streak_cleared {
             let mem_guard = Arc::clone(&self.memory);
@@ -1294,7 +1319,14 @@ impl SocialEngine {
                 tracing::warn!(scope = %frame.scope, error = %e, "failed to clear persisted loop-guard entry");
             }
         }
-        if cooled_down {
+        if let Some(remaining_ms) = cooldown_remaining {
+            tracing::warn!(
+                scope = %frame.scope,
+                actor_id = %primary_ev.actor_id,
+                tier = ?primary_tier,
+                remaining_ms,
+                "frame dropped by SingleActorLoopGuard cooldown"
+            );
             return Ok(TurnOutcome::system0_ignored("system0-loop-guard"));
         }
 
@@ -1303,6 +1335,7 @@ impl SocialEngine {
             &msg_events,
             &effective_tiers,
             &decision_eligible,
+            &limits,
         );
         let slow_goal = trusted_inputs.goal;
         let trusted_urls = trusted_inputs.urls;
@@ -1316,6 +1349,7 @@ impl SocialEngine {
             .resolve_safe_vision_media(
                 &frame.scope,
                 &trusted_inputs.media,
+                &limits,
                 persist_events,
                 cancel.clone(),
             )
@@ -1396,6 +1430,13 @@ impl SocialEngine {
             }
         }
 
+        let decision_media: Vec<DecisionMediaPart> = safe_media
+            .iter()
+            .take(limits.effective_decision_max_images())
+            .cloned()
+            .collect();
+        let has_decision_media = !decision_media.is_empty();
+
         let dec_ctx = DecisionContext {
             scope: frame.scope.clone(),
             trusted_meta,
@@ -1463,11 +1504,11 @@ impl SocialEngine {
                     }
                 })
                 .collect(),
-            media: safe_media.clone(),
+            media: decision_media,
             candidate_draft: None,
         };
 
-        let questions = build_gate_questions(!safe_media.is_empty());
+        let questions = build_gate_questions(has_decision_media);
 
         let mut logit_biases = HashMap::new();
         logit_biases.insert(
@@ -1538,20 +1579,31 @@ impl SocialEngine {
             let confidence_ok = gate_prob >= slow_min_prob
                 && gate_entropy < slow_max_entropy
                 && !slow_goal.trim().is_empty();
-            let reserved = if confidence_ok {
-                let (reserved, guard) = self.reserve_slow_slot(
+            let (reserved, deny_reason) = if confidence_ok {
+                let (reserved, guard, reason) = self.reserve_slow_slot(
                     &frame.scope,
                     &primary_ev.actor_id,
                     primary_tier,
                     rate_now_ts,
+                    &limits,
                     persist_events,
                 );
                 slow_slot_guard = guard;
-                reserved
+                (reserved, reason)
             } else {
-                false
+                (false, Some("confidence/entropy threshold or empty goal"))
             };
             if !reserved {
+                tracing::info!(
+                    scope = %frame.scope,
+                    requested = ?gate_action,
+                    gate_prob,
+                    slow_min_prob,
+                    gate_entropy,
+                    slow_max_entropy,
+                    reason = deny_reason.unwrap_or("unknown"),
+                    "downgraded slow delegation to ReplyFast"
+                );
                 gate_action = GateAction::ReplyFast;
             }
         }
@@ -1561,7 +1613,8 @@ impl SocialEngine {
             .get(&dec_out.provider_used)
             .copied()
             .unwrap_or(0.78);
-        let stage1_supports_vision = dec_out.provider_used != "decision-system0-rules"
+        let stage1_supports_vision = has_decision_media
+            && dec_out.provider_used != "decision-system0-rules"
             && dec_out.degraded_reason != Some(DegradedReason::VisionUnsupported)
             && matches!(
                 dec_out.answers.get("inspect_vision"),
@@ -2252,6 +2305,7 @@ impl SocialEngine {
         let mem = Arc::clone(&self.memory);
         let fw = self.firewall.clone();
         let media_cache = Arc::clone(&self.recent_media_cache);
+        let limits = self.effective_content_limits(&frame.scope);
         let frame_clone = frame.clone();
         let stage0 = tokio::task::spawn_blocking(
             move || -> Result<Stage0Persist, Box<dyn std::error::Error + Send + Sync>> {
@@ -2350,7 +2404,12 @@ impl SocialEngine {
                                     .unwrap_or_default();
                                 let (forward_snippet, forward_media) = forward_context
                                     .as_ref()
-                                    .map(|fc| fc.extract_reply_summary_and_media(480, 4))
+                                    .map(|fc| {
+                                        fc.extract_reply_summary_and_media(
+                                            limits.reply_stored_forward_snippet_max_chars,
+                                            limits.vision_max_images,
+                                        )
+                                    })
                                     .unwrap_or((None, Vec::new()));
                                 let media = if !existing_media.is_empty() {
                                     existing_media
@@ -2364,7 +2423,10 @@ impl SocialEngine {
                                 };
                                 let db_snippet = match (text_content, forward_snippet) {
                                     (Some(t), Some(fs)) if !t.trim().is_empty() => {
-                                        Some(compact_snippet(&format!("{t} {fs}"), 1_200))
+                                        Some(compact_snippet(
+                                            &format!("{t} {fs}"),
+                                            limits.reply_forward_snippet_max_chars,
+                                        ))
                                     }
                                     (_, Some(fs)) => Some(fs),
                                     (Some(t), None) => Some(if is_forwarded {
@@ -2679,31 +2741,32 @@ impl SocialEngine {
         actor_id: &str,
         tier: TrustTier,
         rate_now_ts: i64,
+        limits: &ContentLimits,
         persist_events: bool,
-    ) -> (bool, Option<OwnedSlowSlotGuard>) {
+    ) -> (bool, Option<OwnedSlowSlotGuard>, Option<&'static str>) {
         if !persist_events {
             let budget = self.slow_budget.lock().unwrap_or_else(|e| e.into_inner());
-            let ok = budget
-                .can_acquire(scope, actor_id, tier, rate_now_ts)
-                .is_ok();
-            return (ok, None);
+            return match budget.can_acquire_with_limits(scope, actor_id, tier, rate_now_ts, limits)
+            {
+                Ok(()) => (true, None, None),
+                Err(reason) => (false, None, Some(reason)),
+            };
         }
         let Ok(global_permit) = Arc::clone(&self.global_slow_semaphore).try_acquire_owned() else {
-            return (false, None);
+            return (false, None, Some("global slow semaphore saturated"));
         };
         let mut budget = self.slow_budget.lock().unwrap_or_else(|e| e.into_inner());
-        if budget
-            .try_acquire(scope, actor_id, tier, rate_now_ts)
-            .is_err()
+        if let Err(reason) =
+            budget.try_acquire_with_limits(scope, actor_id, tier, rate_now_ts, limits)
         {
-            return (false, None);
+            return (false, None, Some(reason));
         }
         let guard = OwnedSlowSlotGuard {
             budget: Arc::clone(&self.slow_budget),
             scope: scope.clone(),
             _global_permit: Some(global_permit),
         };
-        (true, Some(guard))
+        (true, Some(guard), None)
     }
 
     /// Assembles the volatile Zone 4 tail: coarse timestamp, affect summary, active speaker cards,
@@ -3229,13 +3292,15 @@ impl SocialEngine {
         }
 
         let rate_now = host_now_ms();
+        let limits = self.effective_content_limits(&plan.scope);
         let loop_entry = {
             let mut guard = self.loop_guard.lock().unwrap_or_else(|e| e.into_inner());
-            guard.record_bot_reply_to(
+            guard.record_bot_reply_to_with_limits(
                 &plan.scope,
                 &plan.primary_actor_id,
                 plan.primary_tier,
                 rate_now,
+                &limits,
             );
             guard.entry(&plan.scope)
         };
@@ -3381,13 +3446,15 @@ impl SocialEngine {
         // bypass bot-loop backoff!
         if let Some(plan) = standalone_plan {
             let rate_now = host_now_ms();
+            let limits = self.effective_content_limits(&plan.scope);
             let loop_entry = {
                 let mut guard = self.loop_guard.lock().unwrap_or_else(|e| e.into_inner());
-                guard.record_bot_reply_to(
+                guard.record_bot_reply_to_with_limits(
                     &plan.scope,
                     &plan.primary_actor_id,
                     plan.primary_tier,
                     rate_now,
+                    &limits,
                 );
                 guard.entry(&plan.scope)
             };
@@ -3491,6 +3558,7 @@ impl SocialEngine {
         &self,
         scope: &ActiveScope,
         candidates: &[CandidateVisionMedia],
+        limits: &ContentLimits,
         persist_events: bool,
         cancel: CancellationToken,
     ) -> ResolvedVisionBatch {
@@ -3501,6 +3569,7 @@ impl SocialEngine {
         let mut single_flight_guards = Vec::new();
         let mut by_event: HashMap<String, Vec<DecisionMediaPart>> = HashMap::new();
         let now_ts = host_now_ms();
+        let max_data_uri_len = limits.max_data_uri_len();
 
         for cand in candidates {
             // 0. L0 Zero-Download check BEFORE hitting external HTTP URLs!
@@ -3524,7 +3593,7 @@ impl SocialEngine {
                     continue;
                 }
                 // `is_complex_detail`: if candidate isn't already a `data:` URI, reload cached thumbnail from disk!
-                if !is_valid_image_data_uri(cand.part.data_or_url.trim())
+                if !is_valid_image_data_uri(cand.part.data_or_url.trim(), max_data_uri_len)
                     && let Some(tp) = hint.cached_thumb_path
                 {
                     let st_c = Arc::clone(st_eng);
@@ -3544,13 +3613,13 @@ impl SocialEngine {
             let trimmed = cand.part.data_or_url.trim();
             let resolved_part = if let Some(disk_part) = thumb_from_disk {
                 Some(disk_part)
-            } else if is_valid_image_data_uri(trimmed) {
+            } else if is_valid_image_data_uri(trimmed, max_data_uri_len) {
                 Some(cand.part.clone())
             } else if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
                 match fetch_public_image_as_data_uri(
                     &self.firewall,
                     trimmed,
-                    MAX_IMAGE_BYTES,
+                    limits.vision_max_image_bytes,
                     Duration::from_secs(5),
                     cancel.clone(),
                 )
@@ -3655,6 +3724,7 @@ impl SocialEngine {
         msg_events: &[InboundEvent],
         effective_tiers: &[TrustTier],
         decision_eligible: &[bool],
+        limits: &ContentLimits,
     ) -> TrustedSlowInputs {
         let mut trusted_urls = Vec::new();
         let mut slow_goal_parts = Vec::new();
@@ -3662,13 +3732,14 @@ impl SocialEngine {
         let mut source_event_ids = Vec::new();
         let mut source_event_authors: Vec<(String, String)> = Vec::new();
         let scope_key = scope.to_key();
+        let max_vision_images = limits.vision_max_images;
 
         let push_media = |raw_media: &mut Vec<CandidateVisionMedia>,
                           source_event_id: Option<String>,
                           platform_unique_id: Option<String>,
                           part: DecisionMediaPart,
                           is_inspectable: bool| {
-            if raw_media.len() < MAX_VISION_MEDIA_PER_FRAME
+            if raw_media.len() < max_vision_images
                 && !raw_media
                     .iter()
                     .any(|m| m.part.data_or_url == part.data_or_url)
@@ -3706,7 +3777,10 @@ impl SocialEngine {
                     slow_goal_parts.push(format!(
                         "<quote from=\"{}\">{}</quote>",
                         escape_xml_text(who),
-                        escape_xml_text(&compact_snippet(qt, 800))
+                        escape_xml_text(&compact_snippet(
+                            qt,
+                            limits.reply_forward_snippet_max_chars
+                        ))
                     ));
                 }
                 // Quoted media resolution (OpenClaw #22079 / Hermes #37970):
@@ -4497,8 +4571,8 @@ fn build_gate_questions(has_media: bool) -> Vec<DecisionQuestion> {
     questions
 }
 
-fn is_valid_image_data_uri(s: &str) -> bool {
-    if s.len() > MAX_DATA_URI_LEN {
+fn is_valid_image_data_uri(s: &str, max_data_uri_len: usize) -> bool {
+    if s.len() > max_data_uri_len {
         return false;
     }
     let Some((header, b64)) = s.split_once(',') else {
@@ -5433,8 +5507,9 @@ mod tests {
         let group = ActiveScope::group("qq", "9002").unwrap();
         let now = host_now_ms();
 
-        // Four delivered replies to the same actor arm the single-actor loop backoff.
-        for i in 0..4 {
+        // Reaching `DEFAULT_LOOP_GUARD_STREAK_THRESHOLD` rapid delivered replies arms the single-actor loop backoff.
+        let threshold = crate::config::DEFAULT_LOOP_GUARD_STREAK_THRESHOLD;
+        for i in 0..threshold {
             let plan = OutboundPersistencePlan {
                 scope: group.clone(),
                 channel_id: "9002".into(),
@@ -5499,7 +5574,7 @@ mod tests {
         ));
         let drift = restarted.persona_drift_state.lock().unwrap();
         let (turns, corrective, _) = drift.get(&group.to_key()).unwrap();
-        assert_eq!(*turns, 4);
+        assert_eq!(*turns, threshold);
         assert_eq!(corrective.as_deref(), Some("[CORRECTIVE] 别列清单"));
         let budget = restarted.slow_budget.lock().unwrap();
         assert_eq!(
@@ -6785,6 +6860,172 @@ mod tests {
             p2.transient_tail.contains("新群名片V2") && !p2.transient_tail.contains("群宠"),
             "Zone 4 must reflect updated group card immediately: {}",
             p2.transient_tail
+        );
+    }
+
+    #[tokio::test]
+    async fn decision_and_vision_image_caps_are_independently_configurable() {
+        struct CountMediaDecision {
+            seen_counts: Arc<Mutex<Vec<usize>>>,
+        }
+        #[async_trait]
+        impl crate::core::seams::DecisionSeam for CountMediaDecision {
+            fn provider_id(&self) -> &'static str {
+                "count-media-decision"
+            }
+            fn capabilities(&self) -> &crate::core::types::DecisionCapabilities {
+                static CAPS: crate::core::types::DecisionCapabilities =
+                    crate::core::types::DecisionCapabilities {
+                        supports_native_batch: true,
+                        max_batch_questions: 32,
+                        supports_vision: true,
+                        supports_structured_input: true,
+                        locality: crate::core::types::Locality::InProcess,
+                    };
+                &CAPS
+            }
+            async fn evaluate(
+                &self,
+                input: DecisionEvalInput,
+            ) -> Result<crate::core::seams::DecisionEvalOutput, SeamError> {
+                self.seen_counts
+                    .lock()
+                    .unwrap()
+                    .push(input.context.media.len());
+                let mut answers = HashMap::new();
+                let mut probs = HashMap::new();
+                probs.insert("REPLY_FAST".into(), 0.95);
+                answers.insert(
+                    "gate_action".into(),
+                    DecisionAnswer::Choice {
+                        status: AnswerStatus::Ok,
+                        choice: "REPLY_FAST".into(),
+                        raw_probabilities: probs.clone(),
+                        calibrated_probabilities: probs,
+                        entropy: 0.1,
+                    },
+                );
+                answers.insert(
+                    "inspect_vision".into(),
+                    DecisionAnswer::Predicate {
+                        status: AnswerStatus::Ok,
+                        raw_probability: 0.95,
+                        calibrated_probability: 0.95,
+                        unassigned_mass: Some(0.0),
+                    },
+                );
+                Ok(crate::core::seams::DecisionEvalOutput {
+                    provider_used: self.provider_id().into(),
+                    latency_ms: 5,
+                    degraded_reason: None,
+                    answers,
+                })
+            }
+        }
+
+        struct CountMediaLlm {
+            seen_counts: Arc<Mutex<Vec<usize>>>,
+        }
+        #[async_trait]
+        impl LlmSeam for CountMediaLlm {
+            async fn generate_text(
+                &self,
+                input: GenerateTextInput,
+            ) -> Result<GenerateTextOutput, SeamError> {
+                self.seen_counts.lock().unwrap().push(input.media.len());
+                Ok(GenerateTextOutput {
+                    text: "都看到了".into(),
+                    usage: TokenUsage::default(),
+                })
+            }
+        }
+
+        let dir = tempdir().unwrap();
+        let store = Arc::new(
+            ScopedMemoryStore::open(
+                dir.path().join("events.db"),
+                dir.path().join("memory"),
+                ScopeFirewall::default(),
+            )
+            .unwrap(),
+        );
+        let dec_counts = Arc::new(Mutex::new(Vec::new()));
+        let llm_counts = Arc::new(Mutex::new(Vec::new()));
+        let limits = ContentLimits {
+            vision_max_images: 6,
+            decision_max_images: Some(2),
+            ..ContentLimits::default()
+        };
+
+        let engine = SocialEngine::new(
+            ScopeFirewall::default(),
+            store,
+            Arc::new(DecisionRouter::new(
+                vec![Arc::new(CountMediaDecision {
+                    seen_counts: Arc::clone(&dec_counts),
+                })],
+                Duration::from_millis(500),
+            )),
+            Arc::new(CountMediaLlm {
+                seen_counts: Arc::clone(&llm_counts),
+            }),
+            "persona".into(),
+        )
+        .with_content_limits(limits);
+
+        let group = ActiveScope::group("qq", "591789178").unwrap();
+        let atts: Vec<AttachmentRef> = (0..8)
+            .map(|i| {
+                let mut a = AttachmentRef::new(AttachmentKind::Image);
+                a.mime_type = Some("image/png".into());
+                // Distinct valid data URIs so deduplication keeps each one
+                a.url = Some(format!("data:image/png;base64,iVBORw0KGgoAAAANSUhEUg=={i}"));
+                a
+            })
+            .collect();
+        let frame = EventFrame {
+            frame_id: "f-img-caps".into(),
+            platform: "qq".into(),
+            scope: group.clone(),
+            channel_id: "591789178".into(),
+            started_at: 1_700_000_000_000,
+            closed_at: 1_700_000_000_000,
+            events: vec![InboundEvent {
+                event_id: "ev-img-caps".into(),
+                seq: None,
+                ts: 1_700_000_000_000,
+                platform: "qq".into(),
+                scope: group,
+                channel_id: "591789178".into(),
+                actor_id: "123723119".into(),
+                actor_name: "烟花".into(),
+                trust_tier: TrustTier::Member,
+                kind: InboundEventKind::Message,
+                text: Some("@bot 帮我看这几张图".into()),
+                reply_to_event_id: None,
+                target_event_id: None,
+                mentions_bot: true,
+                attachments: atts,
+                reply_context: None,
+                forward_context: None,
+                media_group_id: None,
+            }],
+        };
+
+        engine
+            .handle_frame(&frame, None, true, CancellationToken::new())
+            .await
+            .unwrap();
+
+        assert_eq!(
+            *dec_counts.lock().unwrap(),
+            vec![2],
+            "Stage 1 decision gate must receive at most decision_max_images=2 images"
+        );
+        assert_eq!(
+            *llm_counts.lock().unwrap(),
+            vec![6],
+            "Stage 2 Vision LLM must receive up to vision_max_images=6 images"
         );
     }
 }

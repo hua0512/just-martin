@@ -14,6 +14,25 @@
       "openDurationMs": 30000
     }
   },
+  "limits": {
+    "forwardMaxDepth": 2,
+    "forwardMaxItems": 20,
+    "forwardMaxNodeChars": 900,
+    "forwardMaxTotalChars": 3000,
+    "replyForwardSnippetMaxChars": 1200,
+    "replyStoredForwardSnippetMaxChars": 480,
+    "visionMaxImages": 4,
+    "decisionMaxImages": 4,
+    "visionMaxImageBytes": 4194304,
+    "loopGuardEnabled": true,
+    "loopGuardStreakThreshold": 6,
+    "loopGuardWindowSecs": 60,
+    "loopGuardBaseBackoffSecs": 30,
+    "loopGuardExemptTrusted": true,
+    "slowBudgetWindowSecs": 600,
+    "slowBudgetMaxPerScope": 4,
+    "slowBudgetMaxPerActor": 2
+  },
   "gateways": {
     "custom-gateway": {
       "protocol": "openai-compatible",

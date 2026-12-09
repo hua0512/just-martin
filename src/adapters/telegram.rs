@@ -1,6 +1,7 @@
 //! Production Telegram Bot API Adapter (`AdapterSeam` + resilient `getUpdates` long-polling loop).
 //! Uses pure HTTPS via `reqwest` (`rustls-tls`) with zero external dependencies.
 
+use crate::config::ContentLimits;
 use crate::core::seams::{AdapterSeam, AsrInput, AsrSeam, SeamError, SendReceipt};
 use crate::core::types::{
     ActiveScope, AttachmentKind, AttachmentRef, ForwardContext, InboundEvent, InboundEventKind,
@@ -8,6 +9,7 @@ use crate::core::types::{
 };
 use crate::harness::firewall::{ScopeFirewall, compact_snippet};
 use crate::memory::store::ReplyLookup;
+use crate::persona::PersonaRegistry;
 use crate::runtime::RuntimeHandle;
 use crate::skills::asr::OpenAiAudioTranscribeAsr;
 use crate::skills::web_read::{
@@ -38,6 +40,7 @@ pub struct TelegramConfig {
     pub stt: Option<SttConfig>,
     pub asr: Option<Arc<dyn AsrSeam>>,
     pub stickers_root: PathBuf,
+    pub content_limits: ContentLimits,
 }
 
 impl std::fmt::Debug for TelegramConfig {
@@ -48,6 +51,7 @@ impl std::fmt::Debug for TelegramConfig {
             .field("aliases", &self.aliases)
             .field("default_group_member_tier", &self.default_group_member_tier)
             .field("asr", &self.asr.as_ref().map(|a| a.provider_id()))
+            .field("content_limits", &self.content_limits)
             .finish()
     }
 }
@@ -64,6 +68,7 @@ impl TelegramConfig {
             stt: None,
             asr: None,
             stickers_root: PathBuf::from("data/stickers"),
+            content_limits: ContentLimits::default(),
         }
     }
 
@@ -83,6 +88,8 @@ type ForumTopicCache = (VecDeque<ForumTopicKey>, HashMap<ForumTopicKey, i64>);
 pub struct TelegramAdapter {
     client: reqwest::Client,
     cfg: TelegramConfig,
+    /// Optional hot-reloading persona registry used to resolve per-scope `ContentLimits` overrides.
+    persona: Option<Arc<PersonaRegistry>>,
     /// Bounded FIFO `(channel_id, message_id) -> message_thread_id` cache for Forum Supergroup topics.
     recent_forum_topics: Mutex<ForumTopicCache>,
 }
@@ -98,7 +105,20 @@ impl TelegramAdapter {
         Self {
             client,
             cfg,
+            persona: None,
             recent_forum_topics: Mutex::new((VecDeque::new(), HashMap::new())),
+        }
+    }
+
+    pub fn with_persona(mut self, persona: Arc<PersonaRegistry>) -> Self {
+        self.persona = Some(persona);
+        self
+    }
+
+    fn effective_limits_for_scope(&self, scope: &ActiveScope) -> ContentLimits {
+        match self.persona.as_ref() {
+            Some(persona) => persona.effective_content_limits(scope, &self.cfg.content_limits),
+            None => self.cfg.content_limits.sanitized(),
         }
     }
 
@@ -266,8 +286,26 @@ impl TelegramAdapter {
         fallback_mime: &str,
         cancel: CancellationToken,
     ) -> Result<Option<(String, String)>, SeamError> {
+        self.resolve_file_to_data_uri_bounded(
+            firewall,
+            file_id,
+            fallback_mime,
+            MAX_IMAGE_BYTES,
+            cancel,
+        )
+        .await
+    }
+
+    async fn resolve_file_to_data_uri_bounded(
+        &self,
+        firewall: &ScopeFirewall,
+        file_id: &str,
+        fallback_mime: &str,
+        max_image_bytes: usize,
+        cancel: CancellationToken,
+    ) -> Result<Option<(String, String)>, SeamError> {
         let Some((file_path, buf)) = self
-            .download_telegram_file_bytes(firewall, file_id, MAX_IMAGE_BYTES, cancel)
+            .download_telegram_file_bytes(firewall, file_id, max_image_bytes, cancel)
             .await?
         else {
             return Ok(None);
@@ -290,6 +328,7 @@ impl TelegramAdapter {
         &self,
         att: &mut AttachmentRef,
         firewall: &ScopeFirewall,
+        max_image_bytes: usize,
         cancel: &CancellationToken,
     ) {
         if att
@@ -302,12 +341,18 @@ impl TelegramAdapter {
         if att.url.is_none()
             && matches!(att.kind, AttachmentKind::Image | AttachmentKind::Sticker)
             && !att.is_animated
-            && att.file_size.is_none_or(|s| s as usize <= MAX_IMAGE_BYTES)
+            && att.file_size.is_none_or(|s| s as usize <= max_image_bytes)
             && let Some(fid) = att.local_path.as_deref()
         {
             let fallback_mime = att.mime_type.as_deref().unwrap_or("image/jpeg");
             if let Ok(Some((mime, data_uri))) = self
-                .resolve_file_to_data_uri(firewall, fid, fallback_mime, cancel.clone())
+                .resolve_file_to_data_uri_bounded(
+                    firewall,
+                    fid,
+                    fallback_mime,
+                    max_image_bytes,
+                    cancel.clone(),
+                )
                 .await
             {
                 att.mime_type = Some(mime);
@@ -321,7 +366,13 @@ impl TelegramAdapter {
             && !thumb_fid.starts_with("https://")
         {
             match self
-                .resolve_file_to_data_uri(firewall, &thumb_fid, "image/jpeg", cancel.clone())
+                .resolve_file_to_data_uri_bounded(
+                    firewall,
+                    &thumb_fid,
+                    "image/jpeg",
+                    max_image_bytes,
+                    cancel.clone(),
+                )
                 .await
             {
                 Ok(Some((_, data_uri))) => att.thumbnail_url = Some(data_uri),
@@ -466,7 +517,26 @@ impl TelegramAdapter {
                                                 }));
                                         if should_hydrate && let Ok(_permit) = sem_c.acquire().await
                                         {
-                                            for att in ev.attachments.iter_mut().take(4) {
+                                            let limits =
+                                                adapter_c.effective_limits_for_scope(&ev.scope);
+                                            let mut visual_count = 0_usize;
+                                            let mut audio_count = 0_usize;
+                                            for att in &mut ev.attachments {
+                                                let is_audio = matches!(
+                                                    att.kind,
+                                                    AttachmentKind::Voice | AttachmentKind::Audio
+                                                );
+                                                if is_audio {
+                                                    if audio_count >= 2 {
+                                                        continue;
+                                                    }
+                                                    audio_count += 1;
+                                                } else {
+                                                    if visual_count >= limits.vision_max_images {
+                                                        continue;
+                                                    }
+                                                    visual_count += 1;
+                                                }
                                                 // L0 Zero-Download check BEFORE calling `getFile`!
                                                 if matches!(
                                                     att.kind,
@@ -497,6 +567,7 @@ impl TelegramAdapter {
                                                     .hydrate_attachment(
                                                         att,
                                                         handle_c.firewall(),
+                                                        limits.vision_max_image_bytes,
                                                         &shutdown_c,
                                                     )
                                                     .await;
@@ -504,7 +575,26 @@ impl TelegramAdapter {
                                             if let Some(rc) = ev.reply_context.as_mut()
                                                 && !rc.unavailable_or_recalled
                                             {
-                                                for att in rc.media.iter_mut().take(2) {
+                                                let mut reply_visual = 0_usize;
+                                                let mut reply_audio = 0_usize;
+                                                for att in &mut rc.media {
+                                                    let is_audio = matches!(
+                                                        att.kind,
+                                                        AttachmentKind::Voice
+                                                            | AttachmentKind::Audio
+                                                    );
+                                                    if is_audio {
+                                                        if reply_audio >= 2 {
+                                                            continue;
+                                                        }
+                                                        reply_audio += 1;
+                                                    } else {
+                                                        if reply_visual >= limits.vision_max_images
+                                                        {
+                                                            continue;
+                                                        }
+                                                        reply_visual += 1;
+                                                    }
                                                     if matches!(
                                                         att.kind,
                                                         AttachmentKind::Sticker
@@ -534,6 +624,7 @@ impl TelegramAdapter {
                                                         .hydrate_attachment(
                                                             att,
                                                             handle_c.firewall(),
+                                                            limits.vision_max_image_bytes,
                                                             &shutdown_c,
                                                         )
                                                         .await;

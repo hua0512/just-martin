@@ -20,6 +20,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 use tokio::sync::Notify;
 
+/// Persisted `SingleActorLoopGuard` row `(scope_key, actor_id, streak, cooldown_until, updated_ts)`.
+pub type LoopGuardRow = (String, String, u32, i64, i64);
+
 /// One Stage 1 gate decision as written to the `gate_decisions` measurement log.
 #[derive(Debug, Clone)]
 pub struct GateDecisionRecord {
@@ -3644,14 +3647,26 @@ impl ScopedMemoryStore {
         &self,
         limit: usize,
     ) -> Result<Vec<(String, String, u32, i64)>, MemoryError> {
+        Ok(self
+            .load_loop_guard_entries_with_ts(limit)?
+            .into_iter()
+            .map(|(scope, actor, streak, until, _)| (scope, actor, streak, until))
+            .collect())
+    }
+
+    /// Loads the most recently touched loop-guard rows including `updated_ts` (last reply timestamp).
+    pub fn load_loop_guard_entries_with_ts(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<LoopGuardRow>, MemoryError> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let mut stmt = conn.prepare(
-            "SELECT scope, last_actor_id, streak, cooldown_until FROM loop_guard_state
+            "SELECT scope, last_actor_id, streak, cooldown_until, updated_ts FROM loop_guard_state
              ORDER BY updated_ts DESC LIMIT ?1",
         )?;
         let rows = stmt
             .query_map(params![limit as i64], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
             })?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(rows)

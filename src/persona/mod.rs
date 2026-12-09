@@ -1,3 +1,4 @@
+use crate::config::{ContentLimits, ContentLimitsOverride};
 use crate::core::types::{ActiveScope, RoomTempoTag};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -325,6 +326,10 @@ pub struct ScopeMaskConfig {
     /// used in Zone 4 `[粗粒度时间]` without affecting Zones 1–3 Prefix KV-Cache.
     #[serde(default)]
     pub timezone_offset_hours: Option<i8>,
+    /// Optional per-scope content, merged-forward, and Vision media budget overrides (merged across
+    /// inherited presets and hot-reloaded on file change).
+    #[serde(default)]
+    pub limits: Option<ContentLimitsOverride>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -351,6 +356,8 @@ pub struct ResolvedScopeMask {
     pub multi_bubble_max: Option<usize>,
     /// Effective Zone 4 coarse timezone offset in hours (`-12..=14`).
     pub timezone_offset_hours: Option<i8>,
+    /// Effective merged per-scope content/forward/Vision budget overrides (applied on top of global limits).
+    pub limits: Option<ContentLimitsOverride>,
 }
 
 #[derive(Debug, Clone)]
@@ -770,6 +777,7 @@ impl PersonaRegistry {
         let mut seen_forbidden: HashSet<String> = HashSet::new();
         let mut multi_bubble_max: Option<usize> = None;
         let mut timezone_offset_hours: Option<i8> = None;
+        let mut merged_limits: Option<ContentLimitsOverride> = None;
 
         for (md_opt, cfg) in layers {
             if let Some(md) = md_opt {
@@ -811,6 +819,11 @@ impl PersonaRegistry {
             }
             if let Some(tz) = cfg.timezone_offset_hours {
                 timezone_offset_hours = Some(tz.clamp(-12, 14));
+            }
+            if let Some(lim) = cfg.limits.as_ref() {
+                merged_limits
+                    .get_or_insert_with(ContentLimitsOverride::default)
+                    .merge_from(lim);
             }
             for term in cfg.forbidden_terms {
                 let norm = normalize_forbidden_term(&term);
@@ -878,6 +891,7 @@ impl PersonaRegistry {
                 forbidden_terms,
                 multi_bubble_max,
                 timezone_offset_hours,
+                limits: merged_limits,
             },
             watched,
         )
@@ -914,6 +928,19 @@ impl PersonaRegistry {
             }
         }
         policy
+    }
+
+    /// Computes effective per-scope `ContentLimits` by layering hot-reloaded mask/preset overrides
+    /// on top of the global `ContentLimits` defaults.
+    pub fn effective_content_limits(
+        &self,
+        scope: &ActiveScope,
+        global_limits: &ContentLimits,
+    ) -> ContentLimits {
+        match self.load_scope_config(scope).limits.as_ref() {
+            Some(ov) => global_limits.apply_override(ov),
+            None => global_limits.sanitized(),
+        }
     }
 
     /// Builds the Depth-0 Tail A-Anchor for Zone 4 (post-history, zero KV-cache invalidation):
@@ -2016,5 +2043,49 @@ mod tests {
         assert_eq!(split_casual_bubbles(list, 3), vec![list]);
         // max_bubbles=1 disables splitting
         assert_eq!(split_casual_bubbles("a\nb", 1), vec!["a\nb"]);
+    }
+
+    #[test]
+    fn scope_mask_and_preset_inherit_and_override_content_limits() {
+        let dir = tempfile::tempdir().unwrap();
+        let masks_dir = dir.path().join("masks");
+        let presets_dir = masks_dir.join("presets");
+        fs::create_dir_all(&presets_dir).unwrap();
+        fs::write(
+            presets_dir.join("qq_casual_group.json"),
+            r#"{
+              "limits": {
+                "forwardMaxNodeChars": 1500,
+                "visionMaxImages": 6,
+                "decisionMaxImages": 3
+              }
+            }"#,
+        )
+        .unwrap();
+        fs::write(
+            masks_dir.join("group__qq__591789178.json"),
+            r#"{
+              "extends": "qq_casual_group",
+              "limits": {
+                "visionMaxImages": 9,
+                "loopGuardEnabled": false
+              }
+            }"#,
+        )
+        .unwrap();
+
+        let reg = PersonaRegistry::load_from_dir(dir.path()).unwrap();
+        let global = ContentLimits::default();
+        let g591 = ActiveScope::group("qq", "591789178").unwrap();
+        let other = ActiveScope::group("qq", "10001").unwrap();
+
+        let eff = reg.effective_content_limits(&g591, &global);
+        assert_eq!(eff.forward_max_node_chars, 1500);
+        assert_eq!(eff.vision_max_images, 9);
+        assert_eq!(eff.effective_decision_max_images(), 3);
+        assert!(!eff.loop_guard_enabled);
+
+        let eff_other = reg.effective_content_limits(&other, &global);
+        assert_eq!(eff_other, global.sanitized());
     }
 }

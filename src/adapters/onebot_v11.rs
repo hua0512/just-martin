@@ -2,6 +2,7 @@
 //! Supports OneBot v11 array-segment messages & CQ-code fallback, recall/poke/member_join notices,
 //! group/private HTTP action APIs, and rustls-backed WebSocket connections (zero OpenSSL).
 
+use crate::config::{ContentLimits, HARD_CAP_FORWARD_MAX_ITEMS};
 use crate::core::seams::{AdapterSeam, AsrInput, AsrSeam, SeamError};
 use crate::core::types::{
     ActiveScope, AttachmentKind, AttachmentRef, BotIdentityStore, ForwardContext, ForwardedItem,
@@ -9,6 +10,7 @@ use crate::core::types::{
 };
 use crate::harness::firewall::compact_snippet;
 use crate::memory::store::ReplyLookup;
+use crate::persona::PersonaRegistry;
 use crate::runtime::RuntimeHandle;
 use crate::skills::asr::OpenAiAudioTranscribeAsr;
 use crate::skills::web_read::{
@@ -33,15 +35,63 @@ const MAX_ONEBOT_ACTION_RESPONSE_BYTES: usize = 16 * 1024 * 1024; // Covers <=10
 const MAX_CONCURRENT_HYDRATIONS: usize = 12;
 const PER_SCOPE_HYDRATION_QUEUE: usize = 32;
 const SCOPE_HYDRATOR_IDLE_TTL: Duration = Duration::from_secs(60);
-const MAX_FORWARD_DEPTH: usize = 2;
-const MAX_FORWARD_ITEMS: usize = 20;
-const MAX_FORWARD_TOTAL_CHARS: usize = 3_000;
 const BOT_GROUP_CARD_TTL: Duration = Duration::from_secs(600);
 const MAX_OWN_SENT_MSG_IDS: usize = 256;
 const MAX_FORWARD_CACHE_ENTRIES: usize = 64;
 const FORWARD_CACHE_TTL: Duration = Duration::from_secs(900);
 const MAX_REPLY_MSG_CACHE_ENTRIES: usize = 64;
 const REPLY_MSG_CACHE_TTL: Duration = Duration::from_secs(600);
+
+type ForwardLimitsSig = (usize, usize, usize, usize);
+type ReplyLimitsSig = (usize, usize, usize, usize, usize, usize);
+
+fn forward_limits_sig(limits: &ContentLimits) -> ForwardLimitsSig {
+    (
+        limits.forward_max_depth,
+        limits.forward_max_items,
+        limits.forward_max_node_chars,
+        limits.forward_max_total_chars,
+    )
+}
+
+fn reply_limits_sig(limits: &ContentLimits) -> ReplyLimitsSig {
+    (
+        limits.forward_max_depth,
+        limits.forward_max_items,
+        limits.forward_max_node_chars,
+        limits.forward_max_total_chars,
+        limits.reply_forward_snippet_max_chars,
+        limits.vision_max_images,
+    )
+}
+
+fn apply_forward_item_limits(
+    items: &mut Vec<ForwardedItem>,
+    truncated: &mut bool,
+    limits: &ContentLimits,
+) {
+    let mut kept = Vec::with_capacity(items.len().min(limits.forward_max_items));
+    let mut total_chars = 0_usize;
+    for mut item in items.drain(..) {
+        if kept.len() >= limits.forward_max_items || total_chars >= limits.forward_max_total_chars {
+            *truncated = true;
+            break;
+        }
+        let remaining = limits.forward_max_total_chars.saturating_sub(total_chars);
+        if let Some(ref t) = item.text {
+            let cap = remaining.min(limits.forward_max_node_chars);
+            if t.chars().count() > cap {
+                *truncated = true;
+            }
+            let clipped = compact_snippet(t, cap);
+            total_chars += clipped.chars().count();
+            item.text = Some(clipped);
+        }
+        total_chars += item.author_name.chars().count() + 8;
+        kept.push(item);
+    }
+    *items = kept;
+}
 
 #[derive(Clone)]
 struct CachedForward {
@@ -54,6 +104,7 @@ struct CachedForward {
 struct CachedReplyMsg {
     reply_context: ReplyContext,
     is_bot_author: bool,
+    limits_sig: ReplyLimitsSig,
     cached_at: Instant,
 }
 
@@ -68,6 +119,7 @@ pub struct OneBotV11Config {
     pub stt: Option<SttConfig>,
     pub asr: Option<Arc<dyn AsrSeam>>,
     pub stickers_root: PathBuf,
+    pub content_limits: ContentLimits,
 }
 
 impl std::fmt::Debug for OneBotV11Config {
@@ -79,6 +131,7 @@ impl std::fmt::Debug for OneBotV11Config {
             .field("aliases", &self.aliases)
             .field("default_group_member_tier", &self.default_group_member_tier)
             .field("asr", &self.asr.as_ref().map(|a| a.provider_id()))
+            .field("content_limits", &self.content_limits)
             .finish()
     }
 }
@@ -95,6 +148,7 @@ impl OneBotV11Config {
             stt: None,
             asr: None,
             stickers_root: PathBuf::from("data/stickers"),
+            content_limits: ContentLimits::default(),
         }
     }
 
@@ -118,14 +172,16 @@ pub struct OneBotV11Adapter {
     ws_pending: Mutex<HashMap<String, oneshot::Sender<serde_json::Value>>>,
     /// Shared bot self-identity store (`self_id`, QQ `nickname`, per-group `card` with TTL).
     bot_identity: Arc<BotIdentityStore>,
+    /// Optional hot-reloading persona registry used to resolve per-scope `ContentLimits` overrides.
+    persona: Option<Arc<PersonaRegistry>>,
     /// Deduplicates concurrent `get_group_member_info` refreshes per `scope_key`.
     refreshing_group_cards: Mutex<HashSet<String>>,
     /// Bounded ring of `just-martin`'s own sent `message_id`s so sibling-bot `message_sent`
     /// events (e.g. Karta link previews when NapCat `reportSelfMessage` is enabled) can be
     /// passively recorded without duplicating `just-martin`'s own replies.
     own_sent_msg_ids: Mutex<VecDeque<String>>,
-    /// Bounded TTL cache for expanded `get_forward_msg` payloads keyed by `forward_id` (`resid`).
-    forward_cache: Mutex<VecDeque<(String, CachedForward)>>,
+    /// Bounded TTL cache for expanded `get_forward_msg` payloads keyed by `(forward_id, limits_sig)`.
+    forward_cache: Mutex<VecDeque<((String, ForwardLimitsSig), CachedForward)>>,
     /// Bounded TTL cache for `get_msg` reply hydration keyed strictly by `(scope_key, target_event_id)`.
     /// Always gated behind SQLite `lookup_reply_target` tombstone checks AND evicted on recall notices.
     reply_msg_cache: Mutex<VecDeque<((String, String), CachedReplyMsg)>>,
@@ -160,6 +216,7 @@ impl OneBotV11Adapter {
             ws_tx: Mutex::new(None),
             ws_pending: Mutex::new(HashMap::new()),
             bot_identity,
+            persona: None,
             refreshing_group_cards: Mutex::new(HashSet::new()),
             own_sent_msg_ids: Mutex::new(VecDeque::new()),
             forward_cache: Mutex::new(VecDeque::new()),
@@ -167,30 +224,55 @@ impl OneBotV11Adapter {
         }
     }
 
-    fn get_cached_forward(&self, forward_id: &str) -> Option<(Vec<ForwardedItem>, bool)> {
+    pub fn with_persona(mut self, persona: Arc<PersonaRegistry>) -> Self {
+        self.persona = Some(persona);
+        self
+    }
+
+    fn effective_limits_for_scope(&self, scope: &ActiveScope) -> ContentLimits {
+        match self.persona.as_ref() {
+            Some(persona) => persona.effective_content_limits(scope, &self.cfg.content_limits),
+            None => self.cfg.content_limits.sanitized(),
+        }
+    }
+
+    fn get_cached_forward(
+        &self,
+        forward_id: &str,
+        limits: &ContentLimits,
+    ) -> Option<(Vec<ForwardedItem>, bool)> {
+        let sig = forward_limits_sig(limits);
         let now = Instant::now();
         let mut cache = self.forward_cache.lock().unwrap_or_else(|e| e.into_inner());
         cache.retain(|(_, entry)| now.duration_since(entry.cached_at) < FORWARD_CACHE_TTL);
         cache
             .iter()
-            .find(|(k, _)| k == forward_id)
+            .find(|((k, s), _)| k == forward_id && *s == sig)
             .map(|(_, entry)| (entry.items.clone(), entry.truncated))
     }
 
-    fn put_cached_forward(&self, forward_id: &str, items: &[ForwardedItem], truncated: bool) {
+    fn put_cached_forward(
+        &self,
+        forward_id: &str,
+        limits: &ContentLimits,
+        items: &[ForwardedItem],
+        truncated: bool,
+    ) {
         if forward_id.trim().is_empty() || items.is_empty() {
             return;
         }
+        let sig = forward_limits_sig(limits);
         let now = Instant::now();
         let mut cache = self.forward_cache.lock().unwrap_or_else(|e| e.into_inner());
-        cache.retain(|(k, entry)| {
-            k != forward_id && now.duration_since(entry.cached_at) < FORWARD_CACHE_TTL
+        cache.retain(|((k, s), entry)| {
+            !(k == forward_id && *s == sig)
+                && now.duration_since(entry.cached_at) < FORWARD_CACHE_TTL
         });
         while cache.len() >= MAX_FORWARD_CACHE_ENTRIES {
             cache.pop_front();
         }
         cache.push_back((
-            forward_id.to_string(),
+            (forward_id.to_string(), sig),
             CachedForward {
                 items: items.to_vec(),
                 truncated,
@@ -203,7 +285,9 @@ impl OneBotV11Adapter {
         &self,
         scope_key: &str,
         target_event_id: &str,
+        limits: &ContentLimits,
     ) -> Option<(ReplyContext, bool)> {
+        let sig = reply_limits_sig(limits);
         let now = Instant::now();
         let mut cache = self
             .reply_msg_cache
@@ -212,7 +296,9 @@ impl OneBotV11Adapter {
         cache.retain(|(_, entry)| now.duration_since(entry.cached_at) < REPLY_MSG_CACHE_TTL);
         cache
             .iter()
-            .find(|((sc, eid), _)| sc == scope_key && eid == target_event_id)
+            .find(|((sc, eid), entry)| {
+                sc == scope_key && eid == target_event_id && entry.limits_sig == sig
+            })
             .map(|(_, entry)| (entry.reply_context.clone(), entry.is_bot_author))
     }
 
@@ -220,12 +306,14 @@ impl OneBotV11Adapter {
         &self,
         scope_key: &str,
         target_event_id: &str,
+        limits: &ContentLimits,
         rc: &ReplyContext,
         is_bot_author: bool,
     ) {
         if scope_key.is_empty() || target_event_id.is_empty() || rc.unavailable_or_recalled {
             return;
         }
+        let sig = reply_limits_sig(limits);
         let now = Instant::now();
         let mut cache = self
             .reply_msg_cache
@@ -243,6 +331,7 @@ impl OneBotV11Adapter {
             CachedReplyMsg {
                 reply_context: rc.clone(),
                 is_bot_author,
+                limits_sig: sig,
                 cached_at: now,
             },
         ));
@@ -604,62 +693,101 @@ impl OneBotV11Adapter {
         if eff_tier < TrustTier::Member {
             return;
         }
+        let limits = self.effective_limits_for_scope(&ev.scope);
 
-        // 2. Merged forward expansion (`get_forward_msg`) with strict depth/count/char/cycle caps.
+        // 2. Merged forward expansion (`get_forward_msg`) with configurable depth/count/char/cycle caps.
         if let Some(fc) = ev.forward_context.as_mut()
             && fc.origin_kind == "merged_forward"
-            && fc.items.is_empty()
-            && let Some(fid) = fc.forward_id.clone()
         {
-            let (items, truncated) = if let Some(cached) = self.get_cached_forward(&fid) {
-                cached
-            } else {
-                let mut visited = HashSet::new();
-                let mut total_chars = 0_usize;
-                let mut items = Vec::new();
-                let mut truncated = false;
-                self.expand_forward_chain(
-                    &fid,
-                    0,
-                    &mut visited,
-                    &mut items,
-                    &mut total_chars,
-                    &mut truncated,
-                    cancel,
-                )
-                .await;
+            if !fc.items.is_empty() {
+                apply_forward_item_limits(&mut fc.items, &mut fc.truncated, &limits);
+                fc.origin_label = format!("合并转发({}条)", fc.items.len());
+            } else if let Some(fid) = fc.forward_id.clone() {
+                let (items, truncated) =
+                    if let Some(cached) = self.get_cached_forward(&fid, &limits) {
+                        cached
+                    } else {
+                        let mut visited = HashSet::new();
+                        let mut total_chars = 0_usize;
+                        let mut items = Vec::new();
+                        let mut truncated = false;
+                        self.expand_forward_chain(
+                            &fid,
+                            0,
+                            &limits,
+                            &mut visited,
+                            &mut items,
+                            &mut total_chars,
+                            &mut truncated,
+                            cancel,
+                        )
+                        .await;
+                        if !items.is_empty() {
+                            self.put_cached_forward(&fid, &limits, &items, truncated);
+                        }
+                        (items, truncated)
+                    };
                 if !items.is_empty() {
-                    self.put_cached_forward(&fid, &items, truncated);
+                    fc.origin_label = format!("合并转发({}条)", items.len());
+                    fc.items = items;
+                    fc.truncated = truncated;
+                    // Drop redundant truncated `com.tencent.multimsg` preview stub once full items are expanded
+                    ev.attachments
+                        .retain(|a| !ForwardContext::is_preview_stub(a));
+                } else {
+                    fc.truncated = true;
                 }
-                (items, truncated)
-            };
-            if !items.is_empty() {
-                fc.origin_label = format!("合并转发({}条)", items.len());
-                fc.items = items;
-                fc.truncated = truncated;
-                // Drop redundant truncated `com.tencent.multimsg` preview stub once full items are expanded
-                ev.attachments
-                    .retain(|a| !ForwardContext::is_preview_stub(a));
-            } else {
-                fc.truncated = true;
             }
         }
 
-        // 3. `get_image` base64 fallback for URL-less local QQ images + optional `get_record` STT.
-        for att in ev.attachments.iter_mut().take(4) {
-            self.hydrate_onebot_attachment(att, cancel).await;
+        // 3. `get_image` base64 fallback for URL-less local QQ images (bounded by `vision_max_images`)
+        // + optional `get_record` STT (always runs even when `vision_max_images == 0`).
+        let mut hydrated_visual = 0_usize;
+        let mut hydrated_voice = 0_usize;
+        for att in &mut ev.attachments {
+            let is_visual = matches!(att.kind, AttachmentKind::Image | AttachmentKind::Sticker);
+            let is_voice = att.kind == AttachmentKind::Voice;
+            if is_visual {
+                if hydrated_visual >= limits.vision_max_images {
+                    continue;
+                }
+                hydrated_visual += 1;
+            } else if is_voice {
+                if hydrated_voice >= 2 {
+                    continue;
+                }
+                hydrated_voice += 1;
+            } else {
+                continue;
+            }
+            self.hydrate_onebot_attachment(att, limits.vision_max_image_bytes, cancel)
+                .await;
         }
         if let Some(fc) = ev.forward_context.as_mut() {
-            let mut hydrated = 0_usize;
+            let mut fwd_visual = 0_usize;
+            let mut fwd_voice = 0_usize;
             for item in &mut fc.items {
                 for att in &mut item.attachments {
-                    if hydrated >= 4 {
-                        break;
+                    let is_visual =
+                        matches!(att.kind, AttachmentKind::Image | AttachmentKind::Sticker);
+                    let is_voice = att.kind == AttachmentKind::Voice;
+                    if is_visual {
+                        if fwd_visual >= limits.vision_max_images {
+                            continue;
+                        }
+                        fwd_visual += 1;
+                    } else if is_voice {
+                        if fwd_voice >= 2 {
+                            continue;
+                        }
+                        fwd_voice += 1;
+                    } else {
+                        continue;
                     }
-                    self.hydrate_onebot_attachment(att, cancel).await;
-                    hydrated += 1;
+                    self.hydrate_onebot_attachment(att, limits.vision_max_image_bytes, cancel)
+                        .await;
                 }
-                if hydrated >= 4 {
+                if fwd_visual >= limits.vision_max_images && fwd_voice >= 2 {
                     break;
                 }
             }
@@ -667,8 +795,26 @@ impl OneBotV11Adapter {
         if let Some(rc) = ev.reply_context.as_mut()
             && !rc.unavailable_or_recalled
         {
-            for att in rc.media.iter_mut().take(4) {
-                self.hydrate_onebot_attachment(att, cancel).await;
+            let mut reply_visual = 0_usize;
+            let mut reply_voice = 0_usize;
+            for att in &mut rc.media {
+                let is_visual = matches!(att.kind, AttachmentKind::Image | AttachmentKind::Sticker);
+                let is_voice = att.kind == AttachmentKind::Voice;
+                if is_visual {
+                    if reply_visual >= limits.vision_max_images {
+                        continue;
+                    }
+                    reply_visual += 1;
+                } else if is_voice {
+                    if reply_voice >= 2 {
+                        continue;
+                    }
+                    reply_voice += 1;
+                } else {
+                    continue;
+                }
+                self.hydrate_onebot_attachment(att, limits.vision_max_image_bytes, cancel)
+                    .await;
             }
         }
     }
@@ -680,8 +826,11 @@ impl OneBotV11Adapter {
         fail_soft_unavailable: bool,
         cancel: &CancellationToken,
     ) {
+        let limits = self.effective_limits_for_scope(&ev.scope);
         let scope_key = ev.scope.to_key();
-        if let Some((cached_rc, is_bot_author)) = self.get_cached_reply_msg(&scope_key, rid) {
+        if let Some((cached_rc, is_bot_author)) =
+            self.get_cached_reply_msg(&scope_key, rid, &limits)
+        {
             if is_bot_author && !ev.is_single_message_forward() && !ev.is_automatic_forward() {
                 ev.mentions_bot = true;
             }
@@ -734,45 +883,49 @@ impl OneBotV11Adapter {
                 if let Some(mut fc) = parsed.forward_context
                     && fc.origin_kind == "merged_forward"
                 {
-                    if fc.items.is_empty()
-                        && let Some(fid) = fc.forward_id.clone()
-                    {
-                        let (items, truncated) = if let Some(cached) = self.get_cached_forward(&fid)
-                        {
-                            cached
-                        } else {
-                            let mut visited = HashSet::new();
-                            let mut total_chars = 0_usize;
-                            let mut items = Vec::new();
-                            let mut truncated = false;
-                            self.expand_forward_chain(
-                                &fid,
-                                0,
-                                &mut visited,
-                                &mut items,
-                                &mut total_chars,
-                                &mut truncated,
-                                cancel,
-                            )
-                            .await;
-                            if !items.is_empty() {
-                                self.put_cached_forward(&fid, &items, truncated);
-                            }
-                            (items, truncated)
-                        };
+                    if !fc.items.is_empty() {
+                        apply_forward_item_limits(&mut fc.items, &mut fc.truncated, &limits);
+                    } else if let Some(fid) = fc.forward_id.clone() {
+                        let (items, truncated) =
+                            if let Some(cached) = self.get_cached_forward(&fid, &limits) {
+                                cached
+                            } else {
+                                let mut visited = HashSet::new();
+                                let mut total_chars = 0_usize;
+                                let mut items = Vec::new();
+                                let mut truncated = false;
+                                self.expand_forward_chain(
+                                    &fid,
+                                    0,
+                                    &limits,
+                                    &mut visited,
+                                    &mut items,
+                                    &mut total_chars,
+                                    &mut truncated,
+                                    cancel,
+                                )
+                                .await;
+                                if !items.is_empty() {
+                                    self.put_cached_forward(&fid, &limits, &items, truncated);
+                                }
+                                (items, truncated)
+                            };
                         if !items.is_empty() {
                             fc.items = items;
                             fc.truncated = truncated;
                         }
                     }
                     if !fc.items.is_empty() {
-                        let (forward_snippet, forward_media) =
-                            fc.extract_reply_summary_and_media(1_200, 4);
+                        let (forward_snippet, forward_media) = fc.extract_reply_summary_and_media(
+                            limits.reply_forward_snippet_max_chars,
+                            limits.vision_max_images,
+                        );
                         if let Some(fs) = forward_snippet {
                             snippet = Some(match snippet {
-                                Some(existing) if !existing.trim().is_empty() => {
-                                    compact_snippet(&format!("{existing} {fs}"), 1_200)
-                                }
+                                Some(existing) if !existing.trim().is_empty() => compact_snippet(
+                                    &format!("{existing} {fs}"),
+                                    limits.reply_forward_snippet_max_chars,
+                                ),
                                 _ => fs,
                             });
                         }
@@ -794,7 +947,7 @@ impl OneBotV11Adapter {
                     unavailable_or_recalled: false,
                     media,
                 };
-                self.put_cached_reply_msg(&scope_key, rid, &rc, is_bot_author);
+                self.put_cached_reply_msg(&scope_key, rid, &limits, &rc, is_bot_author);
                 ev.reply_context = Some(rc);
             }
             Err(_) => {
@@ -816,6 +969,7 @@ impl OneBotV11Adapter {
         &'a self,
         forward_id: &'a str,
         depth: usize,
+        limits: &'a ContentLimits,
         visited: &'a mut HashSet<String>,
         items: &'a mut Vec<ForwardedItem>,
         total_chars: &'a mut usize,
@@ -823,9 +977,9 @@ impl OneBotV11Adapter {
         cancel: &'a CancellationToken,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
         Box::pin(async move {
-            if depth >= MAX_FORWARD_DEPTH
-                || items.len() >= MAX_FORWARD_ITEMS
-                || *total_chars >= MAX_FORWARD_TOTAL_CHARS
+            if depth >= limits.forward_max_depth
+                || items.len() >= limits.forward_max_items
+                || *total_chars >= limits.forward_max_total_chars
                 || !visited.insert(forward_id.to_string())
             {
                 *truncated = true;
@@ -854,16 +1008,19 @@ impl OneBotV11Adapter {
                 return;
             };
             for node in nodes {
-                if items.len() >= MAX_FORWARD_ITEMS || *total_chars >= MAX_FORWARD_TOTAL_CHARS {
+                if items.len() >= limits.forward_max_items
+                    || *total_chars >= limits.forward_max_total_chars
+                {
                     *truncated = true;
                     break;
                 }
                 let self_id = self.effective_self_id();
                 let (item, nested_ids) = parse_forward_node(node, &self_id, &self.cfg.aliases);
                 if let Some(mut item) = item {
-                    let remaining = MAX_FORWARD_TOTAL_CHARS.saturating_sub(*total_chars);
+                    let remaining = limits.forward_max_total_chars.saturating_sub(*total_chars);
                     if let Some(ref t) = item.text {
-                        let clipped = compact_snippet(t, remaining.min(900));
+                        let clipped =
+                            compact_snippet(t, remaining.min(limits.forward_max_node_chars));
                         *total_chars += clipped.chars().count();
                         item.text = Some(clipped);
                     }
@@ -874,6 +1031,7 @@ impl OneBotV11Adapter {
                     self.expand_forward_chain(
                         &nid,
                         depth + 1,
+                        limits,
                         visited,
                         items,
                         total_chars,
@@ -886,7 +1044,12 @@ impl OneBotV11Adapter {
         })
     }
 
-    async fn hydrate_onebot_attachment(&self, att: &mut AttachmentRef, cancel: &CancellationToken) {
+    async fn hydrate_onebot_attachment(
+        &self,
+        att: &mut AttachmentRef,
+        max_image_bytes: usize,
+        cancel: &CancellationToken,
+    ) {
         // 1. Image/Sticker with missing URL -> try NapCat `get_image` (prefers `data.base64` with magic-byte check!)
         if att.url.is_none()
             && matches!(att.kind, AttachmentKind::Image | AttachmentKind::Sticker)
@@ -906,7 +1069,7 @@ impl OneBotV11Adapter {
             if let Some(b64) = json["data"]["base64"].as_str()
                 && let Some(bytes) = decode_base64(b64)
                 && !bytes.is_empty()
-                && bytes.len() <= MAX_IMAGE_BYTES
+                && bytes.len() <= max_image_bytes
                 && let Some(mime) = sniff_image_mime(&bytes)
             {
                 att.mime_type = Some(mime.to_string());
@@ -1956,7 +2119,7 @@ fn apply_onebot_segment(
             // Some NapCat builds inline `data.content` directly as an array of nodes!
             let mut inline_items = Vec::new();
             if let Some(inline_arr) = data["content"].as_array() {
-                for node in inline_arr.iter().take(MAX_FORWARD_ITEMS) {
+                for node in inline_arr.iter().take(HARD_CAP_FORWARD_MAX_ITEMS) {
                     let (item, child_ids) = parse_forward_node(node, self_id, &[]);
                     if let Some(it) = item {
                         inline_items.push(it);
@@ -3250,9 +3413,41 @@ mod tests {
             .unwrap();
         assert!(
             adapter
-                .get_cached_reply_msg(&scope.to_key(), "1321749054")
+                .get_cached_reply_msg(&scope.to_key(), "1321749054", &ContentLimits::default())
                 .is_none(),
             "group_recall must immediately evict reply_msg_cache entry"
+        );
+
+        // Case 5: Configurable per-adapter / per-scope ContentLimits control forward node truncation
+        // and reply media count without modifying code!
+        let mut custom_cfg = OneBotV11Config::new(format!("http://{addr}"), "2107923973".into());
+        custom_cfg.content_limits.forward_max_items = 2;
+        custom_cfg.content_limits.forward_max_node_chars = 100;
+        custom_cfg.content_limits.vision_max_images = 1;
+        let custom_adapter = OneBotV11Adapter::new(custom_cfg);
+        let mut capped_ev = custom_adapter
+            .parse_inbound(serde_json::json!({
+                "post_type": "message",
+                "message_type": "group",
+                "time": 1_700_001_030,
+                "message_id": 1321750000_i64,
+                "group_id": 591789178_i64,
+                "user_id": 123723119_i64,
+                "sender": { "nickname": "烟花" },
+                "message": [
+                    { "type": "reply", "data": { "id": "1321749054" } },
+                    { "type": "text", "data": { "text": "按新上限展开" } }
+                ]
+            }))
+            .unwrap();
+        custom_adapter
+            .hydrate_inbound_event(&mut capped_ev, &handle, &CancellationToken::new())
+            .await;
+        let capped_rc = capped_ev.reply_context.expect("custom reply context");
+        assert_eq!(
+            capped_rc.media.len(),
+            1,
+            "vision_max_images=1 must cap extracted quoted forward media to 1"
         );
 
         srv.abort();

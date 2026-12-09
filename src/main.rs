@@ -6,7 +6,8 @@ use just_martin::cognition::{
     LlmTierConfig, MockFastLlm, OpenAiCompatibleLlm, RoleBackend, RoleLlmRouter, SocialEngine,
 };
 use just_martin::config::{
-    ModelQuirksConfig, ProfileConfig, ResolvedProfile, RoleBinding, join_protocol_url,
+    ContentLimits, ModelQuirksConfig, ProfileConfig, ResolvedProfile, RoleBinding,
+    join_protocol_url,
 };
 use just_martin::core::seams::{
     AsrSeam, DecisionSeam, EmbeddingSeam, LlmSeam, SearchDepth, SearchSeam,
@@ -1169,6 +1170,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             )))
         };
 
+    let global_limits = quirks_cfg
+        .as_ref()
+        .map(|c| c.limits.clone())
+        .unwrap_or_else(ContentLimits::default)
+        .with_env_overrides()
+        .sanitized();
+
     let mut engine = SocialEngine::new(
         firewall,
         Arc::clone(&memory),
@@ -1177,6 +1185,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         DEFAULT_PERSONA.to_string(),
     )
     .with_persona(persona)
+    .with_content_limits(global_limits.clone())
     .with_search_seam(search_seam)
     .with_embedding_seam(embedding_seam.clone())
     .with_mcp_gateway(mcp_gateway.clone())
@@ -1496,6 +1505,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                             .map(|h| format!("UTC{h:+}"))
                             .unwrap_or_else(|| "UTC".to_string()),
                     );
+                    let eff_limits = engine.effective_content_limits(&scope);
+                    println!(
+                        "Content limits: forward(depth={}, items={}, nodeChars={}, totalChars={}), replySnippet(new={}, stored={}), vision(maxImages={}, decisionImages={}, maxImageBytes={}), loopGuard(enabled={}, streak={}, windowSecs={}, baseBackoffSecs={}, exemptTrusted={}), slowBudget(windowSecs={}, perScope={}, perActor={})",
+                        eff_limits.forward_max_depth,
+                        eff_limits.forward_max_items,
+                        eff_limits.forward_max_node_chars,
+                        eff_limits.forward_max_total_chars,
+                        eff_limits.reply_forward_snippet_max_chars,
+                        eff_limits.reply_stored_forward_snippet_max_chars,
+                        eff_limits.vision_max_images,
+                        eff_limits.effective_decision_max_images(),
+                        eff_limits.vision_max_image_bytes,
+                        eff_limits.loop_guard_enabled,
+                        eff_limits.loop_guard_streak_threshold,
+                        eff_limits.loop_guard_window_secs,
+                        eff_limits.loop_guard_base_backoff_secs,
+                        eff_limits.loop_guard_exempt_trusted,
+                        eff_limits.slow_budget_window_secs,
+                        eff_limits.slow_budget_max_per_scope,
+                        eff_limits.slow_budget_max_per_actor,
+                    );
                     if let Some(extra) = cfg
                         .voice_policy
                         .as_ref()
@@ -1680,6 +1710,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 ..RuntimeConfig::default()
             };
 
+            tracing::info!(
+                forward_depth = global_limits.forward_max_depth,
+                forward_items = global_limits.forward_max_items,
+                forward_node_chars = global_limits.forward_max_node_chars,
+                forward_total_chars = global_limits.forward_max_total_chars,
+                vision_max_images = global_limits.vision_max_images,
+                decision_max_images = global_limits.effective_decision_max_images(),
+                loop_guard_enabled = global_limits.loop_guard_enabled,
+                loop_guard_streak = global_limits.loop_guard_streak_threshold,
+                loop_guard_window_secs = global_limits.loop_guard_window_secs,
+                loop_guard_exempt_trusted = global_limits.loop_guard_exempt_trusted,
+                slow_budget_per_scope = global_limits.slow_budget_max_per_scope,
+                slow_budget_per_actor = global_limits.slow_budget_max_per_actor,
+                "active global ContentLimits"
+            );
+
             let engine_arc = Arc::new(engine);
             let shutdown = CancellationToken::new();
             let shutdown_sig = shutdown.clone();
@@ -1718,7 +1764,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                     tg_cfg.api_base = api_base;
                     tg_cfg.asr = asr_seam;
                     tg_cfg.stickers_root = stickers_root.clone();
-                    let adapter = Arc::new(TelegramAdapter::new(tg_cfg));
+                    tg_cfg.content_limits = global_limits.clone();
+                    let adapter = Arc::new(
+                        TelegramAdapter::new(tg_cfg).with_persona(Arc::clone(&engine_arc.persona)),
+                    );
                     let (runtime, handle) = AgentRuntime::new(engine_arc, adapter.clone(), rt_cfg);
                     let poller = tokio::spawn(adapter.run_polling_loop(handle, shutdown.clone()));
                     runtime.run(shutdown).await;
@@ -1752,8 +1801,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                     }
                     ob_cfg.asr = asr_seam;
                     ob_cfg.stickers_root = stickers_root.clone();
+                    ob_cfg.content_limits = global_limits.clone();
                     let adapter = Arc::new(
-                        OneBotV11Adapter::new(ob_cfg).with_bot_identity(engine_arc.bot_identity()),
+                        OneBotV11Adapter::new(ob_cfg)
+                            .with_bot_identity(engine_arc.bot_identity())
+                            .with_persona(Arc::clone(&engine_arc.persona)),
                     );
                     let (runtime, handle) = AgentRuntime::new(engine_arc, adapter.clone(), rt_cfg);
                     let ws_shutdown = shutdown.clone();

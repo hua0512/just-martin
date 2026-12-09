@@ -1,13 +1,468 @@
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::env;
 use std::fs;
 use std::path::Path;
 
+pub const DEFAULT_FORWARD_MAX_DEPTH: usize = 2;
+pub const DEFAULT_FORWARD_MAX_ITEMS: usize = 20;
+pub const DEFAULT_FORWARD_MAX_NODE_CHARS: usize = 900;
+pub const DEFAULT_FORWARD_MAX_TOTAL_CHARS: usize = 3_000;
+pub const DEFAULT_REPLY_FORWARD_SNIPPET_MAX_CHARS: usize = 1_200;
+pub const DEFAULT_REPLY_STORED_FORWARD_SNIPPET_MAX_CHARS: usize = 480;
+pub const DEFAULT_VISION_MAX_IMAGES: usize = 4;
+pub const DEFAULT_VISION_MAX_IMAGE_BYTES: usize = 4 * 1024 * 1024;
+pub const DEFAULT_LOOP_GUARD_ENABLED: bool = true;
+pub const DEFAULT_LOOP_GUARD_STREAK_THRESHOLD: u32 = 6;
+pub const DEFAULT_LOOP_GUARD_WINDOW_SECS: u64 = 60;
+pub const DEFAULT_LOOP_GUARD_BASE_BACKOFF_SECS: u64 = 30;
+pub const DEFAULT_LOOP_GUARD_EXEMPT_TRUSTED: bool = true;
+pub const DEFAULT_SLOW_BUDGET_WINDOW_SECS: u64 = 600;
+pub const DEFAULT_SLOW_BUDGET_MAX_PER_SCOPE: usize = 4;
+pub const DEFAULT_SLOW_BUDGET_MAX_PER_ACTOR: usize = 2;
+
+pub const HARD_CAP_FORWARD_MAX_DEPTH: usize = 6;
+pub const HARD_CAP_FORWARD_MAX_ITEMS: usize = 200;
+pub const HARD_CAP_FORWARD_MAX_NODE_CHARS: usize = 16_000;
+pub const HARD_CAP_FORWARD_MAX_TOTAL_CHARS: usize = 60_000;
+pub const HARD_CAP_REPLY_FORWARD_SNIPPET_MAX_CHARS: usize = 16_000;
+pub const HARD_CAP_REPLY_STORED_FORWARD_SNIPPET_MAX_CHARS: usize = 8_000;
+pub const HARD_CAP_VISION_MAX_IMAGES: usize = 20;
+pub const HARD_CAP_VISION_MAX_IMAGE_BYTES: usize = 16 * 1024 * 1024;
+pub const HARD_CAP_LOOP_GUARD_STREAK_THRESHOLD: u32 = 100;
+pub const HARD_CAP_LOOP_GUARD_WINDOW_SECS: u64 = 3_600;
+pub const HARD_CAP_LOOP_GUARD_BASE_BACKOFF_SECS: u64 = 600;
+pub const HARD_CAP_SLOW_BUDGET_WINDOW_SECS: u64 = 3_600;
+pub const HARD_CAP_SLOW_BUDGET_MAX_PER_SCOPE: usize = 100;
+pub const HARD_CAP_SLOW_BUDGET_MAX_PER_ACTOR: usize = 50;
+
+fn default_forward_max_depth() -> usize {
+    DEFAULT_FORWARD_MAX_DEPTH
+}
+fn default_forward_max_items() -> usize {
+    DEFAULT_FORWARD_MAX_ITEMS
+}
+fn default_forward_max_node_chars() -> usize {
+    DEFAULT_FORWARD_MAX_NODE_CHARS
+}
+fn default_forward_max_total_chars() -> usize {
+    DEFAULT_FORWARD_MAX_TOTAL_CHARS
+}
+fn default_reply_forward_snippet_max_chars() -> usize {
+    DEFAULT_REPLY_FORWARD_SNIPPET_MAX_CHARS
+}
+fn default_reply_stored_forward_snippet_max_chars() -> usize {
+    DEFAULT_REPLY_STORED_FORWARD_SNIPPET_MAX_CHARS
+}
+fn default_vision_max_images() -> usize {
+    DEFAULT_VISION_MAX_IMAGES
+}
+fn default_vision_max_image_bytes() -> usize {
+    DEFAULT_VISION_MAX_IMAGE_BYTES
+}
+fn default_loop_guard_enabled() -> bool {
+    DEFAULT_LOOP_GUARD_ENABLED
+}
+fn default_loop_guard_streak_threshold() -> u32 {
+    DEFAULT_LOOP_GUARD_STREAK_THRESHOLD
+}
+fn default_loop_guard_window_secs() -> u64 {
+    DEFAULT_LOOP_GUARD_WINDOW_SECS
+}
+fn default_loop_guard_base_backoff_secs() -> u64 {
+    DEFAULT_LOOP_GUARD_BASE_BACKOFF_SECS
+}
+fn default_loop_guard_exempt_trusted() -> bool {
+    DEFAULT_LOOP_GUARD_EXEMPT_TRUSTED
+}
+fn default_slow_budget_window_secs() -> u64 {
+    DEFAULT_SLOW_BUDGET_WINDOW_SECS
+}
+fn default_slow_budget_max_per_scope() -> usize {
+    DEFAULT_SLOW_BUDGET_MAX_PER_SCOPE
+}
+fn default_slow_budget_max_per_actor() -> usize {
+    DEFAULT_SLOW_BUDGET_MAX_PER_ACTOR
+}
+
+/// Configurable content, merged-forward, and Vision media budgets.
+/// Can be set globally in `config/model-quirks.json` (`"limits"`), overridden via
+/// `JUST_MARTIN_*` env vars, and hot-overridden per scope in `data/persona/masks/*.json`
+/// (including inherited presets).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContentLimits {
+    /// Max recursive expansion depth for nested merged forwards (`1..=6`, default `2`).
+    #[serde(default = "default_forward_max_depth")]
+    pub forward_max_depth: usize,
+    /// Max flattened items extracted from a merged forward (`1..=200`, default `20`).
+    #[serde(default = "default_forward_max_items")]
+    pub forward_max_items: usize,
+    /// Max characters kept per single node inside a merged forward (`100..=16000`, default `900`).
+    #[serde(default = "default_forward_max_node_chars")]
+    pub forward_max_node_chars: usize,
+    /// Max total characters across all nodes of one merged forward (`300..=60000`, default `3000`).
+    #[serde(default = "default_forward_max_total_chars")]
+    pub forward_max_total_chars: usize,
+    /// Max snippet chars when quoting an unstored/legacy merged forward (`120..=16000`, default `1200`).
+    #[serde(default = "default_reply_forward_snippet_max_chars")]
+    pub reply_forward_snippet_max_chars: usize,
+    /// Tighter snippet chars when quoting a merged forward already stored in Zone 3 (`120..=8000`, default `480`).
+    #[serde(default = "default_reply_stored_forward_snippet_max_chars")]
+    pub reply_stored_forward_snippet_max_chars: usize,
+    /// Max real images per frame hydrated and sent to Stage 2 Vision (`0..=20`, default `4`).
+    #[serde(default = "default_vision_max_images")]
+    pub vision_max_images: usize,
+    /// Optional cap on inline images sent to Stage 1 decision gate (`0..=20`; `None` follows `vision_max_images`,
+    /// always clamped to `<= vision_max_images`). Useful to keep Stage 1 fast when Stage 2 allows 9+ images.
+    #[serde(default)]
+    pub decision_max_images: Option<usize>,
+    /// Max raw bytes per downloaded/hydrated Vision image (`262144..=16777216`, default `4194304` = 4 MiB).
+    #[serde(default = "default_vision_max_image_bytes")]
+    pub vision_max_image_bytes: usize,
+    /// Whether `SingleActorLoopGuard` rapid-ping-pong cooldown is active (default `true`).
+    #[serde(default = "default_loop_guard_enabled")]
+    pub loop_guard_enabled: bool,
+    /// Consecutive rapid replies to the same actor within `loop_guard_window_secs` before backoff triggers (`2..=100`, default `6`).
+    #[serde(default = "default_loop_guard_streak_threshold")]
+    pub loop_guard_streak_threshold: u32,
+    /// Gap (in seconds) after which an actor's reply streak naturally resets (`5..=3600`, default `60`).
+    #[serde(default = "default_loop_guard_window_secs")]
+    pub loop_guard_window_secs: u64,
+    /// Initial exponential backoff duration in seconds once `loop_guard_streak_threshold` is reached (`5..=600`, default `30`).
+    #[serde(default = "default_loop_guard_base_backoff_secs")]
+    pub loop_guard_base_backoff_secs: u64,
+    /// Whether `Trusted` / `Owner` actors are exempt from loop-guard cooldown even in public groups (default `true`).
+    #[serde(default = "default_loop_guard_exempt_trusted")]
+    pub loop_guard_exempt_trusted: bool,
+    /// Sliding window in seconds for `SlowBrainBudgetGuard` (`30..=3600`, default `600`).
+    #[serde(default = "default_slow_budget_window_secs")]
+    pub slow_budget_window_secs: u64,
+    /// Max slow-brain tasks per scope inside `slow_budget_window_secs` (`1..=100`, default `4`).
+    #[serde(default = "default_slow_budget_max_per_scope")]
+    pub slow_budget_max_per_scope: usize,
+    /// Max slow-brain tasks per actor inside `slow_budget_window_secs` (`1..=50`, default `2`).
+    #[serde(default = "default_slow_budget_max_per_actor")]
+    pub slow_budget_max_per_actor: usize,
+}
+
+impl Default for ContentLimits {
+    fn default() -> Self {
+        Self {
+            forward_max_depth: DEFAULT_FORWARD_MAX_DEPTH,
+            forward_max_items: DEFAULT_FORWARD_MAX_ITEMS,
+            forward_max_node_chars: DEFAULT_FORWARD_MAX_NODE_CHARS,
+            forward_max_total_chars: DEFAULT_FORWARD_MAX_TOTAL_CHARS,
+            reply_forward_snippet_max_chars: DEFAULT_REPLY_FORWARD_SNIPPET_MAX_CHARS,
+            reply_stored_forward_snippet_max_chars: DEFAULT_REPLY_STORED_FORWARD_SNIPPET_MAX_CHARS,
+            vision_max_images: DEFAULT_VISION_MAX_IMAGES,
+            decision_max_images: None,
+            vision_max_image_bytes: DEFAULT_VISION_MAX_IMAGE_BYTES,
+            loop_guard_enabled: DEFAULT_LOOP_GUARD_ENABLED,
+            loop_guard_streak_threshold: DEFAULT_LOOP_GUARD_STREAK_THRESHOLD,
+            loop_guard_window_secs: DEFAULT_LOOP_GUARD_WINDOW_SECS,
+            loop_guard_base_backoff_secs: DEFAULT_LOOP_GUARD_BASE_BACKOFF_SECS,
+            loop_guard_exempt_trusted: DEFAULT_LOOP_GUARD_EXEMPT_TRUSTED,
+            slow_budget_window_secs: DEFAULT_SLOW_BUDGET_WINDOW_SECS,
+            slow_budget_max_per_scope: DEFAULT_SLOW_BUDGET_MAX_PER_SCOPE,
+            slow_budget_max_per_actor: DEFAULT_SLOW_BUDGET_MAX_PER_ACTOR,
+        }
+    }
+}
+
+/// Partial per-scope or preset override for `ContentLimits`. Any `Some(...)` field overrides
+/// the parent preset or global default.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContentLimitsOverride {
+    #[serde(default)]
+    pub forward_max_depth: Option<usize>,
+    #[serde(default)]
+    pub forward_max_items: Option<usize>,
+    #[serde(default)]
+    pub forward_max_node_chars: Option<usize>,
+    #[serde(default)]
+    pub forward_max_total_chars: Option<usize>,
+    #[serde(default)]
+    pub reply_forward_snippet_max_chars: Option<usize>,
+    #[serde(default)]
+    pub reply_stored_forward_snippet_max_chars: Option<usize>,
+    #[serde(default)]
+    pub vision_max_images: Option<usize>,
+    #[serde(default)]
+    pub decision_max_images: Option<usize>,
+    #[serde(default)]
+    pub vision_max_image_bytes: Option<usize>,
+    #[serde(default)]
+    pub loop_guard_enabled: Option<bool>,
+    #[serde(default)]
+    pub loop_guard_streak_threshold: Option<u32>,
+    #[serde(default)]
+    pub loop_guard_window_secs: Option<u64>,
+    #[serde(default)]
+    pub loop_guard_base_backoff_secs: Option<u64>,
+    #[serde(default)]
+    pub loop_guard_exempt_trusted: Option<bool>,
+    #[serde(default)]
+    pub slow_budget_window_secs: Option<u64>,
+    #[serde(default)]
+    pub slow_budget_max_per_scope: Option<usize>,
+    #[serde(default)]
+    pub slow_budget_max_per_actor: Option<usize>,
+}
+
+impl ContentLimitsOverride {
+    pub fn merge_from(&mut self, child: &Self) {
+        if child.forward_max_depth.is_some() {
+            self.forward_max_depth = child.forward_max_depth;
+        }
+        if child.forward_max_items.is_some() {
+            self.forward_max_items = child.forward_max_items;
+        }
+        if child.forward_max_node_chars.is_some() {
+            self.forward_max_node_chars = child.forward_max_node_chars;
+        }
+        if child.forward_max_total_chars.is_some() {
+            self.forward_max_total_chars = child.forward_max_total_chars;
+        }
+        if child.reply_forward_snippet_max_chars.is_some() {
+            self.reply_forward_snippet_max_chars = child.reply_forward_snippet_max_chars;
+        }
+        if child.reply_stored_forward_snippet_max_chars.is_some() {
+            self.reply_stored_forward_snippet_max_chars =
+                child.reply_stored_forward_snippet_max_chars;
+        }
+        if child.vision_max_images.is_some() {
+            self.vision_max_images = child.vision_max_images;
+        }
+        if child.decision_max_images.is_some() {
+            self.decision_max_images = child.decision_max_images;
+        }
+        if child.vision_max_image_bytes.is_some() {
+            self.vision_max_image_bytes = child.vision_max_image_bytes;
+        }
+        if child.loop_guard_enabled.is_some() {
+            self.loop_guard_enabled = child.loop_guard_enabled;
+        }
+        if child.loop_guard_streak_threshold.is_some() {
+            self.loop_guard_streak_threshold = child.loop_guard_streak_threshold;
+        }
+        if child.loop_guard_window_secs.is_some() {
+            self.loop_guard_window_secs = child.loop_guard_window_secs;
+        }
+        if child.loop_guard_base_backoff_secs.is_some() {
+            self.loop_guard_base_backoff_secs = child.loop_guard_base_backoff_secs;
+        }
+        if child.loop_guard_exempt_trusted.is_some() {
+            self.loop_guard_exempt_trusted = child.loop_guard_exempt_trusted;
+        }
+        if child.slow_budget_window_secs.is_some() {
+            self.slow_budget_window_secs = child.slow_budget_window_secs;
+        }
+        if child.slow_budget_max_per_scope.is_some() {
+            self.slow_budget_max_per_scope = child.slow_budget_max_per_scope;
+        }
+        if child.slow_budget_max_per_actor.is_some() {
+            self.slow_budget_max_per_actor = child.slow_budget_max_per_actor;
+        }
+    }
+}
+
+impl ContentLimits {
+    /// Clamps every field within safe operational bounds so typos cannot trigger OOM or runaway recursion.
+    pub fn sanitized(&self) -> Self {
+        let vision_max_images = self.vision_max_images.min(HARD_CAP_VISION_MAX_IMAGES);
+        Self {
+            forward_max_depth: self.forward_max_depth.clamp(1, HARD_CAP_FORWARD_MAX_DEPTH),
+            forward_max_items: self.forward_max_items.clamp(1, HARD_CAP_FORWARD_MAX_ITEMS),
+            forward_max_node_chars: self
+                .forward_max_node_chars
+                .clamp(100, HARD_CAP_FORWARD_MAX_NODE_CHARS),
+            forward_max_total_chars: self
+                .forward_max_total_chars
+                .clamp(300, HARD_CAP_FORWARD_MAX_TOTAL_CHARS),
+            reply_forward_snippet_max_chars: self
+                .reply_forward_snippet_max_chars
+                .clamp(120, HARD_CAP_REPLY_FORWARD_SNIPPET_MAX_CHARS),
+            reply_stored_forward_snippet_max_chars: self
+                .reply_stored_forward_snippet_max_chars
+                .clamp(120, HARD_CAP_REPLY_STORED_FORWARD_SNIPPET_MAX_CHARS),
+            vision_max_images,
+            decision_max_images: self
+                .decision_max_images
+                .map(|n| n.min(HARD_CAP_VISION_MAX_IMAGES)),
+            vision_max_image_bytes: self
+                .vision_max_image_bytes
+                .clamp(256 * 1024, HARD_CAP_VISION_MAX_IMAGE_BYTES),
+            loop_guard_enabled: self.loop_guard_enabled,
+            loop_guard_streak_threshold: self
+                .loop_guard_streak_threshold
+                .clamp(2, HARD_CAP_LOOP_GUARD_STREAK_THRESHOLD),
+            loop_guard_window_secs: self
+                .loop_guard_window_secs
+                .clamp(5, HARD_CAP_LOOP_GUARD_WINDOW_SECS),
+            loop_guard_base_backoff_secs: self
+                .loop_guard_base_backoff_secs
+                .clamp(5, HARD_CAP_LOOP_GUARD_BASE_BACKOFF_SECS),
+            loop_guard_exempt_trusted: self.loop_guard_exempt_trusted,
+            slow_budget_window_secs: self
+                .slow_budget_window_secs
+                .clamp(30, HARD_CAP_SLOW_BUDGET_WINDOW_SECS),
+            slow_budget_max_per_scope: self
+                .slow_budget_max_per_scope
+                .clamp(1, HARD_CAP_SLOW_BUDGET_MAX_PER_SCOPE),
+            slow_budget_max_per_actor: self
+                .slow_budget_max_per_actor
+                .clamp(1, HARD_CAP_SLOW_BUDGET_MAX_PER_ACTOR),
+        }
+    }
+
+    pub fn apply_override(&self, ov: &ContentLimitsOverride) -> Self {
+        let mut next = self.clone();
+        if let Some(v) = ov.forward_max_depth {
+            next.forward_max_depth = v;
+        }
+        if let Some(v) = ov.forward_max_items {
+            next.forward_max_items = v;
+        }
+        if let Some(v) = ov.forward_max_node_chars {
+            next.forward_max_node_chars = v;
+        }
+        if let Some(v) = ov.forward_max_total_chars {
+            next.forward_max_total_chars = v;
+        }
+        if let Some(v) = ov.reply_forward_snippet_max_chars {
+            next.reply_forward_snippet_max_chars = v;
+        }
+        if let Some(v) = ov.reply_stored_forward_snippet_max_chars {
+            next.reply_stored_forward_snippet_max_chars = v;
+        }
+        if let Some(v) = ov.vision_max_images {
+            next.vision_max_images = v;
+        }
+        if let Some(v) = ov.decision_max_images {
+            next.decision_max_images = Some(v);
+        }
+        if let Some(v) = ov.vision_max_image_bytes {
+            next.vision_max_image_bytes = v;
+        }
+        if let Some(v) = ov.loop_guard_enabled {
+            next.loop_guard_enabled = v;
+        }
+        if let Some(v) = ov.loop_guard_streak_threshold {
+            next.loop_guard_streak_threshold = v;
+        }
+        if let Some(v) = ov.loop_guard_window_secs {
+            next.loop_guard_window_secs = v;
+        }
+        if let Some(v) = ov.loop_guard_base_backoff_secs {
+            next.loop_guard_base_backoff_secs = v;
+        }
+        if let Some(v) = ov.loop_guard_exempt_trusted {
+            next.loop_guard_exempt_trusted = v;
+        }
+        if let Some(v) = ov.slow_budget_window_secs {
+            next.slow_budget_window_secs = v;
+        }
+        if let Some(v) = ov.slow_budget_max_per_scope {
+            next.slow_budget_max_per_scope = v;
+        }
+        if let Some(v) = ov.slow_budget_max_per_actor {
+            next.slow_budget_max_per_actor = v;
+        }
+        next.sanitized()
+    }
+
+    pub fn with_env_overrides(&self) -> Self {
+        self.with_env_overrides_using(|k| env::var(k).ok())
+    }
+
+    pub fn with_env_overrides_using<F>(&self, get_env: F) -> Self
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let parse_usize = |key: &str| -> Option<usize> {
+            get_env(key)
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .and_then(|s| s.parse::<usize>().ok())
+        };
+        let parse_u32 = |key: &str| -> Option<u32> {
+            get_env(key)
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .and_then(|s| s.parse::<u32>().ok())
+        };
+        let parse_u64 = |key: &str| -> Option<u64> {
+            get_env(key)
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .and_then(|s| s.parse::<u64>().ok())
+        };
+        let parse_bool = |key: &str| -> Option<bool> {
+            match get_env(key)
+                .as_deref()
+                .map(|s| s.trim().to_ascii_lowercase())
+                .as_deref()
+            {
+                Some("1" | "true" | "yes" | "on") => Some(true),
+                Some("0" | "false" | "no" | "off") => Some(false),
+                _ => None,
+            }
+        };
+        let ov = ContentLimitsOverride {
+            forward_max_depth: parse_usize("JUST_MARTIN_FORWARD_MAX_DEPTH"),
+            forward_max_items: parse_usize("JUST_MARTIN_FORWARD_MAX_ITEMS"),
+            forward_max_node_chars: parse_usize("JUST_MARTIN_FORWARD_MAX_NODE_CHARS"),
+            forward_max_total_chars: parse_usize("JUST_MARTIN_FORWARD_MAX_TOTAL_CHARS"),
+            reply_forward_snippet_max_chars: parse_usize(
+                "JUST_MARTIN_REPLY_FORWARD_SNIPPET_MAX_CHARS",
+            ),
+            reply_stored_forward_snippet_max_chars: parse_usize(
+                "JUST_MARTIN_REPLY_STORED_FORWARD_SNIPPET_MAX_CHARS",
+            ),
+            vision_max_images: parse_usize("JUST_MARTIN_VISION_MAX_IMAGES"),
+            decision_max_images: parse_usize("JUST_MARTIN_DECISION_MAX_IMAGES"),
+            vision_max_image_bytes: parse_usize("JUST_MARTIN_VISION_MAX_IMAGE_BYTES"),
+            loop_guard_enabled: parse_bool("JUST_MARTIN_LOOP_GUARD_ENABLED"),
+            loop_guard_streak_threshold: parse_u32("JUST_MARTIN_LOOP_GUARD_STREAK_THRESHOLD"),
+            loop_guard_window_secs: parse_u64("JUST_MARTIN_LOOP_GUARD_WINDOW_SECS"),
+            loop_guard_base_backoff_secs: parse_u64("JUST_MARTIN_LOOP_GUARD_BASE_BACKOFF_SECS"),
+            loop_guard_exempt_trusted: parse_bool("JUST_MARTIN_LOOP_GUARD_EXEMPT_TRUSTED"),
+            slow_budget_window_secs: parse_u64("JUST_MARTIN_SLOW_BUDGET_WINDOW_SECS"),
+            slow_budget_max_per_scope: parse_usize("JUST_MARTIN_SLOW_BUDGET_MAX_PER_SCOPE"),
+            slow_budget_max_per_actor: parse_usize("JUST_MARTIN_SLOW_BUDGET_MAX_PER_ACTOR"),
+        };
+        self.apply_override(&ov)
+    }
+
+    /// Effective number of inline images sent to Stage 1 decision gate (`<= vision_max_images`).
+    pub fn effective_decision_max_images(&self) -> usize {
+        self.decision_max_images
+            .unwrap_or(self.vision_max_images)
+            .min(self.vision_max_images)
+    }
+
+    /// Max allowed length of a base64 `data:image/...;base64,...` URI matching `vision_max_image_bytes`.
+    pub fn max_data_uri_len(&self) -> usize {
+        self.vision_max_image_bytes
+            .div_ceil(3)
+            .saturating_mul(4)
+            .saturating_add(512)
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ModelQuirksConfig {
     pub decision_router: DecisionRouterConfig,
+    /// Global default content, merged-forward, and Vision media budgets (overridable via env vars
+    /// and per-scope mask JSON files).
+    #[serde(default)]
+    pub limits: ContentLimits,
     /// Reusable custom gateway definitions (One API / New API / OpenRouter / LiteLLM / local vLLM & Ollama).
     #[serde(default)]
     pub gateways: HashMap<String, GatewayConfig>,
@@ -799,5 +1254,52 @@ mod tests {
         assert_eq!(resolved.endpoint, "http://127.0.0.1:11434/v1/embeddings");
         assert!((cfg.profiles["local-embed"].effective_min_cosine(None) - 0.58).abs() < 1e-6);
         assert!((cfg.profiles["openai-embed"].effective_min_cosine(None) - 0.45).abs() < 1e-6);
+    }
+
+    #[test]
+    fn content_limits_supports_json_env_override_and_clamping() {
+        let raw = r#"{
+          "decisionRouter": { "primary": "decision-system0-rules" },
+          "limits": {
+            "forwardMaxNodeChars": 2000,
+            "forwardMaxTotalChars": 6000,
+            "visionMaxImages": 9,
+            "decisionMaxImages": 3,
+            "loopGuardStreakThreshold": 8,
+            "loopGuardWindowSecs": 45
+          },
+          "profiles": {}
+        }"#;
+        let cfg: ModelQuirksConfig = serde_json::from_str(raw).unwrap();
+        assert_eq!(cfg.limits.forward_max_node_chars, 2000);
+        assert_eq!(cfg.limits.forward_max_total_chars, 6000);
+        assert_eq!(cfg.limits.vision_max_images, 9);
+        assert_eq!(cfg.limits.effective_decision_max_images(), 3);
+        assert_eq!(cfg.limits.loop_guard_streak_threshold, 8);
+        assert_eq!(cfg.limits.loop_guard_window_secs, 45);
+        // Unspecified fields keep safe defaults
+        assert_eq!(cfg.limits.forward_max_depth, DEFAULT_FORWARD_MAX_DEPTH);
+        assert_eq!(cfg.limits.forward_max_items, DEFAULT_FORWARD_MAX_ITEMS);
+
+        // Env overrides + hard-cap clamping
+        let overridden = cfg.limits.with_env_overrides_using(|k| match k {
+            "JUST_MARTIN_VISION_MAX_IMAGES" => Some("999".to_string()),
+            "JUST_MARTIN_LOOP_GUARD_ENABLED" => Some("false".to_string()),
+            "JUST_MARTIN_SLOW_BUDGET_MAX_PER_ACTOR" => Some("6".to_string()),
+            _ => None,
+        });
+        assert_eq!(overridden.vision_max_images, HARD_CAP_VISION_MAX_IMAGES);
+        assert!(!overridden.loop_guard_enabled);
+        assert_eq!(overridden.slow_budget_max_per_actor, 6);
+        assert_eq!(overridden.effective_decision_max_images(), 3);
+
+        // When decisionMaxImages exceeds visionMaxImages, effective_decision_max_images clamps to visionMaxImages
+        let scope_ov = ContentLimitsOverride {
+            vision_max_images: Some(2),
+            ..Default::default()
+        };
+        let applied = overridden.apply_override(&scope_ov);
+        assert_eq!(applied.vision_max_images, 2);
+        assert_eq!(applied.effective_decision_max_images(), 2);
     }
 }
