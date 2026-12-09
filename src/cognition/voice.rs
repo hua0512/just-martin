@@ -235,6 +235,7 @@ impl SocialEngine {
         active_stances: &[(String, String, ActorStance)],
         injected: &InjectedMemoryContext,
         pre_recalled: &RecallResult,
+        recalled_facts: Option<&crate::memory::store::FactRecallResult>,
         alias_collisions: &[AliasCollisionWarning],
         lorebook_hits: &[LorebookMatch],
         jargon_hits: &[crate::memory::jargon::JargonHit],
@@ -324,6 +325,13 @@ impl SocialEngine {
         }
         if let Some(glossary) = crate::memory::jargon::render_zone4_jargon_glossary(jargon_hits) {
             tail_parts.push(glossary);
+        }
+        if use_memory
+            && let Some(facts_res) = recalled_facts
+            && let Some(facts_block) =
+                crate::memory::store::render_zone4_recalled_facts(facts_res)
+        {
+            tail_parts.push(facts_block);
         }
         if use_memory
             && (!pre_recalled.wiki_chunks.is_empty()

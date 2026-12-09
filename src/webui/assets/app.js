@@ -724,12 +724,114 @@ async function loadTraces() {
   }
 }
 
+async function loadFacts() {
+  const scopeFilter = ($("facts-scope-filter").value || "").trim();
+  const statusFilter = $("facts-status-filter").value || "ALL";
+  const params = new URLSearchParams({ limit: "120" });
+  if (scopeFilter) params.set("scope", scopeFilter);
+  if (statusFilter && statusFilter !== "ALL") params.set("status", statusFilter);
+  const data = await apiGet(`/api/v1/read/facts?${params.toString()}`);
+  const tbody = $("facts-table").querySelector("tbody");
+  clearEl(tbody);
+  const rows = data.facts || [];
+  if (!rows.length) {
+    const tr = document.createElement("tr");
+    const td = cell("No recorded memory facts matching this filter.");
+    td.colSpan = 8;
+    tr.appendChild(td);
+    tbody.appendChild(tr);
+    return;
+  }
+  for (const f of rows) {
+    const tr = document.createElement("tr");
+    const authBits = [];
+    if (f.isPinned) authBits.push("PIN");
+    if (f.hasSelfAuthority) authBits.push("self");
+    if (f.hasTrustedAuthority) authBits.push("trusted");
+    authBits.push(`${f.distinctActors || 0} spk / ${f.evidenceCount || 0} ev`);
+    const statusLabel = `${f.status} (${authBits.join(", ")})`;
+    const validLabel = f.validToMs
+      ? `${fmtTs(f.validFromMs)} .. ${fmtTs(f.validToMs)}`
+      : `since ${fmtTs(f.validFromMs)}`;
+    const valText = f.supersededByValue
+      ? `${f.objectValue} -> [${f.supersededByValue}]`
+      : f.objectValue;
+
+    tr.append(
+      cell(f.factId, true),
+      cell(f.scope, true),
+      cell(f.subjectEntity, true),
+      cell(f.predicate, true),
+      cell(valText),
+      cell(statusLabel, true),
+      cell(validLabel, true),
+    );
+    const actTd = document.createElement("td");
+    if (state.allowMutations && f.status !== "REVOKED") {
+      const wrap = document.createElement("div");
+      wrap.className = "row";
+      const runFactAction = async (action, extra = {}) => {
+        try {
+          await apiPost(`/api/v1/admin/facts/${encodeURIComponent(f.factId)}/action`, {
+            action,
+            ...extra,
+          });
+          showToast(`Fact ${f.factId}: ${action}`);
+          await loadFacts();
+        } catch (e) {
+          showToast(`Fact ${action} failed: ${e.message}`);
+        }
+      };
+      if (f.status === "CONTESTED") {
+        const confirmBtn = document.createElement("button");
+        confirmBtn.type = "button";
+        confirmBtn.className = "btn primary";
+        confirmBtn.textContent = "Confirm";
+        confirmBtn.addEventListener("click", () => runFactAction("confirm"));
+        wrap.appendChild(confirmBtn);
+      }
+      const pinBtn = document.createElement("button");
+      pinBtn.type = "button";
+      pinBtn.className = "btn ghost";
+      pinBtn.textContent = f.isPinned ? "Unpin" : "Pin";
+      pinBtn.addEventListener("click", () => runFactAction(f.isPinned ? "unpin" : "pin"));
+      wrap.appendChild(pinBtn);
+
+      if (f.status === "ACTIVE" || f.status === "CONTESTED") {
+        const supBtn = document.createElement("button");
+        supBtn.type = "button";
+        supBtn.className = "btn ghost";
+        supBtn.textContent = "Supersede";
+        supBtn.addEventListener("click", async () => {
+          const nextVal = window.prompt(`Supersede ${f.subjectEntity} ${f.predicate} with:`, f.objectValue);
+          if (nextVal && nextVal.trim()) {
+            await runFactAction("supersede", { replacementValue: nextVal.trim() });
+          }
+        });
+        wrap.appendChild(supBtn);
+      }
+      const revBtn = document.createElement("button");
+      revBtn.type = "button";
+      revBtn.className = "btn danger";
+      revBtn.textContent = "Revoke";
+      revBtn.addEventListener("click", () => runFactAction("revoke"));
+      wrap.appendChild(revBtn);
+      actTd.appendChild(wrap);
+    } else {
+      actTd.textContent = "-";
+    }
+    tr.appendChild(actTd);
+    tbody.appendChild(tr);
+  }
+}
+
 async function refreshActiveTab() {
   if (state.activeTab === "overview") return loadOverview();
   if (state.activeTab === "webchat") return loadWebChatAndSetup();
   if (state.activeTab === "traces") return loadTraces();
   if (state.activeTab === "gate") return loadGate();
   if (state.activeTab === "scopes") return loadScopes();
+  if (state.activeTab === "facts") return loadFacts();
   if (state.activeTab === "jargon") return loadJargon();
   if (state.activeTab === "reminders") return loadReminders();
   if (state.activeTab === "config") return loadConfigAndPersona();
@@ -801,6 +903,13 @@ function bindEvents() {
 
   $("traces-reload-btn").addEventListener("click", () => {
     loadTraces().catch((e) => showToast(e.message));
+  });
+
+  $("facts-reload-btn").addEventListener("click", () => {
+    loadFacts().catch((e) => showToast(e.message));
+  });
+  $("facts-status-filter").addEventListener("change", () => {
+    loadFacts().catch((e) => showToast(e.message));
   });
 
   $("login-form").addEventListener("submit", async (e) => {

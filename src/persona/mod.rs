@@ -2048,6 +2048,19 @@ fn normalize_forbidden_term(s: &str) -> String {
         .to_lowercase()
 }
 
+/// Checks whether `raw` matches any term in `forbidden_terms` after zero-width/whitespace stripping,
+/// fullwidth-to-ASCII folding, and lowercasing.
+pub fn text_hits_forbidden_terms(raw: &str, forbidden_terms: &[String]) -> bool {
+    if forbidden_terms.is_empty() || raw.trim().is_empty() {
+        return false;
+    }
+    let norm_text = normalize_forbidden_term(raw);
+    forbidden_terms.iter().any(|term| {
+        let norm_term = normalize_forbidden_term(term);
+        !norm_term.is_empty() && norm_text.contains(norm_term.as_str())
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

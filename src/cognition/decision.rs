@@ -421,6 +421,7 @@ impl SocialEngine {
                 // Zone4Prompt filter: deduplicate Zone 2 `INDEX.md`, active + mentioned speaker `people.md`
                 // cards, the entire Zone 3 visible transcript window (eliminating Stage 0.1→0.3
                 // self-recall echo!), and intraday highlights already injected in Zone 4.
+                let fact_seed_actor_ids = exclude_people_actor_ids.clone();
                 let recall_filter = RecallFilter {
                     exclude_index_md: true,
                     exclude_people_actor_ids,
@@ -428,6 +429,7 @@ impl SocialEngine {
                     exclude_event_seqs: intraday_seqs,
                     exclude_event_ids: frame_event_ids,
                     mounted_knowledge_packs: mounted_packs,
+                    ..Default::default()
                 };
                 let recall_query = RecallQuery {
                     primary_text: query_text,
@@ -496,6 +498,7 @@ impl SocialEngine {
                     lorebook_hits,
                     jargon_hits,
                     recent_media_captions,
+                    fact_seed_actor_ids,
                 })
             },
         )

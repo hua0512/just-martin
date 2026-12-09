@@ -212,7 +212,16 @@ pub fn has_memory_recall_intent(text: &str) -> bool {
         "换工作",
         "辞职",
         "住哪",
+        "住在",
+        "搬去",
+        "搬到",
+        "定居",
+        "在哪工作",
+        "做什么工作",
+        "宠物",
         "生日",
+        "曾经",
+        "原来",
     ];
     if ZH_PATTERNS.iter().any(|p| text.contains(p)) {
         return true;
@@ -230,11 +239,68 @@ pub fn has_memory_recall_intent(text: &str) -> bool {
         "favourite",
         "promised",
         "used to",
+        "previously",
+        "formerly",
+        "where does",
+        "where is",
+        "live in",
+        "lives in",
+        "moved to",
+        "works at",
+        "birthday",
         "who is",
         "what did i",
         "what did we",
     ];
     EN_PATTERNS.iter().any(|p| lower.contains(p))
+}
+
+/// Deterministic bilingual Stage 1 temporal window fallback (`current | recent_24h | recent_7d | historical`).
+pub fn detect_temporal_scope(text: &str) -> &'static str {
+    let lower = text.to_ascii_lowercase();
+    const HISTORICAL_ZH: &[&str] = &[
+        "去年", "前年", "以前", "曾经", "原来", "最早", "历史", "以前住", "之前住", "搬家前",
+        "过去",
+    ];
+    const HISTORICAL_EN: &[&str] = &[
+        "last year",
+        "used to",
+        "previously",
+        "formerly",
+        "historically",
+        "back in",
+        "before moving",
+        "in 202",
+        "years ago",
+        "months ago",
+    ];
+    if HISTORICAL_ZH.iter().any(|p| text.contains(p))
+        || HISTORICAL_EN.iter().any(|p| lower.contains(p))
+    {
+        return "historical";
+    }
+    const RECENT_24H_ZH: &[&str] = &["今天", "昨天", "昨晚", "刚才", "刚刚", "今早", "今晚"];
+    const RECENT_24H_EN: &[&str] = &["today", "yesterday", "last night", "this morning", "24h"];
+    if RECENT_24H_ZH.iter().any(|p| text.contains(p))
+        || RECENT_24H_EN.iter().any(|p| lower.contains(p))
+    {
+        return "recent_24h";
+    }
+    const RECENT_7D_ZH: &[&str] = &["这周", "上周", "最近几天", "这几天", "本周", "前几天"];
+    const RECENT_7D_EN: &[&str] = &[
+        "this week",
+        "last week",
+        "past week",
+        "past few days",
+        "recent days",
+        "7d",
+    ];
+    if RECENT_7D_ZH.iter().any(|p| text.contains(p))
+        || RECENT_7D_EN.iter().any(|p| lower.contains(p))
+    {
+        return "recent_7d";
+    }
+    "current"
 }
 
 impl System0RulesProvider {
@@ -311,6 +377,8 @@ impl DecisionSeam for System0RulesProvider {
                         }
                     } else if name == "tempo_delta" || name == "stance_delta" {
                         if is_grief { "somber" } else { "neutral" }
+                    } else if name == "temporal_scope" {
+                        detect_temporal_scope(&joined_text)
                     } else {
                         options.first().map(String::as_str).unwrap_or("IGNORE")
                     };

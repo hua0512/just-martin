@@ -268,6 +268,7 @@ struct LocalPrefetch {
     lorebook_hits: Vec<LorebookMatch>,
     jargon_hits: Vec<crate::memory::jargon::JargonHit>,
     recent_media_captions: Vec<RecentMediaCaption>,
+    fact_seed_actor_ids: Vec<String>,
 }
 
 /// Bounded FIFO entry keyed by `(scope_key, event_id)` holding verified `data:image/...` Vision parts.
@@ -987,6 +988,7 @@ impl SocialEngine {
             lorebook_hits,
             jargon_hits,
             recent_media_captions,
+            fact_seed_actor_ids,
         } = self
             .prefetch_local_context(
                 &frame.scope,
@@ -2108,6 +2110,16 @@ impl SocialEngine {
                                     || !pre_recalled.transcript_excerpts.is_empty()))
                     }
                 };
+                let temporal_scope = match dec_out.answers.get("temporal_scope") {
+                    Some(DecisionAnswer::Choice {
+                        status: AnswerStatus::Ok,
+                        choice,
+                        ..
+                    }) => crate::memory::store::TemporalScope::parse(choice),
+                    _ => crate::memory::store::TemporalScope::parse(
+                        crate::decision::detect_temporal_scope(&recall_query.primary_text),
+                    ),
+                };
                 let low_freq_memory_block = render_zone2_block(&injected, &scope_cfg);
                 let zone1_prefix = persona.render_zone1(&frame.scope).to_string();
                 let primary_seq = msg_seqs
@@ -2162,6 +2174,31 @@ impl SocialEngine {
                     // Never block `frame_permit` release on Stage B query embeddings for delegated
                     // tasks: `DelegateArtifact` ignores Zone 4 and `DelegateTask` has its own
                     // hybrid-capable `memory_recall` tool inside `SlowWorker`.
+                    let delegate_facts = if use_memory {
+                        let mem_f = Arc::clone(&self.memory);
+                        let sc_f = frame.scope.clone();
+                        let q_f = recall_query.primary_text.clone();
+                        let seeds_f = fact_seed_actor_ids.clone();
+                        let opts_f = crate::memory::store::FactRecallOptions {
+                            temporal_scope,
+                            as_of_seq,
+                            reference_ts: now_ts,
+                            limit: 6,
+                            ..Default::default()
+                        };
+                        tokio::task::spawn_blocking(move || {
+                            mem_f.recall_facts_with_options(&sc_f, &q_f, &seeds_f, None, &opts_f)
+                        })
+                        .await
+                        .ok()
+                        .and_then(|r| r.ok())
+                    } else {
+                        None
+                    };
+                    let delegate_fact_hit_ids: Vec<String> = delegate_facts
+                        .as_ref()
+                        .map(|r| r.facts.iter().map(|f| f.fact.fact_id.clone()).collect())
+                        .unwrap_or_default();
                     let mut tail_parts = self.build_zone4_tail(
                         &frame.scope,
                         now_ts,
@@ -2169,6 +2206,7 @@ impl SocialEngine {
                         &active_stances,
                         &injected,
                         &pre_recalled,
+                        delegate_facts.as_ref(),
                         &alias_collisions,
                         &lorebook_hits,
                         &jargon_hits,
@@ -2323,7 +2361,7 @@ impl SocialEngine {
                             output_tokens: 0,
                             lore_hits: lore_hit_labels,
                             jargon_hits: jargon_hit_labels,
-                            fact_hits: Vec::new(),
+                            fact_hits: delegate_fact_hit_ids,
                             tools: Vec::new(),
                         })
                         .await;
@@ -2438,12 +2476,13 @@ impl SocialEngine {
                     let scope_h = frame.scope.clone();
                     let rq = recall_query.clone();
                     let rf = effective_recall_filter.clone();
+                    let dense_h = dense_vec_opt.clone();
                     match tokio::task::spawn_blocking(move || {
                         mem_h.recall_with_options(
                             &scope_h,
                             &rq,
                             &rf,
-                            dense_vec_opt.as_ref(),
+                            dense_h.as_ref(),
                             as_of_seq,
                             3,
                         )
@@ -2461,6 +2500,39 @@ impl SocialEngine {
                     pre_recalled
                 };
 
+                let recalled_facts = if use_memory {
+                    let mem_f = Arc::clone(&self.memory);
+                    let sc_f = frame.scope.clone();
+                    let q_f = recall_query.primary_text.clone();
+                    let seeds_f = fact_seed_actor_ids.clone();
+                    let dense_f = dense_vec_opt.clone();
+                    let opts_f = crate::memory::store::FactRecallOptions {
+                        temporal_scope,
+                        as_of_seq,
+                        reference_ts: now_ts,
+                        limit: 6,
+                        ..Default::default()
+                    };
+                    tokio::task::spawn_blocking(move || {
+                        mem_f.recall_facts_with_options(
+                            &sc_f,
+                            &q_f,
+                            &seeds_f,
+                            dense_f.as_ref(),
+                            &opts_f,
+                        )
+                    })
+                    .await
+                    .ok()
+                    .and_then(|r| r.ok())
+                } else {
+                    None
+                };
+                let fact_hit_ids: Vec<String> = recalled_facts
+                    .as_ref()
+                    .map(|r| r.facts.iter().map(|f| f.fact.fact_id.clone()).collect())
+                    .unwrap_or_default();
+
                 let mut tail_parts = self.build_zone4_tail(
                     &frame.scope,
                     now_ts,
@@ -2468,6 +2540,7 @@ impl SocialEngine {
                     &active_stances,
                     &injected,
                     &final_recalled,
+                    recalled_facts.as_ref(),
                     &alias_collisions,
                     &lorebook_hits,
                     &jargon_hits,
@@ -2858,7 +2931,7 @@ impl SocialEngine {
                                         output_tokens: out.usage.output_tokens,
                                         lore_hits: lore_hit_labels.clone(),
                                         jargon_hits: jargon_hit_labels.clone(),
-                                        fact_hits: Vec::new(),
+                                        fact_hits: fact_hit_ids.clone(),
                                         tools: tools_called.clone(),
                                     },
                                 )
@@ -3005,7 +3078,7 @@ impl SocialEngine {
                         output_tokens: out.usage.output_tokens,
                         lore_hits: lore_hit_labels,
                         jargon_hits: jargon_hit_labels,
-                        fact_hits: Vec::new(),
+                        fact_hits: fact_hit_ids,
                         tools: tools_called,
                     })
                     .await;

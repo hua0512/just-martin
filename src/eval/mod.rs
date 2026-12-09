@@ -5,6 +5,7 @@ pub mod mcp;
 pub mod reminder;
 pub mod retrieval;
 pub mod sticker;
+pub mod temporal_memory;
 pub mod webui;
 
 use crate::cognition::SocialEngine;

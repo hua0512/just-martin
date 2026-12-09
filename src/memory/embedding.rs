@@ -709,6 +709,69 @@ impl EmbeddingIndexer {
                 break;
             }
         }
+
+        // Backfill unembedded `ACTIVE` bi-temporal `memory_facts` with CAS guards (RFC-0005 Phase 1).
+        for _ in 0..INDEXER_MAX_BATCHES_PER_SWEEP {
+            if cancel.is_cancelled() {
+                break;
+            }
+            let mem_read = Arc::clone(memory);
+            let fp_read = target_fp.clone();
+            let pending = tokio::task::spawn_blocking(move || {
+                mem_read.list_unembedded_active_facts(&fp_read, INDEXER_BATCH_SIZE)
+            })
+            .await
+            .map_err(|e| format!("fact indexer read join error: {e}"))?
+            .map_err(|e| e.to_string())?;
+
+            if pending.is_empty() {
+                break;
+            }
+
+            let texts: Vec<String> = pending.iter().map(|p| p.embed_text.clone()).collect();
+            let out = embedding
+                .embed(
+                    &texts,
+                    EmbeddingPurpose::Document,
+                    INDEXER_HTTP_TIMEOUT,
+                    cancel.clone(),
+                )
+                .await?;
+            if out.vectors.len() != pending.len() {
+                return Err(format!(
+                    "fact embedding batch size mismatch: expected {}, got {}",
+                    pending.len(),
+                    out.vectors.len()
+                ));
+            }
+
+            let now_ts = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis() as i64;
+            let items: Vec<(String, String, String, Vec<u8>)> = pending
+                .into_iter()
+                .zip(out.vectors.iter())
+                .map(|(p, vec)| (p.scope, p.fact_id, p.source_sha256, quantize_unit_i8(vec)))
+                .collect();
+            let actual_fp = out.model_fingerprint;
+            let actual_fp_write = actual_fp.clone();
+            let mem_write = Arc::clone(memory);
+            let written = tokio::task::spawn_blocking(move || {
+                mem_write.upsert_fact_embeddings_cas(&actual_fp_write, &items, now_ts)
+            })
+            .await
+            .map_err(|e| format!("fact indexer write join error: {e}"))?
+            .map_err(|e| e.to_string())?;
+            total_written += written;
+
+            if actual_fp != target_fp {
+                target_fp = actual_fp;
+            }
+            if written == 0 {
+                break;
+            }
+        }
         Ok(total_written)
     }
 

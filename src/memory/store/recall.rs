@@ -439,6 +439,8 @@ impl ScopedMemoryStore {
                     .is_some_and(|start| seq >= start)
                     || excluded_seqs.contains(&seq)
                     || excluded_event_ids.contains(event_id.as_str())
+                    || filter.after_ms.is_some_and(|after| ts < after)
+                    || filter.before_ms.is_some_and(|before| ts > before)
                 {
                     continue;
                 }

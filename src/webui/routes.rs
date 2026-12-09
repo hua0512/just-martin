@@ -100,6 +100,7 @@ pub fn build_router(state: Arc<WebAppState>) -> Router {
         .route("/api/v1/read/gate/report", get(handle_gate_report))
         .route("/api/v1/read/gate/samples", get(handle_gate_samples))
         .route("/api/v1/read/jargon", get(handle_jargon_list))
+        .route("/api/v1/read/facts", get(handle_facts_list))
         .route("/api/v1/read/config/safe", get(handle_safe_config))
         .route("/api/v1/read/persona/readonly", get(handle_persona_readonly))
         .route("/api/v1/read/traces", get(handle_read_traces))
@@ -126,6 +127,10 @@ pub fn build_router(state: Arc<WebAppState>) -> Router {
         .route(
             "/api/v1/admin/jargon/{jargon_id}/update",
             post(handle_admin_update_jargon),
+        )
+        .route(
+            "/api/v1/admin/facts/{fact_id}/action",
+            post(handle_admin_fact_action),
         )
         .route("/api/v1/admin/reload", post(handle_admin_reload))
         .route("/api/admin/reload", post(handle_admin_reload))
@@ -930,6 +935,127 @@ async fn handle_admin_update_jargon(
         }))
         .into_response(),
         Ok(Ok(false)) => err_json(StatusCode::NOT_FOUND, "jargon entry not found"),
+        Ok(Err(e)) => err_json(StatusCode::BAD_REQUEST, e.to_string()),
+        Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+struct FactsQuery {
+    scope: Option<String>,
+    status: Option<String>,
+    #[serde(default = "default_facts_limit")]
+    limit: usize,
+}
+
+fn default_facts_limit() -> usize {
+    100
+}
+
+async fn handle_facts_list(
+    State(state): State<Arc<WebAppState>>,
+    Query(q): Query<FactsQuery>,
+) -> Response {
+    let pool = Arc::clone(&state.read_pool);
+    let scope = q.scope.filter(|s| !s.trim().is_empty());
+    let status = q.status.filter(|s| !s.trim().is_empty());
+    let limit = q.limit.clamp(1, 200);
+    let res = tokio::task::spawn_blocking(move || {
+        pool.query_memory_facts(scope.as_deref(), status.as_deref(), limit)
+    })
+    .await;
+    match res {
+        Ok(Ok(facts)) => Json(serde_json::json!({ "facts": facts })).into_response(),
+        Ok(Err(e)) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct FactActionBody {
+    action: String,
+    #[serde(default)]
+    replacement_value: Option<String>,
+    #[serde(default)]
+    replacement_object_entity: Option<String>,
+}
+
+async fn handle_admin_fact_action(
+    State(state): State<Arc<WebAppState>>,
+    Path(fact_id): Path<String>,
+    Json(body): Json<FactActionBody>,
+) -> Response {
+    let action = match body.action.trim().to_ascii_lowercase().as_str() {
+        "confirm" => crate::memory::store::FactAdminAction::Confirm,
+        "pin" => crate::memory::store::FactAdminAction::Pin,
+        "unpin" => crate::memory::store::FactAdminAction::Unpin,
+        "revoke" => crate::memory::store::FactAdminAction::Revoke,
+        "supersede" => {
+            let Some(val) = body
+                .replacement_value
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return err_json(
+                    StatusCode::BAD_REQUEST,
+                    "supersede requires non-empty `replacementValue`",
+                );
+            };
+            let mem_chk = Arc::clone(&state.memory);
+            let fid_chk = fact_id.clone();
+            let existing =
+                match tokio::task::spawn_blocking(move || mem_chk.get_memory_fact(&fid_chk)).await {
+                    Ok(Ok(row)) => row,
+                    Ok(Err(e)) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+                    Err(e) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+                };
+            let Some(existing_fact) = existing else {
+                return err_json(StatusCode::NOT_FOUND, "memory fact not found");
+            };
+            let live_persona = state
+                .engine_slot
+                .read()
+                .ok()
+                .and_then(|g| g.as_ref().map(|e| e.persona_snapshot()))
+                .unwrap_or_else(|| Arc::clone(&state.persona));
+            if let Ok(scope) = crate::core::types::ActiveScope::try_from(existing_fact.scope)
+                && live_persona.hits_scope_forbidden_term(val, &scope)
+            {
+                return err_json(
+                    StatusCode::BAD_REQUEST,
+                    "replacementValue violates scope forbiddenTerms policy",
+                );
+            }
+            crate::memory::store::FactAdminAction::Supersede {
+                replacement_value: val.to_string(),
+                replacement_object_entity: body.replacement_object_entity,
+                valid_from_ms: None,
+            }
+        }
+        _ => {
+            return err_json(
+                StatusCode::BAD_REQUEST,
+                "action must be confirm, pin, unpin, revoke, or supersede",
+            );
+        }
+    };
+    let mem = Arc::clone(&state.memory);
+    let fid = fact_id.clone();
+    let now = now_epoch_ms();
+    let res = tokio::task::spawn_blocking(move || mem.admin_update_memory_fact(&fid, action, now))
+        .await;
+    match res {
+        Ok(Ok(Some(out))) => Json(serde_json::json!({
+            "ok": true,
+            "factId": out.fact_id,
+            "newFactId": out.new_fact_id,
+            "status": out.status,
+            "isPinned": out.is_pinned,
+        }))
+        .into_response(),
+        Ok(Ok(None)) => err_json(StatusCode::NOT_FOUND, "memory fact not found"),
         Ok(Err(e)) => err_json(StatusCode::BAD_REQUEST, e.to_string()),
         Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }

@@ -21,6 +21,7 @@
       <button type="button" class="tab" data-tab="traces">Traces</button>
       <button type="button" class="tab" data-tab="gate">Gate Labeller</button>
       <button type="button" class="tab" data-tab="scopes">Scopes &amp; Masks</button>
+      <button type="button" class="tab" data-tab="facts">Facts &amp; Conflicts</button>
       <button type="button" class="tab" data-tab="jargon">Jargon</button>
       <button type="button" class="tab" data-tab="reminders">Reminders</button>
       <button type="button" class="tab" data-tab="config">Config &amp; Persona</button>
@@ -274,6 +275,43 @@
                 <span id="mask-save-status" class="muted"></span>
               </div>
             </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Tab 3a: Bi-Temporal Facts & Pending Conflicts -->
+      <section class="tab-panel hidden" data-panel="facts">
+        <div class="panel">
+          <div class="panel-head">
+            <h2>Memory Facts &amp; Pending Conflicts</h2>
+            <div class="row">
+              <input id="facts-scope-filter" type="text" placeholder="Filter scope (optional)">
+              <select id="facts-status-filter" class="select-input">
+                <option value="ALL">All statuses</option>
+                <option value="CONTESTED">CONTESTED (Pending)</option>
+                <option value="ACTIVE">ACTIVE</option>
+                <option value="SUPERSEDED">SUPERSEDED</option>
+                <option value="REVOKED">REVOKED</option>
+              </select>
+              <button type="button" class="btn ghost" id="facts-reload-btn">Filter</button>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table id="facts-table">
+              <thead>
+                <tr>
+                  <th>ID</th>
+                  <th>Scope</th>
+                  <th>Subject</th>
+                  <th>Predicate</th>
+                  <th>Value</th>
+                  <th>Status / Quorum</th>
+                  <th>Validity</th>
+                  <th>Actions</th>
+                </tr>
+              </thead>
+              <tbody></tbody>
+            </table>
           </div>
         </div>
       </section>

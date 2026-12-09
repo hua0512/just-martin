@@ -541,6 +541,18 @@ pub(super) fn build_gate_questions(has_media: bool) -> Vec<DecisionQuestion> {
                 condition: "Does this message reference past events, inside jokes, or user facts?".to_string(),
                 calibration_key: Some("gate.use_memory".to_string()),
             },
+            DecisionQuestion::Choice {
+                name: "temporal_scope".to_string(),
+                instruction: "If this message references memory or facts, pick the temporal window: current (present/latest state), recent_24h (today/yesterday), recent_7d (past week), or historical (past changes, earlier times, or history).".to_string(),
+                options: vec![
+                    "current".into(),
+                    "recent_24h".into(),
+                    "recent_7d".into(),
+                    "historical".into(),
+                ],
+                option_descriptions: HashMap::new(),
+                calibration_key: None,
+            },
             DecisionQuestion::Predicate {
                 name: "is_urgent_or_task".to_string(),
                 condition: "Is this an explicit help, troubleshooting, or urgent task request?".to_string(),

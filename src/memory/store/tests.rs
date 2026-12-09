@@ -1581,6 +1581,7 @@ fn recall_filter_deduplicates_zone4_while_preserving_standalone_tool_index_acces
         exclude_event_seqs: Vec::new(),
         exclude_event_ids: vec!["z-ev1".into()],
         mounted_knowledge_packs: Vec::new(),
+        ..Default::default()
     };
     let z4_res = store
         .recall_with_options(&group, &q, &zone4_filter, None, None, 3)
@@ -1602,6 +1603,7 @@ fn recall_filter_deduplicates_zone4_while_preserving_standalone_tool_index_acces
         exclude_event_seqs: Vec::new(),
         exclude_event_ids: vec!["z-ev1".into()],
         mounted_knowledge_packs: Vec::new(),
+        ..Default::default()
     };
     let tool_res = store
         .recall_with_options(&group, &q, &tool_filter, None, None, 3)

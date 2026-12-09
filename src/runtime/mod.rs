@@ -2030,7 +2030,13 @@ mod tests {
             media_group_id: None,
         });
 
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(1200);
+        while tokio::time::Instant::now() < deadline {
+            if sent.lock().unwrap().len() >= 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
         shutdown.cancel();
         let _ = rt_task.await;
 

@@ -594,8 +594,9 @@ impl ScopedMemoryStore {
         let text_seg = self.segment_text(new_text);
         let scope_key = scope.to_key();
         let edited_seq: Option<i64> = {
-            let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-            let target_seq: Option<i64> = conn
+            let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+            let tx = conn.transaction()?;
+            let target_seq: Option<i64> = tx
                 .query_row(
                     "SELECT seq FROM events
                      WHERE scope = ?1
@@ -607,25 +608,36 @@ impl ScopedMemoryStore {
                     |r| r.get(0),
                 )
                 .optional()?;
-            if let Some(seq) = target_seq {
-                conn.execute(
+            let out = if let Some(seq) = target_seq {
+                tx.execute(
                     "UPDATE events SET text_content = ?1, text_segmented = ?2 WHERE seq = ?3",
                     params![new_text, text_seg, seq],
                 )?;
                 // Invalidate stale stance snippet derived from pre-edit text & refresh quoting snapshots
-                conn.execute(
+                tx.execute(
                     "DELETE FROM actor_stance WHERE scope = ?1 AND event_id = ?2",
                     params![scope_key, target_event_id],
                 )?;
-                conn.execute(
+                tx.execute(
                     "DELETE FROM memory_embeddings WHERE scope = ?1 AND source_kind = 'event' AND source_key = ?2",
                     params![scope_key, seq.to_string()],
                 )?;
-                refresh_reply_quotes_after_edit(&conn, &scope_key, target_event_id, new_text)?;
+                let facts_touched = facts::rollback_facts_for_recalled_event_in_tx(
+                    &tx,
+                    &scope_key,
+                    target_event_id,
+                    now_epoch_ms(),
+                )?;
+                if facts_touched > 0 {
+                    self.fact_gen.fetch_add(1, Ordering::AcqRel);
+                }
+                refresh_reply_quotes_after_edit(&tx, &scope_key, target_event_id, new_text)?;
                 Some(seq)
             } else {
                 None
-            }
+            };
+            tx.commit()?;
+            out
         };
 
         if let Some(seq) = edited_seq {
@@ -815,6 +827,15 @@ impl ScopedMemoryStore {
                 if jargon_touched > 0 {
                     self.jargon_gen.fetch_add(1, Ordering::AcqRel);
                 }
+                let facts_touched = facts::rollback_facts_for_recalled_event_in_tx(
+                    &tx,
+                    &scope_key,
+                    target_event_id,
+                    now_ts,
+                )?;
+                if facts_touched > 0 {
+                    self.fact_gen.fetch_add(1, Ordering::AcqRel);
+                }
                 let _ = crate::memory::jargon::scrub_attachment_cache_for_event_in_conn(
                     &tx,
                     &scope_key,
@@ -892,6 +913,15 @@ impl ScopedMemoryStore {
                     )?;
                     if jargon_touched > 0 {
                         self.jargon_gen.fetch_add(1, Ordering::AcqRel);
+                    }
+                    let facts_touched = facts::rollback_facts_for_recalled_event_in_tx(
+                        &tx,
+                        &scope_key,
+                        target_event_id,
+                        now_ts,
+                    )?;
+                    if facts_touched > 0 {
+                        self.fact_gen.fetch_add(1, Ordering::AcqRel);
                     }
                     let _ = crate::memory::jargon::scrub_attachment_cache_for_event_in_conn(
                         &tx,

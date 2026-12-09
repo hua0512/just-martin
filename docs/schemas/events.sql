@@ -147,7 +147,7 @@ CREATE INDEX IF NOT EXISTS idx_wiki_chunks_scope_hash ON wiki_chunks(scope, chun
 -- deleted atomically in the same SQLite transaction.
 CREATE TABLE IF NOT EXISTS memory_embeddings (
   scope             TEXT NOT NULL,
-  source_kind       TEXT NOT NULL CHECK (source_kind IN ('wiki', 'event', 'sticker', 'mcp_tool', 'knowledge')),
+  source_kind       TEXT NOT NULL CHECK (source_kind IN ('wiki', 'event', 'sticker', 'mcp_tool', 'knowledge', 'fact')),
   source_key        TEXT NOT NULL,
   source_sha256     TEXT NOT NULL,
   model_fingerprint TEXT NOT NULL,
@@ -746,3 +746,80 @@ CREATE TABLE IF NOT EXISTS scope_mutes (
   muted_by                  TEXT NOT NULL DEFAULT '',
   updated_at                INTEGER NOT NULL
 );
+
+-- =============================================================================
+-- RFC-0005 Phase 1: Bi-Temporal Provenant Memory Facts, Evidence & Aliases
+-- =============================================================================
+CREATE TABLE IF NOT EXISTS memory_facts (
+  fact_id          TEXT PRIMARY KEY,
+  scope            TEXT NOT NULL CHECK (
+                     scope = 'self'
+                     OR scope LIKE 'group/%/%'
+                     OR scope LIKE 'private/%/%'
+                   ),
+  subject_entity   TEXT NOT NULL,
+  predicate        TEXT NOT NULL,
+  object_entity    TEXT,
+  object_value     TEXT NOT NULL,
+  cardinality      TEXT NOT NULL DEFAULT 'single' CHECK (cardinality IN ('single', 'multi')),
+  status           TEXT NOT NULL DEFAULT 'ACTIVE' CHECK (status IN ('ACTIVE', 'SUPERSEDED', 'CONTESTED', 'REVOKED')),
+  valid_from_ms    INTEGER NOT NULL,
+  valid_to_ms      INTEGER,
+  ingested_at_ms   INTEGER NOT NULL,
+  superseded_by    TEXT REFERENCES memory_facts(fact_id) ON DELETE SET NULL,
+  confidence       REAL NOT NULL DEFAULT 0.7,
+  origin_tier      TEXT NOT NULL CHECK (origin_tier IN ('OWNER', 'TRUSTED', 'MEMBER', 'UNKNOWN', 'BOT')),
+  is_pinned        INTEGER NOT NULL DEFAULT 0,
+  updated_at       INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_facts_scope_active
+  ON memory_facts(scope, status, subject_entity, predicate);
+CREATE INDEX IF NOT EXISTS idx_facts_scope_obj
+  ON memory_facts(scope, status, object_entity) WHERE object_entity IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_facts_scope_valid
+  ON memory_facts(scope, valid_from_ms, valid_to_ms);
+
+CREATE TABLE IF NOT EXISTS memory_fact_evidence (
+  scope         TEXT NOT NULL,
+  fact_id       TEXT NOT NULL REFERENCES memory_facts(fact_id) ON DELETE CASCADE,
+  event_id      TEXT NOT NULL,
+  actor_id      TEXT NOT NULL,
+  actor_tier    TEXT NOT NULL CHECK (actor_tier IN ('OWNER', 'TRUSTED', 'MEMBER', 'UNKNOWN', 'BOT')),
+  is_forwarded  INTEGER NOT NULL DEFAULT 0,
+  event_seq     INTEGER NOT NULL,
+  seen_at       INTEGER NOT NULL,
+  PRIMARY KEY (scope, fact_id, event_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_fact_ev_event
+  ON memory_fact_evidence(scope, event_id);
+CREATE INDEX IF NOT EXISTS idx_fact_ev_fact
+  ON memory_fact_evidence(scope, fact_id, actor_id);
+
+CREATE TABLE IF NOT EXISTS entity_aliases (
+  scope            TEXT NOT NULL,
+  alias_norm       TEXT NOT NULL,
+  canonical_entity TEXT NOT NULL CHECK (canonical_entity LIKE 'entity:%'),
+  display_alias    TEXT NOT NULL DEFAULT '',
+  updated_at       INTEGER NOT NULL,
+  PRIMARY KEY (scope, alias_norm)
+);
+
+CREATE INDEX IF NOT EXISTS idx_entity_aliases_canon
+  ON entity_aliases(scope, canonical_entity);
+
+CREATE TABLE IF NOT EXISTS entity_alias_evidence (
+  scope         TEXT NOT NULL,
+  alias_norm    TEXT NOT NULL,
+  event_id      TEXT NOT NULL,
+  actor_id      TEXT NOT NULL,
+  actor_tier    TEXT NOT NULL CHECK (actor_tier IN ('OWNER', 'TRUSTED', 'MEMBER', 'UNKNOWN', 'BOT')),
+  event_seq     INTEGER NOT NULL,
+  seen_at       INTEGER NOT NULL,
+  PRIMARY KEY (scope, alias_norm, event_id),
+  FOREIGN KEY (scope, alias_norm) REFERENCES entity_aliases(scope, alias_norm) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_entity_alias_ev_event
+  ON entity_alias_evidence(scope, event_id);

@@ -14,6 +14,7 @@ use just_martin::eval::mcp::run_mcp_eval;
 use just_martin::eval::reminder::run_reminder_eval;
 use just_martin::eval::retrieval::run_retrieval_eval;
 use just_martin::eval::sticker::run_sticker_eval;
+use just_martin::eval::temporal_memory::run_temporal_memory_eval;
 use just_martin::eval::webui::run_webui_eval;
 use just_martin::eval::{
     EvalProbe, PromptCapturingLlm, run_drift_and_cache_eval, run_golden_snapshots,
@@ -157,6 +158,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             println!("{}", jargon_media_summary.format_report());
             let cognitive_bridge_summary = run_cognitive_bridge_eval().await?;
             println!("{}", cognitive_bridge_summary.format_report());
+            let temporal_memory_summary = run_temporal_memory_eval().await?;
+            println!("{}", temporal_memory_summary.format_report());
             harness.shutdown().await;
             if summary.passed != summary.total
                 || summary.privacy_leaks > 0
@@ -172,6 +175,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 || webui_summary.passed != webui_summary.total
                 || jargon_media_summary.passed != jargon_media_summary.total
                 || cognitive_bridge_summary.passed != cognitive_bridge_summary.total
+                || temporal_memory_summary.passed != temporal_memory_summary.total
             {
                 std::process::exit(1);
             }

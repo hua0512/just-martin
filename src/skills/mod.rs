@@ -503,12 +503,15 @@ impl SandboxedToolExecutor {
             },
             ToolSpec {
                 name: "memory_recall".to_string(),
-                description: "Search current conversation scope memory (wiki chunks and transcripts) via FTS5.".to_string(),
+                description: "Search current conversation scope memory (bi-temporal structured facts with epistemic badges, wiki chunks, and transcripts). Supports optional ISO-8601 time window filtering and historical superseded facts.".to_string(),
                 parameters_schema: serde_json::json!({
                     "type": "object",
                     "properties": {
-                        "query": { "type": "string", "description": "Keywords to search in current scope memory" },
-                        "limit": { "type": "integer", "minimum": 1, "maximum": 5 }
+                        "query": { "type": "string", "description": "Keywords or entities to search in current scope memory" },
+                        "limit": { "type": "integer", "minimum": 1, "maximum": 5 },
+                        "after_iso": { "type": "string", "description": "Optional inclusive ISO-8601 start date/timestamp (e.g. \"2026-01-01\" or \"2026-01-01T00:00:00Z\")" },
+                        "before_iso": { "type": "string", "description": "Optional inclusive ISO-8601 end date/timestamp (e.g. \"2026-06-30\" or \"2026-06-30T23:59:59Z\")" },
+                        "include_historical": { "type": "boolean", "description": "Include superseded historical facts when true (default false)" }
                     },
                     "required": ["query"]
                 }),
@@ -703,6 +706,30 @@ impl SandboxedToolExecutor {
                     .ok_or_else(|| "missing string parameter `query`".to_string())?
                     .to_string();
                 let limit = arguments["limit"].as_u64().unwrap_or(3).clamp(1, 5) as usize;
+                let after_ms = match arguments["after_iso"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    Some(raw) => Some(crate::memory::store::parse_iso_to_epoch_ms(raw, false)?),
+                    None => None,
+                };
+                let before_ms = match arguments["before_iso"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    Some(raw) => Some(crate::memory::store::parse_iso_to_epoch_ms(raw, true)?),
+                    None => None,
+                };
+                if let (Some(a), Some(b)) = (after_ms, before_ms)
+                    && a > b
+                {
+                    return Err("after_iso must be <= before_iso".to_string());
+                }
+                let include_historical_explicit = arguments["include_historical"].as_bool();
+                let include_historical = include_historical_explicit.unwrap_or(false);
+                let ref_now = now_ms();
                 // StandaloneTool mode: SlowWorker does NOT receive Zone 2/3 or `people.md`, so KEEP
                 // `INDEX.md`, `people.md`, and recent events, excluding only triggering `source_event_ids`.
                 let mut exclude_ids = ctx.source_event_ids.clone();
@@ -717,44 +744,60 @@ impl SandboxedToolExecutor {
                     exclude_event_seqs: Vec::new(),
                     exclude_event_ids: exclude_ids,
                     mounted_knowledge_packs: mounted_knowledge_packs.to_vec(),
+                    after_ms,
+                    before_ms,
                 };
                 let mut recall_query = RecallQuery {
                     primary_text: query.clone(),
-                    reference_ts: Some(now_ms()),
+                    reference_ts: Some(ref_now),
                     ..Default::default()
                 };
                 // Expand third-person nickname/alias references inside this scope so SlowWorker
                 // finds members and historical messages across nickname changes.
+                let mut seed_actor_ids: Vec<String> = Vec::new();
+                if !ctx.requester_id.trim().is_empty() {
+                    seed_actor_ids.push(ctx.requester_id.clone());
+                }
                 {
                     let mem_alias = Arc::clone(&self.memory);
                     let scope_alias = ctx.active_scope.clone();
                     let q_alias = query.clone();
-                    if let Ok(Ok(expanded_names)) = tokio::task::spawn_blocking(move || {
-                        let mentioned = mem_alias.resolve_mentioned_actors_by_alias(
-                            &scope_alias,
-                            &q_alias,
-                            &[],
-                            3,
-                        )?;
-                        let ids: Vec<String> = mentioned.into_iter().map(|(id, _)| id).collect();
-                        if ids.is_empty() {
-                            return Ok::<Vec<String>, crate::memory::store::MemoryError>(Vec::new());
-                        }
-                        let map = mem_alias.load_actor_aliases(&scope_alias, &ids)?;
-                        let mut out = Vec::new();
-                        for aid in &ids {
-                            if let Some(aliases) = map.get(aid) {
-                                for a in aliases {
-                                    if !out.iter().any(|x| x == a) {
-                                        out.push(a.clone());
+                    if let Ok(Ok((mentioned_ids, expanded_names))) =
+                        tokio::task::spawn_blocking(move || {
+                            let mentioned = mem_alias.resolve_mentioned_actors_by_alias(
+                                &scope_alias,
+                                &q_alias,
+                                &[],
+                                3,
+                            )?;
+                            let ids: Vec<String> =
+                                mentioned.into_iter().map(|(id, _)| id).collect();
+                            if ids.is_empty() {
+                                return Ok::<
+                                    (Vec<String>, Vec<String>),
+                                    crate::memory::store::MemoryError,
+                                >((Vec::new(), Vec::new()));
+                            }
+                            let map = mem_alias.load_actor_aliases(&scope_alias, &ids)?;
+                            let mut out = Vec::new();
+                            for aid in &ids {
+                                if let Some(aliases) = map.get(aid) {
+                                    for a in aliases {
+                                        if !out.iter().any(|x| x == a) {
+                                            out.push(a.clone());
+                                        }
                                     }
                                 }
                             }
-                        }
-                        Ok(out)
-                    })
-                    .await
+                            Ok((ids, out))
+                        })
+                        .await
                     {
+                        for mid in mentioned_ids {
+                            if !seed_actor_ids.contains(&mid) {
+                                seed_actor_ids.push(mid);
+                            }
+                        }
                         recall_query.speaker_names = expanded_names;
                     }
                 }
@@ -784,22 +827,52 @@ impl SandboxedToolExecutor {
                 } else {
                     None
                 };
+                let temporal_scope = match include_historical_explicit {
+                    Some(true) => crate::memory::store::TemporalScope::Historical,
+                    Some(false) => crate::memory::store::TemporalScope::Current,
+                    None => crate::memory::store::TemporalScope::parse(
+                        crate::decision::detect_temporal_scope(&query),
+                    ),
+                };
+                let fact_opts = crate::memory::store::FactRecallOptions {
+                    temporal_scope,
+                    after_ms,
+                    before_ms,
+                    include_historical,
+                    as_of_seq: None,
+                    reference_ts: ref_now,
+                    limit: limit.max(3),
+                };
                 let mem = Arc::clone(&self.memory);
                 let scope = ctx.active_scope.clone();
-                let res = tokio::task::spawn_blocking(move || {
-                    mem.recall_with_options(
+                let q_facts = query.clone();
+                let (res, facts_res) = tokio::task::spawn_blocking(move || {
+                    let recall_r = mem.recall_with_options(
                         &scope,
                         &recall_query,
                         &filter,
                         dense.as_ref(),
                         None,
                         limit,
-                    )
+                    )?;
+                    let facts_r = mem.recall_facts_with_options(
+                        &scope,
+                        &q_facts,
+                        &seed_actor_ids,
+                        dense.as_ref(),
+                        &fact_opts,
+                    )?;
+                    Ok::<_, crate::memory::store::MemoryError>((recall_r, facts_r))
                 })
                 .await
                 .map_err(|e| format!("join error: {e}"))?
                 .map_err(|e| e.to_string())?;
                 let mut lines = Vec::new();
+                if let Some(facts_block) =
+                    crate::memory::store::render_zone4_recalled_facts(&facts_res)
+                {
+                    lines.push(facts_block);
+                }
                 for w in res.wiki_chunks {
                     let (excerpt, _) = truncate_plain_chars(&w.excerpt, MAX_RECALL_LINE_CHARS);
                     lines.push(format!(

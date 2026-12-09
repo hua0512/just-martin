@@ -1,10 +1,19 @@
 mod events;
+mod facts;
 mod recall;
 mod tasks;
 #[cfg(test)]
 mod tests;
 mod wiki;
 
+pub use facts::{
+    EntityAliasInput, EpistemicBadge, FactAdminAction, FactAdminMutationResult, FactBatchSummary,
+    FactCardinality, FactOpInput, FactOpKind, FactRecallOptions, FactRecallResult, FactStatus,
+    MemoryFactRow, PendingFactEmbed, RecalledFact, TemporalScope, detect_queried_predicate,
+    format_epoch_ym, normalize_alias_key, normalize_predicate, parse_iso_to_epoch_ms,
+    render_zone4_recalled_facts, slugify_entity,
+};
+pub(in crate::memory) use facts::list_memory_facts_conn;
 pub use recall::{format_dense_recall_query, should_expand_context};
 pub use tasks::{TurnTraceRecord, TurnTraceRow};
 pub(in crate::memory) use tasks::{
@@ -191,6 +200,10 @@ pub struct RecallFilter {
     pub exclude_event_ids: Vec<String>,
     /// Opt-in mounted shared read-only knowledge packs (`data/knowledge/packs/<pack>/`).
     pub mounted_knowledge_packs: Vec<String>,
+    /// Optional inclusive lower bound on event timestamp (`events.ts >= after_ms`).
+    pub after_ms: Option<i64>,
+    /// Optional inclusive upper bound on event timestamp (`events.ts <= before_ms`).
+    pub before_ms: Option<i64>,
 }
 
 /// Dual-track recall query supporting primary frame terms, speaker names, conditional recent
@@ -259,6 +272,7 @@ pub struct ScopedMemoryStore {
     pub(super) lorebook_cache: Mutex<HashMap<String, Vec<super::v2_store::LorebookEntry>>>,
     jargon_matcher_cache: Mutex<JargonCacheMap>,
     jargon_gen: AtomicU64,
+    pub(super) fact_gen: AtomicU64,
     pub(super) wiki_dirty_notify: Arc<Notify>,
 }
 
@@ -806,14 +820,15 @@ fn prepare_legacy_tables_before_schema(conn: &mut Connection) -> Result<bool, Me
     if let Some(ddl) = mem_emb_sql
         && (!ddl.contains("'mcp_tool'")
             || !ddl.contains("'sticker'")
-            || !ddl.contains("'knowledge'"))
+            || !ddl.contains("'knowledge'")
+            || !ddl.contains("'fact'"))
     {
         let tx = conn.transaction()?;
         tx.execute_batch(
             "ALTER TABLE memory_embeddings RENAME TO _memory_embeddings_v1_legacy;
              CREATE TABLE memory_embeddings (
                scope             TEXT NOT NULL,
-               source_kind       TEXT NOT NULL CHECK (source_kind IN ('wiki', 'event', 'sticker', 'mcp_tool', 'knowledge')),
+               source_kind       TEXT NOT NULL CHECK (source_kind IN ('wiki', 'event', 'sticker', 'mcp_tool', 'knowledge', 'fact')),
                source_key        TEXT NOT NULL,
                source_sha256     TEXT NOT NULL,
                model_fingerprint TEXT NOT NULL,
@@ -1226,6 +1241,7 @@ impl ScopedMemoryStore {
             lorebook_cache: Mutex::new(HashMap::new()),
             jargon_matcher_cache: Mutex::new(HashMap::new()),
             jargon_gen: AtomicU64::new(0),
+            fact_gen: AtomicU64::new(0),
             wiki_dirty_notify: Arc::new(Notify::new()),
         };
         let _ = store.rebuild_legacy_wiki_chunks_if_needed();
@@ -1260,6 +1276,7 @@ impl ScopedMemoryStore {
             lorebook_cache: Mutex::new(HashMap::new()),
             jargon_matcher_cache: Mutex::new(HashMap::new()),
             jargon_gen: AtomicU64::new(0),
+            fact_gen: AtomicU64::new(0),
             wiki_dirty_notify: Arc::new(Notify::new()),
         };
         let _ = store.rebuild_legacy_wiki_chunks_if_needed();
