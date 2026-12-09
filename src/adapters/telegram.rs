@@ -1267,7 +1267,7 @@ impl AdapterSeam for TelegramAdapter {
                 })
                 .collect();
             let join_name = names.first().cloned().unwrap_or_else(|| actor_name.clone());
-            text = Some(format!("[新成员加入群聊: {}]", names.join(", ")));
+            text = Some(format!("[member joined: {}]", names.join(", ")));
             return Ok(InboundEvent {
                 event_id: msg_id,
                 seq: None,

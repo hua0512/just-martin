@@ -404,31 +404,31 @@ pub fn format_time_gap_divider(
         return None;
     }
     let label = if gap_secs < 3_600 {
-        format!("{}分钟", gap_secs / 60)
+        format!("{}m", gap_secs / 60)
     } else if gap_secs < 86_400 {
         let h = gap_secs / 3_600;
         let m = (gap_secs % 3_600) / 60;
         if m == 0 {
-            format!("{h}小时")
+            format!("{h}h")
         } else {
-            format!("{h}小时{m}分")
+            format!("{h}h{m}m")
         }
     } else {
         let d = gap_secs / 86_400;
         let h = (gap_secs % 86_400) / 3_600;
         if h == 0 {
-            format!("{d}天")
+            format!("{d}d")
         } else {
-            format!("{d}天{h}小时")
+            format!("{d}d{h}h")
         }
     };
-    Some(format!("<time_gap>距上一条消息已过 {label}</time_gap>"))
+    Some(format!("<time_gap>{label} since previous message</time_gap>"))
 }
 
 /// Renders a single message's structured XML tag for Zone 3 / replay prompts, isolating:
-/// - `<quote ...>` (replied-to / partial quote / `[原消息已撤回或不可用]`)
+/// - `<quote ...>` (replied-to / partial quote / `[original message recalled or unavailable]`)
 /// - `<forwarded ... trust="untrusted">` (Telegram `forward_origin` & QQ merged forwards)
-/// - Explicit media placeholders (`[图片]`, `[语音消息 ...]`, `[视频 ...]`, `[文件 ...]`, `[分享卡片 ...]`)
+/// - Explicit media placeholders (`[image]`, `[voice ...]`, `[video ...]`, `[file ...]`, `[link_card ...]`)
 ///
 /// For plain text messages without quote/forward/attachments, emits
 /// `<msg id="..."[ t="MM-DD HH:MM"] uid="..." tier="..." name="...">body</msg>`.
@@ -515,8 +515,10 @@ pub fn render_rich_msg_xml_with_ts(
     let mut inner_parts: Vec<String> = Vec::new();
     if let Some(rc) = reply_context {
         if rc.unavailable_or_recalled {
-            inner_parts
-                .push("<quote unavailable=\"true\">[原消息已撤回或不可用]</quote>".to_string());
+            inner_parts.push(
+                "<quote unavailable=\"true\">[original message recalled or unavailable]</quote>"
+                    .to_string(),
+            );
         } else {
             let mut q_attrs = String::new();
             if let Some(author) = rc.author_name.as_deref().filter(|s| !s.trim().is_empty()) {
@@ -558,7 +560,7 @@ pub fn render_rich_msg_xml_with_ts(
                 q_body_parts.push(q_media.join(" "));
             }
             let q_body = if q_body_parts.is_empty() {
-                "[无正文内容]".to_string()
+                "[no text]".to_string()
             } else {
                 q_body_parts.join(" ")
             };
@@ -601,7 +603,7 @@ pub fn render_rich_msg_xml_with_ts(
                     item_parts.push(tags.join(" "));
                 }
                 let content = if item_parts.is_empty() {
-                    "[空消息]".to_string()
+                    "[empty message]".to_string()
                 } else {
                     item_parts.join(" ")
                 };
@@ -614,7 +616,7 @@ pub fn render_rich_msg_xml_with_ts(
             ));
         } else if fc.origin_kind == "merged_forward" {
             inner_parts.push(format!(
-                "<forwarded from=\"{}\" trust=\"untrusted\"{auto_attr} truncated=\"true\">[合并转发内容未展开]</forwarded>",
+                "<forwarded from=\"{}\" trust=\"untrusted\"{auto_attr} truncated=\"true\">[merged forward not expanded]</forwarded>",
                 escape_xml_text(&origin)
             ));
         } else {
@@ -626,7 +628,7 @@ pub fn render_rich_msg_xml_with_ts(
                 fwd_body_parts.push(body_text.to_string());
             }
             let fwd_body = if fwd_body_parts.is_empty() {
-                "[空转发消息]".to_string()
+                "[empty forwarded message]".to_string()
             } else {
                 fwd_body_parts.join(" ")
             };
@@ -807,7 +809,9 @@ pub fn render_rich_msg_compact_with_ts(
     let mut out = header;
     if let Some(rc) = reply_context {
         if rc.unavailable_or_recalled {
-            out.push_str("\n  <quote unavailable=\"true\">[原消息已撤回或不可用]</quote>");
+            out.push_str(
+                "\n  <quote unavailable=\"true\">[original message recalled or unavailable]</quote>",
+            );
         } else {
             let mut q_attrs = String::new();
             if let Some(author) = rc.author_name.as_deref().filter(|s| !s.trim().is_empty()) {
@@ -849,7 +853,7 @@ pub fn render_rich_msg_compact_with_ts(
                 q_body_parts.push(q_media.join(" "));
             }
             let q_body = if q_body_parts.is_empty() {
-                "[无正文内容]".to_string()
+                "[no text]".to_string()
             } else {
                 q_body_parts.join(" ")
             };
@@ -895,7 +899,7 @@ pub fn render_rich_msg_compact_with_ts(
                     item_parts.push(tags.join(" "));
                 }
                 let content = if item_parts.is_empty() {
-                    "[空消息]".to_string()
+                    "[empty message]".to_string()
                 } else {
                     item_parts.join(" ")
                 };
@@ -911,7 +915,7 @@ pub fn render_rich_msg_compact_with_ts(
             out.push_str("\n  </forwarded>");
         } else if fc.origin_kind == "merged_forward" {
             out.push_str(&format!(
-                "\n  <forwarded from=\"{}\" trust=\"untrusted\"{auto_attr} truncated=\"true\">[合并转发内容未展开]</forwarded>",
+                "\n  <forwarded from=\"{}\" trust=\"untrusted\"{auto_attr} truncated=\"true\">[merged forward not expanded]</forwarded>",
                 escape_xml_text(&origin)
             ));
         } else {
@@ -923,7 +927,7 @@ pub fn render_rich_msg_compact_with_ts(
                 fwd_body_parts.push(body_text.to_string());
             }
             let fwd_body = if fwd_body_parts.is_empty() {
-                "[空转发消息]".to_string()
+                "[empty forwarded message]".to_string()
             } else {
                 fwd_body_parts.join(" ")
             };
@@ -975,9 +979,9 @@ pub fn render_event_plain_summary(
     let mut parts = Vec::new();
     if let Some(rc) = reply_context {
         if rc.unavailable_or_recalled {
-            parts.push("[引用: 原消息已撤回或不可用]".to_string());
+            parts.push("[quote: original message recalled or unavailable]".to_string());
         } else {
-            let who = rc.author_name.as_deref().unwrap_or("某人");
+            let who = rc.author_name.as_deref().unwrap_or("someone");
             let body = rc
                 .quote_text
                 .as_deref()
@@ -991,7 +995,7 @@ pub fn render_event_plain_summary(
                         .join(" ")
                 });
             if !body.is_empty() {
-                parts.push(format!("[引用 {who}: {body}]"));
+                parts.push(format!("[quote {who}: {body}]"));
             }
         }
     }
@@ -1020,9 +1024,9 @@ pub fn render_event_plain_summary(
                     format!("{who}: {body}")
                 })
                 .collect();
-            parts.push(format!("[转发自 {origin}] {}", preview.join(" | ")));
+            parts.push(format!("[forwarded from {origin}] {}", preview.join(" | ")));
         } else if fc.origin_kind == "merged_forward" {
-            parts.push(format!("[转发自 {origin}（未展开）]"));
+            parts.push(format!("[forwarded from {origin} (not expanded)]"));
         } else {
             let mut fwd_parts = Vec::new();
             if !attachments.is_empty() {
@@ -1037,7 +1041,7 @@ pub fn render_event_plain_summary(
             if let Some(t) = text.map(str::trim).filter(|s| !s.is_empty()) {
                 fwd_parts.push(t.to_string());
             }
-            parts.push(format!("[转发自 {origin}] {}", fwd_parts.join(" ")));
+            parts.push(format!("[forwarded from {origin}] {}", fwd_parts.join(" ")));
         }
     }
     if !is_single_forward {

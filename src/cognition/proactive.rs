@@ -203,7 +203,7 @@ impl SocialEngine {
             false,
         );
         tail_parts.push(format!(
-            "<proactive_trigger reason=\"idle_checkin\" idle_hours=\"{idle_hours}\">群/对话已安静约 {idle_hours} 小时。如需自然搭话，请结合上方最近话题发一句非常简短、不打扰、不客服腔的轻声跟进；如无必要可留空。</proactive_trigger>"
+            "<proactive_trigger reason=\"idle_checkin\" idle_hours=\"{idle_hours}\">Chat has been quiet for ~{idle_hours}h. If natural, send one very brief, unobtrusive follow-up tied to recent context (never robotic or customer-service tone); otherwise leave empty.</proactive_trigger>"
         ));
         let prompt = FourZonePrompt {
             static_prefix: zone1_prefix,

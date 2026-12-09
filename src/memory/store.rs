@@ -8504,7 +8504,7 @@ mod tests {
         assert_eq!(turns.len(), 1);
         let z3 = &turns[0].content;
         assert!(
-            z3.contains("[图片]"),
+            z3.contains("[image]"),
             "pure image must appear in Zone 3: {z3}"
         );
         assert!(
@@ -8512,7 +8512,7 @@ mod tests {
             "quote tag must appear in Zone 3: {z3}"
         );
         assert!(
-            z3.contains("[语音转文字 8s: 帮我查一下东京机票]"),
+            z3.contains("[voice_transcript 8s: 帮我查一下东京机票]"),
             "voice transcript placeholder must appear in Zone 3: {z3}"
         );
         assert!(
@@ -9817,7 +9817,7 @@ mod tests {
         assert!(
             turns_after[2]
                 .content
-                .contains("<time_gap>距上一条消息已过 2小时20分</time_gap>")
+                .contains("<time_gap>2h20m since previous message</time_gap>")
         );
         assert!(turns_after[2].content.contains(&format!(
             "[02:30|#{seq3}|UNKNOWN|↳legacy-pre-db-id|@999 路人] 睡不着"

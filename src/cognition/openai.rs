@@ -522,13 +522,13 @@ impl LlmSeam for MockFastLlm {
                 "exact_anchors": ["v1.54.1", "https://tokio.rs"]
             })
             .to_string()
-        } else if input.prompt.transient_tail.contains("[慢脑核实结论]") {
+        } else if input.prompt.transient_tail.contains("[worker_conclusion]") {
             let anchors = input
                 .prompt
                 .transient_tail
                 .lines()
-                .find(|l| l.starts_with("[必须原字保留的精确锚点]:"))
-                .map(|l| l.trim_start_matches("[必须原字保留的精确锚点]:").trim())
+                .find(|l| l.starts_with("[exact_anchors]:"))
+                .map(|l| l.trim_start_matches("[exact_anchors]:").trim())
                 .unwrap_or("");
             if anchors.is_empty() {
                 "刚帮你查了一圈，结论已经核实好了。".to_string()
@@ -539,7 +539,7 @@ impl LlmSeam for MockFastLlm {
             "抱抱，这种事确实很难受，我在呢，想聊或者想静静都可以。".to_string()
         } else if last_user.contains("记住") || last_user.contains("过敏") {
             "记下了，放心吧不会忘的。".to_string()
-        } else if input.prompt.transient_tail.contains("[按需召回]") {
+        } else if input.prompt.transient_tail.contains("[recalled_memory]") {
             "刚翻了下印象，之前好像提过这事儿，你要我再细看下吗？".to_string()
         } else {
             "哈哈确实，我也刚刷到这事。".to_string()

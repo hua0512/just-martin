@@ -1258,7 +1258,7 @@ impl AdapterSeam for DiscordAdapter {
                     actor_name: actor_name.clone(),
                     trust_tier: self.cfg.default_group_member_tier,
                     kind: InboundEventKind::MemberJoin,
-                    text: Some(format!("[新成员 {actor_name} 加入服务器]")),
+                    text: Some(format!("[member joined: {actor_name}]")),
                     reply_to_event_id: None,
                     target_event_id: None,
                     mentions_bot: false,

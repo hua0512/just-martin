@@ -419,6 +419,7 @@ impl SocialEngine {
                     .or_else(|| processed.as_ref().map(|p| p.phash.to_hex()));
 
                 let mut summary_opt: Option<String> = None;
+                let mut item_is_complex = is_complex_detail;
                 if caption_enabled {
                     let media_part = processed
                         .as_ref()
@@ -443,12 +444,12 @@ impl SocialEngine {
                     {
                         let prompt = FourZonePrompt {
                             static_prefix: format!(
-                                "你是图片极简摘要器。仅根据画面可见内容，用一行简洁中文概括图片主体、动作/情绪及关键文字(OCR)，严禁编造，严禁输出标签/解释/客套话，严格控制在{max_chars}字以内。"
+                                "You are a concise visual captioner. Describe only what is visibly in the image (subject, action/mood, and key visible text/OCR) in one short line, using the same language as any visible text (or concise English if none). Prefix with [DENSE] ONLY if the image contains dense detail requiring full-resolution inspection (code, error logs, stack traces, charts, tables, documents, receipts, or dense UI screenshots); otherwise omit the prefix. Never fabricate, explain, or wrap in quotes. Keep the description within {max_chars} characters."
                             ),
                             low_freq_memory_block: String::new(),
                             transcript_turns: vec![ChatTurn {
                                 role: "user".to_string(),
-                                content: "请用一句话概括这张图片。".to_string(),
+                                content: "Summarize this image in one short line.".to_string(),
                             }],
                             transient_tail: String::new(),
                         };
@@ -474,7 +475,12 @@ impl SocialEngine {
                         .await;
                         match res {
                             Ok(Ok(out)) => {
-                                summary_opt = sanitize_short_media_caption(&out.text, max_chars);
+                                if let Some((summary, vlm_dense)) =
+                                    parse_short_media_caption(&out.text, max_chars)
+                                {
+                                    summary_opt = Some(summary);
+                                    item_is_complex = item_is_complex || vlm_dense;
+                                }
                             }
                             Ok(Err(e)) => {
                                 tracing::debug!(
@@ -499,7 +505,7 @@ impl SocialEngine {
                 let final_summary = summary_opt.or_else(|| {
                     fallback_reply_hint
                         .as_deref()
-                        .map(|h| format!("已查阅图片（相关回复：{h}）"))
+                        .map(|h| format!("viewed image (context: {h})"))
                 });
                 let Some(summary_text) = final_summary else {
                     continue;
@@ -517,7 +523,7 @@ impl SocialEngine {
                         phash_opt.as_deref(),
                         &item.mime_type,
                         &summary_text,
-                        is_complex_detail,
+                        item_is_complex,
                         thumb_bytes.as_deref(),
                         ts_now,
                     );
@@ -588,7 +594,7 @@ impl SocialEngine {
             {
                 let q_text = rc.quote_text.as_deref().or(rc.snippet.as_deref());
                 if let Some(qt) = q_text.filter(|s| !s.trim().is_empty()) {
-                    let who = rc.author_name.as_deref().unwrap_or("某人");
+                    let who = rc.author_name.as_deref().unwrap_or("someone");
                     slow_goal_parts.push(format!(
                         "<quote from=\"{}\">{}</quote>",
                         escape_xml_text(who),
@@ -619,7 +625,7 @@ impl SocialEngine {
                             let fname = a.file_name.as_deref().unwrap_or("attachment");
                             let ref_eid = cache_target_eid.as_deref().unwrap_or(&ev.event_id);
                             slow_goal_parts.push(format!(
-                                "[附件可按需调用 read_attachment 阅读: event_id={} name={}]",
+                                "[attachment available via read_attachment: event_id={} name={}]",
                                 ref_eid,
                                 compact_snippet(fname, 80)
                             ));
@@ -695,7 +701,7 @@ impl SocialEngine {
                             if a.kind == AttachmentKind::File {
                                 let fname = a.file_name.as_deref().unwrap_or("attachment");
                                 slow_goal_parts.push(format!(
-                                    "[附件可按需调用 read_attachment 阅读: event_id={} name={}]",
+                                    "[attachment available via read_attachment: event_id={} name={}]",
                                     ev.event_id,
                                     compact_snippet(fname, 80)
                                 ));
@@ -744,7 +750,7 @@ impl SocialEngine {
                 if matches!(a.kind, AttachmentKind::Voice | AttachmentKind::Audio)
                     && let Some(tx) = a.summary.as_deref().filter(|s| !s.trim().is_empty())
                 {
-                    slow_goal_parts.push(format!("[语音转文字]: {tx}"));
+                    slow_goal_parts.push(format!("[voice_transcript]: {tx}"));
                 }
                 if a.kind == AttachmentKind::Link {
                     slow_goal_parts.push(a.render_placeholder());
@@ -764,7 +770,7 @@ impl SocialEngine {
                 if a.kind == AttachmentKind::File {
                     let fname = a.file_name.as_deref().unwrap_or("attachment");
                     slow_goal_parts.push(format!(
-                        "[附件可按需调用 read_attachment 阅读: event_id={} name={}]",
+                        "[attachment available via read_attachment: event_id={} name={}]",
                         ev.event_id,
                         compact_snippet(fname, 80)
                     ));

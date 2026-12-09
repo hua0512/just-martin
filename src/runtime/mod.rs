@@ -1733,6 +1733,17 @@ mod tests {
                     entropy: 0.2,
                 },
             );
+            if chosen == "DELEGATE_TASK" {
+                answers.insert(
+                    "needs_deep_reasoning".into(),
+                    DecisionAnswer::Predicate {
+                        status: AnswerStatus::Ok,
+                        raw_probability: 0.95,
+                        calibrated_probability: 0.95,
+                        unassigned_mass: Some(0.0),
+                    },
+                );
+            }
             Ok(DecisionEvalOutput {
                 answers,
                 latency_ms: 1,

@@ -3607,7 +3607,7 @@ mod tests {
             .expect("quoted multimsg hydrated");
         let snippet = rc.snippet.as_deref().expect("expanded forward snippet");
         assert!(
-            snippet.contains("[合并转发(3条)]")
+            snippet.contains("[merged_forward(3 items)]")
                 && snippet.contains("这是小红书解析出来的完整多段内容"),
             "unexpected quoted snippet: {snippet}"
         );

@@ -175,13 +175,13 @@ pub fn coarse_15m_timestamp_in_tz(utc_ms: i64, tz_spec: &str) -> Option<String> 
     let local_min = (z.minute().max(0) / 15) * 15;
     let utc_min = (u.minute().max(0) / 15) * 15;
     let weekday = match z.weekday() {
-        jiff::civil::Weekday::Sunday => "周日",
-        jiff::civil::Weekday::Monday => "周一",
-        jiff::civil::Weekday::Tuesday => "周二",
-        jiff::civil::Weekday::Wednesday => "周三",
-        jiff::civil::Weekday::Thursday => "周四",
-        jiff::civil::Weekday::Friday => "周五",
-        jiff::civil::Weekday::Saturday => "周六",
+        jiff::civil::Weekday::Sunday => "Sun",
+        jiff::civil::Weekday::Monday => "Mon",
+        jiff::civil::Weekday::Tuesday => "Tue",
+        jiff::civil::Weekday::Wednesday => "Wed",
+        jiff::civil::Weekday::Thursday => "Thu",
+        jiff::civil::Weekday::Friday => "Fri",
+        jiff::civil::Weekday::Saturday => "Sat",
     };
     Some(format!(
         "{:04}-{:02}-{:02} {:02}:{:02} {} {} (UTC {:02}:{:02})",

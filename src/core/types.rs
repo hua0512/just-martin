@@ -113,10 +113,10 @@ impl AttachmentRef {
                     .map(str::trim)
                     .filter(|s| !s.is_empty());
                 match (name, summary) {
-                    (Some(n), Some(s)) => format!("[图片({n}): {s}]"),
-                    (None, Some(s)) => format!("[图片: {s}]"),
-                    (Some(n), None) => format!("[图片: {n}]"),
-                    (None, None) => "[图片]".to_string(),
+                    (Some(n), Some(s)) => format!("[image({n}): {s}]"),
+                    (None, Some(s)) => format!("[image: {s}]"),
+                    (Some(n), None) => format!("[image: {n}]"),
+                    (None, None) => "[image]".to_string(),
                 }
             }
             AttachmentKind::Sticker => {
@@ -127,10 +127,10 @@ impl AttachmentRef {
                     .map(str::trim)
                     .filter(|s| !s.is_empty());
                 match (self.is_animated, label) {
-                    (true, Some(l)) => format!("[动态表情: {l}]"),
-                    (true, None) => "[动态表情]".to_string(),
-                    (false, Some(l)) => format!("[表情: {l}]"),
-                    (false, None) => "[表情]".to_string(),
+                    (true, Some(l)) => format!("[animated_sticker: {l}]"),
+                    (true, None) => "[animated_sticker]".to_string(),
+                    (false, Some(l)) => format!("[sticker: {l}]"),
+                    (false, None) => "[sticker]".to_string(),
                 }
             }
             AttachmentKind::Voice => match self
@@ -139,8 +139,8 @@ impl AttachmentRef {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
-                Some(tx) => format!("[语音转文字{dur}: {tx}]"),
-                None => format!("[语音消息{dur}，未开启语音转文字]"),
+                Some(tx) => format!("[voice_transcript{dur}: {tx}]"),
+                None => format!("[voice{dur}, transcription disabled]"),
             },
             AttachmentKind::Audio => {
                 let name = self
@@ -155,9 +155,9 @@ impl AttachmentRef {
                         .filter(|s| !s.is_empty()),
                     name,
                 ) {
-                    (Some(tx), _) => format!("[音频转文字{dur}: {tx}]"),
-                    (None, Some(n)) => format!("[音频: {n}{dur}{size}]"),
-                    (None, None) => format!("[音频{dur}{size}]"),
+                    (Some(tx), _) => format!("[audio_transcript{dur}: {tx}]"),
+                    (None, Some(n)) => format!("[audio: {n}{dur}{size}]"),
+                    (None, None) => format!("[audio{dur}{size}]"),
                 }
             }
             AttachmentKind::Video => {
@@ -166,9 +166,9 @@ impl AttachmentRef {
                     !t.is_empty() && t != "[inline_data_uri_redacted]"
                 });
                 let suffix = if has_thumb {
-                    "，仅可见封面缩略图"
+                    ", cover thumbnail only"
                 } else {
-                    "，暂无法播放视频"
+                    ", playback unavailable"
                 };
                 match self
                     .file_name
@@ -176,8 +176,8 @@ impl AttachmentRef {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                 {
-                    Some(n) => format!("[视频: {n}{dur}{size}{suffix}]"),
-                    None => format!("[视频{dur}{size}{suffix}]"),
+                    Some(n) => format!("[video: {n}{dur}{size}{suffix}]"),
+                    None => format!("[video{dur}{size}{suffix}]"),
                 }
             }
             AttachmentKind::Animation => {
@@ -187,16 +187,16 @@ impl AttachmentRef {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                 {
-                    format!("[动图/GIF{dur}: {s}]")
+                    format!("[gif{dur}: {s}]")
                 } else {
                     let has_thumb = self.thumbnail_url.as_deref().is_some_and(|u| {
                         let t = u.trim();
                         !t.is_empty() && t != "[inline_data_uri_redacted]"
                     });
                     if has_thumb {
-                        format!("[动图/GIF{dur}，仅可见封面缩略图]")
+                        format!("[gif{dur}, cover thumbnail only]")
                     } else {
-                        format!("[动图/GIF{dur}]")
+                        format!("[gif{dur}]")
                     }
                 }
             }
@@ -206,8 +206,8 @@ impl AttachmentRef {
                     .as_deref()
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
-                    .unwrap_or("未命名文件");
-                format!("[文件: {name}{size}]")
+                    .unwrap_or("untitled");
+                format!("[file: {name}{size}]")
             }
             AttachmentKind::Link => {
                 let title = self
@@ -216,15 +216,15 @@ impl AttachmentRef {
                     .or(self.caption.as_deref())
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
-                    .unwrap_or("分享卡片");
+                    .unwrap_or("shared link");
                 match self
                     .url
                     .as_deref()
                     .map(str::trim)
                     .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
                 {
-                    Some(u) => format!("[分享卡片: {title} ({u})]"),
-                    None => format!("[分享卡片: {title}]"),
+                    Some(u) => format!("[link_card: {title} ({u})]"),
+                    None => format!("[link_card: {title}]"),
                 }
             }
         }
@@ -316,7 +316,7 @@ impl ForwardContext {
             && att
                 .summary
                 .as_deref()
-                .is_some_and(|s| s.starts_with("聊天记录预览:"))
+                .is_some_and(|s| s.starts_with("chat_preview:") || s.starts_with("聊天记录预览:"))
     }
 
     /// Summarizes expanded merged-forward items into a bounded single-line snippet and collects
@@ -360,7 +360,7 @@ impl ForwardContext {
         }
         let snippet = if !text_lines.is_empty() {
             let mut body = format!(
-                "[合并转发({}条)] {}",
+                "[merged_forward({} items)] {}",
                 self.items.len(),
                 text_lines.join(" | ")
             );

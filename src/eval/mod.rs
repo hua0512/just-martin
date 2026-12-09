@@ -853,13 +853,13 @@ impl LlmSeam for EvalScriptedLlm {
                 self.vision_saw_unsafe_url.store(true, Ordering::SeqCst);
             }
             "看到你发的报错图了，最后一行看着像是端口冲突。".to_string()
-        } else if input.prompt.transient_tail.contains("[慢脑核实结论]") {
+        } else if input.prompt.transient_tail.contains("[worker_conclusion]") {
             let anchors = input
                 .prompt
                 .transient_tail
                 .lines()
-                .find(|l| l.starts_with("[必须原字保留的精确锚点]:"))
-                .map(|l| l.trim_start_matches("[必须原字保留的精确锚点]:").trim())
+                .find(|l| l.starts_with("[exact_anchors]:"))
+                .map(|l| l.trim_start_matches("[exact_anchors]:").trim())
                 .unwrap_or("");
             format!("刚查好了，核心版本和链接是 {anchors}，照着升级就行。")
         } else {
@@ -975,7 +975,7 @@ pub async fn run_drift_and_cache_eval()
         fn capabilities(&self) -> &DecisionCapabilities {
             static CAPS: DecisionCapabilities = DecisionCapabilities {
                 supports_native_batch: true,
-                max_batch_questions: 8,
+                max_batch_questions: 16,
                 supports_vision: false,
                 supports_structured_input: true,
                 locality: Locality::InProcess,
