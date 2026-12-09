@@ -94,10 +94,21 @@ impl Default for RuntimeConfig {
     }
 }
 
+struct ActiveSlowRun {
+    task_id: String,
+    scope_key: String,
+    requester_id: String,
+    handle: martin_agent::RunHandle,
+    cancel: CancellationToken,
+    tracked_source_ids: Arc<Mutex<Vec<String>>>,
+    registered_keys: Mutex<Vec<(String, String)>>,
+}
+
 struct ActiveSlowEntry {
     requester_id: String,
     requester_tier: TrustTier,
     cancel: CancellationToken,
+    run: Arc<ActiveSlowRun>,
 }
 
 type ActiveSlowMap = Arc<Mutex<HashMap<(String, String), ActiveSlowEntry>>>;
@@ -137,13 +148,19 @@ impl Drop for InFlightScopeGuard {
 /// and delayed follow-up sticker delivery) so a Recall during delivery/delay always cancels!
 struct SlowCancelMapGuard {
     map: ActiveSlowMap,
-    keys: Vec<(String, String)>,
+    run: Arc<ActiveSlowRun>,
 }
 
 impl Drop for SlowCancelMapGuard {
     fn drop(&mut self) {
+        let keys = self
+            .run
+            .registered_keys
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         let mut guard = self.map.lock().unwrap_or_else(|e| e.into_inner());
-        for key in &self.keys {
+        for key in &keys {
             guard.remove(key);
         }
     }
@@ -300,6 +317,106 @@ impl RuntimeHandle {
         });
     }
 
+    /// Attempts to steer a currently running detached `SlowWorker` in `ev.scope` started by the
+    /// same `>= Member` speaker (`ev.actor_id`). Returns `true` if steered (and atomically binds
+    /// `ev.event_id` into `active_slow_cancels` + SQLite `events` + `worker_task_sources` so
+    /// recalling either original OR steered message cancels & redacts cleanly!).
+    pub fn try_steer_active_slow(&self, ev: &InboundEvent) -> bool {
+        if ev.kind != InboundEventKind::Message || ev.is_automatic_forward() {
+            return false;
+        }
+        let Some(raw_text) = ev.text.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+            return false;
+        };
+        if crate::cognition::slash::parse_slash_command(raw_text).is_some() {
+            return false;
+        }
+        let eff_tier = self.resolve_effective_tier(ev);
+        if eff_tier < TrustTier::Member {
+            return false;
+        }
+
+        let scope_key = ev.scope.to_key();
+        let matched_run = {
+            let mut map = self
+                .active_slow_cancels
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let found = map
+                .values()
+                .find(|entry| {
+                    entry.run.scope_key == scope_key
+                        && entry.run.requester_id == ev.actor_id
+                        && !entry.run.cancel.is_cancelled()
+                })
+                .map(|entry| Arc::clone(&entry.run));
+            if let Some(ref run) = found {
+                let steer_key = (scope_key.clone(), ev.event_id.clone());
+                map.insert(
+                    steer_key.clone(),
+                    ActiveSlowEntry {
+                        requester_id: ev.actor_id.clone(),
+                        requester_tier: eff_tier,
+                        cancel: run.cancel.clone(),
+                        run: Arc::clone(run),
+                    },
+                );
+                {
+                    let mut ids = run
+                        .tracked_source_ids
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if !ids.iter().any(|id| id == &ev.event_id) {
+                        ids.push(ev.event_id.clone());
+                    }
+                }
+                {
+                    let mut keys = run
+                        .registered_keys
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if !keys.iter().any(|k| k == &steer_key) {
+                        keys.push(steer_key);
+                    }
+                }
+            }
+            found
+        };
+
+        let Some(run) = matched_run else {
+            return false;
+        };
+
+        // Enqueue duplex steering message into `martin_agent::RunHandle` (picked up before the next
+        // LLM step inside `AgentLoopRunner`).
+        let steer_msg = format!(
+            "<live_followup_steering actor=\"{}\">\n{}\n</live_followup_steering>",
+            crate::harness::firewall::escape_xml_text(&ev.actor_id),
+            crate::harness::firewall::escape_xml_text(raw_text)
+        );
+        run.handle.steer(martin_ai::ModelMessage::user_text(steer_msg));
+
+        // Persist the steering inbound message AND bind `ev.event_id` to `worker_task_sources` off
+        // the async worker so recalling either the original or steering message redacts cleanly.
+        let mem = Arc::clone(&self.memory);
+        let mut norm_ev = ev.clone();
+        norm_ev.trust_tier = eff_tier;
+        if norm_ev.ts <= 0 {
+            norm_ev.ts = now_ms();
+        }
+        let task_id = run.task_id.clone();
+        let ev_id = norm_ev.event_id.clone();
+        tokio::task::spawn_blocking(move || {
+            if let Err(e) = mem.append_inbound_event(&norm_ev, 0.5) {
+                tracing::debug!(error = %e, event_id = %ev_id, "failed to persist steered inbound event");
+            }
+            if let Err(e) = mem.append_worker_task_source_event(&task_id, &ev_id) {
+                tracing::debug!(error = %e, task_id = %task_id, event_id = %ev_id, "failed to bind steered event to worker_task_sources");
+            }
+        });
+        true
+    }
+
     pub fn ingest(&self, ev: InboundEvent) {
         if ev.kind == InboundEventKind::Recall
             && let Some(target_id) = ev.target_event_id.as_deref()
@@ -312,6 +429,8 @@ impl RuntimeHandle {
                 &ev.actor_id,
                 eff_tier,
             );
+        } else if self.try_steer_active_slow(&ev) {
+            return;
         }
         self.scheduler.ingest(ev);
     }
@@ -343,6 +462,7 @@ pub struct AgentRuntime {
     scheduler: ChannelScheduler,
     rx: mpsc::UnboundedReceiver<ScheduledFrame>,
     active_slow_cancels: ActiveSlowMap,
+    live_allow_scopes: Arc<std::sync::RwLock<Option<HashSet<String>>>>,
     cfg: RuntimeConfig,
 }
 
@@ -355,6 +475,7 @@ impl AgentRuntime {
         engine.attach_adapter(Arc::clone(&adapter));
         let (scheduler, rx) = ChannelScheduler::new(cfg.debounce.clone(), engine.firewall.clone());
         let active_slow_cancels: ActiveSlowMap = Arc::new(Mutex::new(HashMap::new()));
+        let live_allow_scopes = Arc::new(std::sync::RwLock::new(cfg.live_allow_scopes.clone()));
         let handle = RuntimeHandle {
             scheduler: scheduler.clone(),
             firewall: engine.firewall.clone(),
@@ -368,9 +489,15 @@ impl AgentRuntime {
             scheduler,
             rx,
             active_slow_cancels,
+            live_allow_scopes,
             cfg,
         };
         (runtime, handle)
+    }
+
+    /// Returns a hot-reloadable handle to the live-speaking scope allowlist.
+    pub fn live_allow_scopes_handle(&self) -> Arc<std::sync::RwLock<Option<HashSet<String>>>> {
+        Arc::clone(&self.live_allow_scopes)
     }
 
     /// Runs the event dispatch loop alongside optional background reminder and Dreaming daemons,
@@ -384,7 +511,7 @@ impl AgentRuntime {
             let adapter = Arc::clone(&self.adapter);
             let cancel = shutdown.clone();
             let retries = self.cfg.send_max_retries;
-            let live_allow = self.cfg.live_allow_scopes.clone();
+            let live_allow = Arc::clone(&self.live_allow_scopes);
             tokio::spawn(async move {
                 let mut ticker = tokio::time::interval(period);
                 ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -392,7 +519,11 @@ impl AgentRuntime {
                     tokio::select! {
                         _ = cancel.cancelled() => break,
                         _ = ticker.tick() => {
-                            if let Err(e) = dispatch_due_reminders(&engine, &adapter, retries, live_allow.as_ref(), &cancel).await {
+                            let allow_snap = live_allow
+                                .read()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .clone();
+                            if let Err(e) = dispatch_due_reminders(&engine, &adapter, retries, allow_snap.as_ref(), &cancel).await {
                                 tracing::warn!(error = %e, "reminder poll tick failed");
                             }
                         }
@@ -417,7 +548,7 @@ impl AgentRuntime {
                                 Arc::clone(&engine.memory),
                                 Arc::clone(&engine.llm),
                             )
-                            .with_persona(Some(Arc::clone(&engine.persona)))
+                            .with_persona(Some(engine.persona_snapshot()))
                             .with_telemetry(engine.telemetry());
                             match runner.run_once(None, cancel.clone()).await {
                                 Ok(out) => {
@@ -494,7 +625,7 @@ impl AgentRuntime {
                 let adapter = Arc::clone(&self.adapter);
                 let cancel = shutdown.clone();
                 let retries = self.cfg.send_max_retries;
-                let live_allow = self.cfg.live_allow_scopes.clone();
+                let live_allow = Arc::clone(&self.live_allow_scopes);
                 let proactive_cfg = self.cfg.proactive.clone();
                 let in_flight = Arc::clone(&in_flight_scopes);
                 tokio::spawn(async move {
@@ -505,12 +636,16 @@ impl AgentRuntime {
                         tokio::select! {
                             _ = cancel.cancelled() => break,
                             _ = ticker.tick() => {
+                                let allow_snap = live_allow
+                                    .read()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .clone();
                                 if let Err(e) = dispatch_proactive_checkins(
                                     &engine,
                                     &adapter,
                                     &proactive_cfg,
                                     retries,
-                                    live_allow.as_ref(),
+                                    allow_snap.as_ref(),
                                     &in_flight,
                                     &cancel,
                                 )
@@ -545,8 +680,9 @@ impl AgentRuntime {
             let in_flight_ref = Arc::clone(&in_flight_scopes);
             let defer_slow = self.cfg.defer_slow_worker;
             let scope_allowed_live = self
-                .cfg
                 .live_allow_scopes
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
                 .as_ref()
                 .is_none_or(|allow| allow.contains(&scheduled.frame.scope.to_key()));
             let shadow = self.cfg.shadow || !scope_allowed_live;
@@ -761,7 +897,7 @@ impl AgentRuntime {
                 // Slow-brain work has its own global limit and must not hold a fast-path slot.
                 drop(frame_permit);
 
-                if let Some(pending) = outcome.pending_slow_task {
+                if let Some(mut pending) = outcome.pending_slow_task {
                     let scope_key = pending.scope.to_key();
                     let trigger_id = pending.primary_event_id.clone();
                     let channel_id = pending.channel_id.clone();
@@ -785,6 +921,18 @@ impl AgentRuntime {
                         .iter()
                         .map(|eid| (scope_key.clone(), eid.clone()))
                         .collect();
+                    let slow_controller = martin_agent::RunController::new(slow_cancel.clone());
+                    let tracked_source_ids = Arc::new(Mutex::new(source_ids.clone()));
+                    pending.live_source_event_ids = Some(Arc::clone(&tracked_source_ids));
+                    let active_run = Arc::new(ActiveSlowRun {
+                        task_id: pending.task_input.task_id.clone(),
+                        scope_key: scope_key.clone(),
+                        requester_id: pending.primary_actor_id.clone(),
+                        handle: slow_controller.handle(),
+                        cancel: slow_cancel.clone(),
+                        tracked_source_ids,
+                        registered_keys: Mutex::new(slow_keys),
+                    });
                     {
                         let mut guard = slow_map.lock().unwrap_or_else(|e| e.into_inner());
                         for (eid, author_id) in &source_authors {
@@ -794,14 +942,16 @@ impl AgentRuntime {
                                     requester_id: author_id.clone(),
                                     requester_tier: pending.primary_tier,
                                     cancel: slow_cancel.clone(),
+                                    run: Arc::clone(&active_run),
                                 },
                             );
                         }
                     }
-                    // Keep `slow_keys` active across worker execution AND delivery/follow-up delays!
+                    // Keep all initial + dynamically steered keys active across worker execution
+                    // AND delivery/follow-up delays!
                     let _slow_cancel_guard = SlowCancelMapGuard {
                         map: Arc::clone(&slow_map),
-                        keys: slow_keys,
+                        run: Arc::clone(&active_run),
                     };
 
                     let was_frame_cancelled = scheduled.cancel.is_cancelled();
@@ -814,7 +964,11 @@ impl AgentRuntime {
                     } else {
                         let mem_chk = Arc::clone(&engine.memory);
                         let sc = pending.scope.clone();
-                        let ids = source_ids.clone();
+                        let ids = active_run
+                            .tracked_source_ids
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .clone();
                         tokio::task::spawn_blocking(move || {
                             for eid in &ids {
                                 if mem_chk.is_event_recalled(&sc, eid)? {
@@ -839,19 +993,30 @@ impl AgentRuntime {
                         .set_typing(&channel_id, Duration::from_secs(5))
                         .await;
                     let slow_res = engine
-                        .execute_pending_slow_task(pending, slow_cancel.clone())
+                        .execute_pending_slow_task_with_controller(pending, slow_controller)
                         .await;
 
                     match slow_res {
-                        Ok(slow_out) => {
+                        Ok(mut slow_out) => {
+                            let all_source_ids = active_run
+                                .tracked_source_ids
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .clone();
+                            if let Some(ref mut plan) = slow_out.persistence_plan {
+                                for sid in &all_source_ids {
+                                    if !plan.source_event_ids.iter().any(|x| x == sid) {
+                                        plan.source_event_ids.push(sid.clone());
+                                    }
+                                }
+                            }
                             if !slow_cancel.is_cancelled()
                                 && let Some(mut action) = slow_out.outbound
                             {
-                                // Unconditional final recall check across ALL contributing burst events
-                                // prior to sending (covers pure-sticker -> Reaction fallbacks where
-                                // `persistence_plan` is `None`).
+                                // Unconditional final recall check across ALL contributing burst
+                                // AND dynamically steered events prior to sending!
                                 let recalled_now = engine
-                                    .has_any_recalled_event(&slow_scope, &source_ids)
+                                    .has_any_recalled_event(&slow_scope, &all_source_ids)
                                     .await;
                                 let slow_standalone_sticker = match &action {
                                     OutboundAction::Sticker {
@@ -904,7 +1069,7 @@ impl AgentRuntime {
                                                 &ph,
                                                 vl.as_deref(),
                                                 rid.as_deref(),
-                                                &source_ids,
+                                                &all_source_ids,
                                                 slow_out.persistence_plan.as_ref(),
                                                 receipt.message_id.as_deref(),
                                                 receipt.new_platform_ref.as_deref(),
@@ -926,7 +1091,7 @@ impl AgentRuntime {
                                             &engine,
                                             &adapter,
                                             slow_out.extra_outbounds,
-                                            &source_ids,
+                                            &all_source_ids,
                                             retries,
                                             &slow_cancel,
                                         )
@@ -937,7 +1102,7 @@ impl AgentRuntime {
                                             &engine,
                                             &adapter,
                                             followup,
-                                            &source_ids,
+                                            &all_source_ids,
                                             retries,
                                             &slow_cancel,
                                         )
@@ -2348,6 +2513,7 @@ mod tests {
             artifact_placeholder: None,
             corrective_hint: None,
             now_ts: now,
+            count_loop_guard: true,
         };
         engine
             .commit_outbound_delivery(&plan, Some("plat-text-77"))

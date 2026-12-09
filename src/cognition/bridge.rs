@@ -14,14 +14,16 @@ use crate::core::seams::{
     ToolLoopInput, ToolLoopOutput,
 };
 use crate::core::types::{DecisionMediaPart, FourZonePrompt, LlmTier, TokenUsage};
+use crate::harness::firewall::escape_xml_text;
 use async_trait::async_trait;
+use futures_util::StreamExt;
 use martin_agent::{
     AgentLoopRequest, AgentLoopRunner, AgentToolContext, AgentToolExecutor, ContextEnvelope,
     ContextError, EventBus, LlmLowering, RunController,
 };
 use martin_ai::{
     AiError, CapabilityRole, ChatModel, ChatRequest, ContentBlock, MediaSource, ModelMessage,
-    ModelRouter, ModelUsage, SystemBlock, ToolDefinition,
+    ModelRouter, ModelUsage, StreamEvent, SystemBlock, ToolDefinition, collect_stream,
 };
 use martin_kernel::{ScopeAuthority, ScopeCap};
 use std::sync::Arc;
@@ -65,22 +67,58 @@ pub fn lower_four_zone_prompt(
     prompt: &FourZonePrompt,
     media: &[DecisionMediaPart],
 ) -> Vec<ModelMessage> {
+    let default_bps = ["zone1", "zone2", "zone3"];
+    lower_four_zone_prompt_with_breakpoints(prompt, media, &default_bps)
+}
+
+/// Lowers a [`FourZonePrompt`] + optional multimodal attachments into canonical [`ModelMessage`]s
+/// matching `OpenAiCompatibleLlm::generate_text` and `AnthropicCompatibleLlm::generate_text`
+/// byte-for-byte (`<memory_index>`, `<runtime_context_readonly>`, configured `cache_breakpoints`,
+/// and no spurious trailing `"."` when Zone 3 already ends with a user turn).
+pub fn lower_four_zone_prompt_with_breakpoints<S: AsRef<str>>(
+    prompt: &FourZonePrompt,
+    media: &[DecisionMediaPart],
+    cache_breakpoints: &[S],
+) -> Vec<ModelMessage> {
+    let has_bp = |z: &str| {
+        cache_breakpoints
+            .iter()
+            .any(|b| b.as_ref().eq_ignore_ascii_case(z))
+    };
     let mut messages = Vec::with_capacity(prompt.transcript_turns.len() + 3);
 
     let mut sys_blocks = Vec::new();
     if !prompt.static_prefix.trim().is_empty() {
-        sys_blocks.push(SystemBlock::cached(prompt.static_prefix.clone()));
+        sys_blocks.push(if has_bp("zone1") {
+            SystemBlock::cached(prompt.static_prefix.clone())
+        } else {
+            SystemBlock::plain(prompt.static_prefix.clone())
+        });
     }
     if !prompt.low_freq_memory_block.trim().is_empty() {
-        sys_blocks.push(SystemBlock::cached(prompt.low_freq_memory_block.clone()));
+        let wrapped = format!(
+            "<memory_index>\n{}\n</memory_index>",
+            prompt.low_freq_memory_block
+        );
+        sys_blocks.push(if has_bp("zone2") {
+            SystemBlock::cached(wrapped)
+        } else {
+            SystemBlock::plain(wrapped)
+        });
     }
     if !sys_blocks.is_empty() {
         messages.push(ModelMessage::system_blocks(sys_blocks));
     }
 
-    let turn_count = prompt.transcript_turns.len();
-    for (idx, turn) in prompt.transcript_turns.iter().enumerate() {
-        let is_last_zone3 = idx + 1 == turn_count;
+    let non_empty_turns: Vec<&crate::core::types::ChatTurn> = prompt
+        .transcript_turns
+        .iter()
+        .filter(|t| !t.content.trim().is_empty())
+        .collect();
+    let turn_count = non_empty_turns.len();
+    let cache_zone3 = has_bp("zone3");
+    for (idx, turn) in non_empty_turns.iter().enumerate() {
+        let is_last_zone3 = cache_zone3 && idx + 1 == turn_count;
         let msg = match (turn.role.as_str(), is_last_zone3) {
             ("assistant", true) => ModelMessage::assistant_cached_text(turn.content.clone()),
             ("assistant", false) => ModelMessage::assistant_text(turn.content.clone()),
@@ -92,19 +130,23 @@ pub fn lower_four_zone_prompt(
 
     let mut tail_blocks = Vec::new();
     if !prompt.transient_tail.trim().is_empty() {
-        tail_blocks.push(ContentBlock::text(prompt.transient_tail.clone()));
+        tail_blocks.push(ContentBlock::text(format!(
+            "<runtime_context_readonly>\n{}\n</runtime_context_readonly>",
+            prompt.transient_tail
+        )));
     }
     for part in media {
         tail_blocks.push(ContentBlock::image(MediaSource::parse_url_or_data_uri(
             &part.data_or_url,
         )));
     }
-    if tail_blocks.is_empty() {
-        tail_blocks.push(ContentBlock::text("."));
+    if !tail_blocks.is_empty() {
+        messages.push(ModelMessage::User {
+            content: tail_blocks,
+        });
+    } else if turn_count == 0 {
+        messages.push(ModelMessage::user_text("."));
     }
-    messages.push(ModelMessage::User {
-        content: tail_blocks,
-    });
 
     messages
 }
@@ -127,6 +169,7 @@ impl LlmLowering<(FourZonePrompt, Vec<DecisionMediaPart>)> for FourZoneLowering 
 struct BridgedToolExecutor {
     inner: Arc<dyn ToolExecutor>,
     call_ctx: ToolCallContext,
+    wrap_xml: bool,
 }
 
 #[async_trait]
@@ -146,9 +189,19 @@ impl AgentToolExecutor for BridgedToolExecutor {
         _ctx: &AgentToolContext,
         cancel: CancellationToken,
     ) -> Result<String, String> {
-        self.inner
+        match self
+            .inner
             .execute(tool_name, arguments, &self.call_ctx, cancel)
             .await
+        {
+            Ok(out) if self.wrap_xml => Ok(format!(
+                "<tool_result name=\"{}\">\n{}\n</tool_result>",
+                escape_xml_text(tool_name),
+                out
+            )),
+            Ok(out) => Ok(out),
+            Err(err) => Err(err),
+        }
     }
 
     fn has_committed_side_effects(&self) -> bool {
@@ -158,6 +211,129 @@ impl AgentToolExecutor for BridgedToolExecutor {
     fn committed_receipts(&self) -> Vec<String> {
         self.inner.committed_receipts()
     }
+}
+
+/// Executes ANY [`ToolLoopInput`] through the single unified [`martin_agent::AgentLoopRunner`],
+/// ensuring 100% of production tool loops share mid-flight `RunController::steer`, side-effect
+/// failover fencing, and future CaMeL taint / approval checkpoints without bypasses.
+pub async fn run_unified_tool_loop(
+    model: Arc<dyn ChatModel>,
+    input: ToolLoopInput,
+    cache_zone1: bool,
+    events: Option<EventBus>,
+) -> Result<ToolLoopOutput, SeamError> {
+    let authority = ScopeAuthority::default();
+    let runner = AgentLoopRunner::from_model(model, events.unwrap_or_default());
+    run_tool_loop_on_runner(&runner, &authority, input, cache_zone1, true, false).await
+}
+
+/// Streams a [`FourZonePrompt`] through any [`martin_ai::ChatModel`], forwarding text deltas
+/// to `delta_tx` while preserving exact usage accounting and configured cache breakpoints.
+pub async fn stream_four_zone_with_model(
+    model: &dyn ChatModel,
+    input: GenerateTextInput,
+    delta_tx: tokio::sync::mpsc::UnboundedSender<String>,
+    cache_breakpoints: Option<&[String]>,
+) -> Result<GenerateTextOutput, SeamError> {
+    let messages = match cache_breakpoints {
+        Some(bps) => lower_four_zone_prompt_with_breakpoints(&input.prompt, &input.media, bps),
+        None => lower_four_zone_prompt(&input.prompt, &input.media),
+    };
+    let req = ChatRequest::new(messages, input.max_tokens).with_cancel(input.cancel);
+    let raw_stream = model.stream(req).await.map_err(ai_error_to_seam)?;
+    let tapped = raw_stream.inspect(move |item| {
+        if let Ok(StreamEvent::TextDelta(delta)) = item
+            && !delta.is_empty()
+        {
+            let _ = delta_tx.send(delta.clone());
+        }
+    });
+    let resp = collect_stream(Box::pin(tapped))
+        .await
+        .map_err(ai_error_to_seam)?;
+    Ok(GenerateTextOutput {
+        text: resp.text(),
+        usage: usage_to_seam(resp.usage),
+    })
+}
+
+async fn run_tool_loop_on_runner(
+    runner: &AgentLoopRunner,
+    authority: &ScopeAuthority,
+    input: ToolLoopInput,
+    cache_zone1: bool,
+    wrap_xml: bool,
+    stream_deltas: bool,
+) -> Result<ToolLoopOutput, SeamError> {
+    let role = tier_to_role(input.tier);
+    let scope_cap = authority.authorize(
+        input.active_scope.clone(),
+        &input.requester_id,
+        input.effective_tier,
+    );
+    let initial_messages = if let Some(pre) = input.initial_messages {
+        pre
+    } else {
+        let mut msgs = Vec::with_capacity(2);
+        if !input.system_prompt.trim().is_empty() {
+            let blk = if cache_zone1 {
+                SystemBlock::cached(input.system_prompt)
+            } else {
+                SystemBlock::plain(input.system_prompt)
+            };
+            msgs.push(ModelMessage::system_blocks(vec![blk]));
+        }
+
+        let mut user_blocks = vec![ContentBlock::text(input.goal)];
+        for part in &input.media {
+            user_blocks.push(ContentBlock::image(MediaSource::parse_url_or_data_uri(
+                &part.data_or_url,
+            )));
+        }
+        msgs.push(ModelMessage::User {
+            content: user_blocks,
+        });
+        msgs
+    };
+
+    let call_ctx = ToolCallContext {
+        active_scope: input.active_scope,
+        channel_id: input.channel_id.clone(),
+        trigger_event_id: input.trigger_event_id.clone(),
+        source_event_ids: input.source_event_ids.clone(),
+        requester_id: input.requester_id.clone(),
+        effective_tier: scope_cap.effective_tier(),
+        search_depth: input.search_depth,
+    };
+    let tool_ctx = AgentToolContext {
+        scope_cap,
+        channel_id: input.channel_id,
+        trigger_event_id: input.trigger_event_id,
+        source_event_ids: input.source_event_ids,
+        requester_id: input.requester_id,
+    };
+    let bridged = Arc::new(BridgedToolExecutor {
+        inner: input.executor,
+        call_ctx,
+        wrap_xml,
+    });
+    let controller = input
+        .controller
+        .unwrap_or_else(|| RunController::new(input.cancel));
+    let max_steps = input.max_steps.clamp(1, 12);
+
+    let loop_req = AgentLoopRequest::new(role, tool_ctx, initial_messages, input.max_tokens)
+        .with_tools(bridged, max_steps)
+        .with_controller(controller)
+        .with_streaming(stream_deltas);
+
+    let out = runner.run(loop_req).await.map_err(ai_error_to_seam)?;
+    Ok(ToolLoopOutput {
+        text: out.text,
+        steps_used: out.steps_used,
+        tools_called: out.tools_called,
+        usage: usage_to_seam(out.usage),
+    })
 }
 
 /// Adapts a [`martin_ai::ModelRouter`] (or single [`martin_ai::ChatModel`]) to [`LlmSeam`],
@@ -217,63 +393,29 @@ impl LlmSeam for ChatModelSeamAdapter {
         })
     }
 
-    async fn run_tool_loop(&self, input: ToolLoopInput) -> Result<ToolLoopOutput, SeamError> {
+    async fn stream_text(
+        &self,
+        input: GenerateTextInput,
+        delta_tx: tokio::sync::mpsc::UnboundedSender<String>,
+    ) -> Result<GenerateTextOutput, SeamError> {
         let role = tier_to_role(input.tier);
-        let scope_cap = self.authority.authorize(
-            input.active_scope.clone(),
-            &input.requester_id,
-            input.effective_tier,
-        );
-        let mut initial_messages = Vec::with_capacity(2);
-        if !input.system_prompt.trim().is_empty() {
-            initial_messages.push(ModelMessage::system_blocks(vec![SystemBlock::cached(
-                input.system_prompt,
-            )]));
-        }
-
-        let mut user_blocks = vec![ContentBlock::text(input.goal)];
-        for part in &input.media {
-            user_blocks.push(ContentBlock::image(MediaSource::parse_url_or_data_uri(
-                &part.data_or_url,
-            )));
-        }
-        initial_messages.push(ModelMessage::User {
-            content: user_blocks,
-        });
-
-        let call_ctx = ToolCallContext {
-            active_scope: input.active_scope,
-            channel_id: input.channel_id.clone(),
-            trigger_event_id: input.trigger_event_id.clone(),
-            source_event_ids: input.source_event_ids.clone(),
-            requester_id: input.requester_id.clone(),
-            effective_tier: scope_cap.effective_tier(),
-            search_depth: input.search_depth,
+        let candidates = self.runner.router().candidates_for(role);
+        let Some(first) = candidates.first() else {
+            return self.generate_text(input).await;
         };
-        let tool_ctx = AgentToolContext {
-            scope_cap,
-            channel_id: input.channel_id,
-            trigger_event_id: input.trigger_event_id,
-            source_event_ids: input.source_event_ids,
-            requester_id: input.requester_id,
-        };
-        let bridged = Arc::new(BridgedToolExecutor {
-            inner: input.executor,
-            call_ctx,
-        });
+        stream_four_zone_with_model(first.model.as_ref(), input, delta_tx, None).await
+    }
 
-        let loop_req = AgentLoopRequest::new(role, tool_ctx, initial_messages, input.max_tokens)
-            .with_tools(bridged, input.max_steps)
-            .with_controller(RunController::new(input.cancel))
-            .with_streaming(self.stream_deltas);
-
-        let out = self.runner.run(loop_req).await.map_err(ai_error_to_seam)?;
-        Ok(ToolLoopOutput {
-            text: out.text,
-            steps_used: out.steps_used,
-            tools_called: out.tools_called,
-            usage: usage_to_seam(out.usage),
-        })
+    async fn run_tool_loop(&self, input: ToolLoopInput) -> Result<ToolLoopOutput, SeamError> {
+        run_tool_loop_on_runner(
+            &self.runner,
+            &self.authority,
+            input,
+            true,
+            true,
+            self.stream_deltas,
+        )
+        .await
     }
 }
 
@@ -308,6 +450,7 @@ mod tests {
                 assert_eq!(blocks.len(), 2);
                 assert_eq!(blocks[0].cache_control, Some(CacheControl::Ephemeral));
                 assert_eq!(blocks[1].cache_control, Some(CacheControl::Ephemeral));
+                assert_eq!(blocks[1].text, "<memory_index>\nZone 2\n</memory_index>");
             }
             _ => panic!("expected system"),
         }
@@ -319,6 +462,52 @@ mod tests {
                 _ => panic!("expected text"),
             },
             _ => panic!("expected assistant"),
+        }
+        match &lowered[3] {
+            ModelMessage::User { content } => match &content[0] {
+                ContentBlock::Text { text, .. } => {
+                    assert_eq!(
+                        text,
+                        "<runtime_context_readonly>\nZone 4 tail\n</runtime_context_readonly>"
+                    );
+                }
+                _ => panic!("expected text"),
+            },
+            _ => panic!("expected user tail"),
+        }
+
+        // Empty tail + empty media with non-empty Zone 3 must NOT append spurious `"."`
+        // and must respect configured `cache_breakpoints`.
+        let no_tail = FourZonePrompt {
+            static_prefix: "Z1".into(),
+            low_freq_memory_block: "Z2".into(),
+            transcript_turns: vec![ChatTurn {
+                role: "user".into(),
+                content: "hello".into(),
+            }],
+            transient_tail: String::new(),
+        };
+        let lowered_no_bp = lower_four_zone_prompt_with_breakpoints(&no_tail, &[], &["zone1"]);
+        assert_eq!(lowered_no_bp.len(), 2);
+        match &lowered_no_bp[0] {
+            ModelMessage::System { blocks } => {
+                assert_eq!(blocks[0].cache_control, Some(CacheControl::Ephemeral));
+                assert_eq!(blocks[1].cache_control, None);
+            }
+            _ => panic!("expected system"),
+        }
+        match &lowered_no_bp[1] {
+            ModelMessage::User { content } => match &content[0] {
+                ContentBlock::Text {
+                    text,
+                    cache_control,
+                } => {
+                    assert_eq!(text, "hello");
+                    assert_eq!(*cache_control, None);
+                }
+                _ => panic!("expected user turn"),
+            },
+            _ => panic!("expected user turn"),
         }
     }
 

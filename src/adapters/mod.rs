@@ -3,6 +3,92 @@ pub mod local_sim;
 pub mod onebot_v11;
 pub mod telegram;
 
+use crate::core::seams::AdapterSeam;
+use std::collections::HashMap;
+use std::sync::{Arc, RwLock};
+
+/// Multi-platform adapter registry keyed by platform name (`"qq"`, `"telegram"`, `"discord"`,
+/// `"webui"`, `"local-sim"`), replacing the legacy single-slot `RwLock<Option<Arc<dyn AdapterSeam>>>`.
+#[derive(Clone, Default)]
+pub struct AdapterRegistry {
+    inner: Arc<RwLock<HashMap<String, Arc<dyn AdapterSeam>>>>,
+}
+
+impl AdapterRegistry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_adapter(adapter: Arc<dyn AdapterSeam>) -> Self {
+        let reg = Self::new();
+        reg.register(adapter);
+        reg
+    }
+
+    /// Registers (or replaces) the active adapter for `adapter.platform()`.
+    pub fn register(&self, adapter: Arc<dyn AdapterSeam>) {
+        let key = adapter.platform().to_ascii_lowercase();
+        self.inner
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key, adapter);
+    }
+
+    /// Looks up the adapter registered for `platform` (case-insensitive).
+    pub fn get(&self, platform: &str) -> Option<Arc<dyn AdapterSeam>> {
+        let key = platform.to_ascii_lowercase();
+        self.inner
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+            .cloned()
+    }
+
+    /// Looks up by `platform`, falling back to any single registered adapter (preserving
+    /// single-adapter ergonomics in tests/evals where scopes use synthetic platforms).
+    pub fn get_or_default(&self, platform: &str) -> Option<Arc<dyn AdapterSeam>> {
+        let map = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        let key = platform.to_ascii_lowercase();
+        if let Some(found) = map.get(&key) {
+            return Some(Arc::clone(found));
+        }
+        if map.len() == 1 {
+            return map.values().next().cloned();
+        }
+        None
+    }
+
+    /// Removes the registered adapter for `platform`, returning it if present.
+    pub fn unregister(&self, platform: &str) -> Option<Arc<dyn AdapterSeam>> {
+        let key = platform.to_ascii_lowercase();
+        self.inner
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&key)
+    }
+
+    /// Returns a sorted list of currently registered platform names.
+    pub fn platforms(&self) -> Vec<String> {
+        let mut keys: Vec<String> = self
+            .inner
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .keys()
+            .cloned()
+            .collect();
+        keys.sort();
+        keys
+    }
+
+    pub fn len(&self) -> usize {
+        self.inner.read().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
 /// Optional bare-alias mention matcher (without leading `@`, enabled only when `mentionBareAliases = true`):
 /// - Requires at least 2 characters so single letters/chars never false-trigger;
 /// - Enforces ASCII word boundaries on ASCII-alphanumeric edges (so `"evi"` does NOT match `"evil"` or `"review"`,

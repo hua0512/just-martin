@@ -14,8 +14,8 @@ use crate::event::{AgentEvent, EventBus};
 use async_trait::async_trait;
 use futures_util::StreamExt;
 use martin_ai::{
-    AiError, CapabilityRole, ChatModel, ChatRequest, ChatResponse, ContentBlock, ModelMessage,
-    ModelRouter, ModelUsage, StreamEvent, ToolDefinition, collect_stream,
+    AiError, CapabilityRole, ChatModel, ChatRequest, ChatResponse, ModelMessage,
+    ModelRouter, ModelUsage, StreamEvent, ToolChoice, ToolDefinition, collect_stream,
 };
 use martin_kernel::ScopeCap;
 use std::sync::Arc;
@@ -272,12 +272,15 @@ impl AgentLoopRunner {
         let mut total_usage = ModelUsage::default();
         let mut tools_called = Vec::new();
         let mut steps_used = 0usize;
+        let mut last_text = String::new();
+        let effective_max_steps = max_steps.max(1);
 
-        while steps_used < max_steps {
+        while steps_used < effective_max_steps {
             if cancel.is_cancelled() {
                 return Err(AiError::Cancelled);
             }
             steps_used += 1;
+            let is_final_step = steps_used == effective_max_steps;
             self.events.emit(AgentEvent::TurnStart {
                 run_id: req.run_id.clone(),
                 step: steps_used,
@@ -285,9 +288,23 @@ impl AgentLoopRunner {
                 model: model.model_id().to_string(),
             });
 
+            // Keep `tools` declared on the final synthesis step whenever prior turns invoked tools
+            // (required by Anthropic and strict OpenAI/vLLM servers), disabling further tool calls
+            // via `ToolChoice::None`.
+            let (step_tools, step_tool_choice) = if tool_defs.is_empty() {
+                (Vec::new(), ToolChoice::Auto)
+            } else if !is_final_step {
+                (tool_defs.clone(), ToolChoice::Auto)
+            } else if !tools_called.is_empty() {
+                (tool_defs.clone(), ToolChoice::None)
+            } else {
+                (Vec::new(), ToolChoice::Auto)
+            };
+
             let chat_req = ChatRequest {
                 messages: messages.clone(),
-                tools: tool_defs.clone(),
+                tools: step_tools,
+                tool_choice: step_tool_choice,
                 max_tokens,
                 temperature: req.temperature,
                 cancel: cancel.clone(),
@@ -303,6 +320,11 @@ impl AgentLoopRunner {
                 usage: resp.usage,
             });
 
+            let step_text = resp.text();
+            if !step_text.trim().is_empty() {
+                last_text = step_text;
+            }
+
             let requested_tools: Vec<(String, String, serde_json::Value)> = resp
                 .tool_calls()
                 .into_iter()
@@ -313,10 +335,10 @@ impl AgentLoopRunner {
                 content: resp.content.clone(),
             });
 
-            if requested_tools.is_empty() || req.executor.is_none() {
+            if is_final_step || requested_tools.is_empty() || req.executor.is_none() {
                 // Before exiting, check if any `follow_up` messages arrived during generation!
                 let follow_ups = req.controller.take_follow_ups();
-                if !follow_ups.is_empty() && steps_used < max_steps {
+                if !is_final_step && !follow_ups.is_empty() {
                     self.events.emit(AgentEvent::FollowUpQueued {
                         run_id: req.run_id.clone(),
                         count: follow_ups.len(),
@@ -327,7 +349,7 @@ impl AgentLoopRunner {
 
                 return Ok(AgentLoopOutput {
                     run_id: req.run_id.clone(),
-                    text: resp.text(),
+                    text: last_text,
                     messages,
                     steps_used,
                     tools_called,
@@ -364,9 +386,17 @@ impl AgentLoopRunner {
                 tools_called.push(tool_name.clone());
 
                 let started = Instant::now();
-                let exec_res = executor
-                    .execute(&tool_name, arguments, &req.tool_ctx, cancel.clone())
-                    .await;
+                let exec_res = if !arguments.is_object() {
+                    let msg = arguments
+                        .as_str()
+                        .unwrap_or("malformed tool arguments (expected JSON object)")
+                        .to_string();
+                    Err(msg)
+                } else {
+                    executor
+                        .execute(&tool_name, arguments, &req.tool_ctx, cancel.clone())
+                        .await
+                };
                 let duration_ms = started.elapsed().as_millis() as u64;
 
                 let (content, is_error) = match exec_res {
@@ -404,39 +434,11 @@ impl AgentLoopRunner {
             }
         }
 
-        // Step budget reached with tool results still unvoiced: perform one final tool-disabled synthesis turn.
-        let synth_step = steps_used + 1;
-        self.events.emit(AgentEvent::TurnStart {
-            run_id: req.run_id.clone(),
-            step: synth_step,
-            role: req.role,
-            model: model.model_id().to_string(),
-        });
-        let synth_req = ChatRequest {
-            messages: messages.clone(),
-            tools: Vec::new(),
-            max_tokens,
-            temperature: req.temperature,
-            cancel,
-        };
-        let final_resp = self
-            .invoke_model_turn(model, synth_req, &req.run_id, synth_step, req.stream_deltas)
-            .await?;
-        total_usage.accumulate(final_resp.usage);
-        self.events.emit(AgentEvent::TurnEnd {
-            run_id: req.run_id.clone(),
-            step: synth_step,
-            usage: final_resp.usage,
-        });
-        messages.push(ModelMessage::Assistant {
-            content: vec![ContentBlock::text(final_resp.text())],
-        });
-
         Ok(AgentLoopOutput {
             run_id: req.run_id.clone(),
-            text: final_resp.text(),
+            text: last_text,
             messages,
-            steps_used: synth_step,
+            steps_used,
             tools_called,
             usage: total_usage,
         })
@@ -481,6 +483,7 @@ impl AgentLoopRunner {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use martin_ai::ContentBlock;
     use martin_ai::MockChatModel;
     use martin_kernel::{ActiveScope, ScopeAuthority, TrustTier};
     use std::sync::atomic::{AtomicBool, Ordering};

@@ -38,7 +38,7 @@ pub use message::{
     CacheControl, ContentBlock, MediaSource, ModelMessage, ModelUsage, StopReason, SystemBlock,
     ToolDefinition,
 };
-pub use model::{AiError, ChatModel, ChatRequest, ChatResponse, MockChatModel};
+pub use model::{AiError, ChatModel, ChatRequest, ChatResponse, MockChatModel, ToolChoice};
 pub use openai::{OpenAiChatModel, OpenAiModelConfig, build_openai_payload};
 pub use router::{CapabilityRole, ModelRouteEntry, ModelRouter};
 pub use stream::{

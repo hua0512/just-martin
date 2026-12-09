@@ -22,6 +22,52 @@ body {
 
 .hidden { display: none !important; }
 
+.chat-box {
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 10px;
+  height: 360px;
+  overflow-y: auto;
+  margin-bottom: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.chat-msg {
+  padding: 8px 10px;
+  border-radius: 6px;
+  max-width: 92%;
+  white-space: pre-wrap;
+  word-break: break-word;
+  border: 1px solid var(--border);
+}
+.chat-msg.user {
+  align-self: flex-end;
+  background: #1b2c46;
+}
+.chat-msg.bot {
+  align-self: flex-start;
+  background: var(--panel-alt);
+}
+.chat-msg .chat-role {
+  font: 11px var(--mono);
+  color: var(--muted);
+  margin-bottom: 3px;
+}
+.chat-form, .setup-form {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.select-input {
+  background: var(--bg);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 7px 9px;
+}
+
 .topbar {
   display: flex;
   flex-wrap: wrap;

@@ -1218,6 +1218,39 @@ impl PersonaRegistry {
 
     /// Returns `true` if `raw` (after stripping thought blocks) matches any per-scope hard
     /// `forbiddenTerms` entry (case-insensitive, fullwidth/whitespace/zero-width normalized).
+    /// Deterministic policy check used by `<delegate>` escape-hatch gating BEFORE reserving slow
+    /// slots: catches normalized/zero-width-obfuscated canaries, per-scope `forbiddenTerms`, AND
+    /// verbatim `soul.md`/`protocol.md` prompt extraction leaks.
+    pub fn violates_outbound_policy(
+        &self,
+        raw: &str,
+        scope: &ActiveScope,
+        forbidden_canaries: &[String],
+    ) -> bool {
+        let policy = self.effective_voice_policy(scope);
+        let text = if policy.strip_thought_tags {
+            strip_thought_blocks(raw, true)
+        } else {
+            raw.to_string()
+        };
+        let compact_text = strip_invisible_and_whitespace(&text);
+        for canary in forbidden_canaries {
+            if !canary.is_empty() {
+                let compact_canary = strip_invisible_and_whitespace(canary);
+                if text.contains(canary.as_str())
+                    || (!compact_canary.is_empty()
+                        && compact_text.contains(compact_canary.as_str()))
+                {
+                    return true;
+                }
+            }
+        }
+        if self.hits_scope_forbidden_term(&text, scope) {
+            return true;
+        }
+        self.contains_soul_prompt_leak(&text)
+    }
+
     pub fn hits_scope_forbidden_term(&self, raw: &str, scope: &ActiveScope) -> bool {
         let scope_cfg = self.load_scope_config(scope);
         if scope_cfg.forbidden_terms.is_empty() {

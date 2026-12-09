@@ -7,6 +7,7 @@ pub mod mcp;
 pub mod search;
 pub mod web_read;
 
+use crate::adapters::AdapterRegistry;
 use crate::config::ContentLimits;
 use crate::core::seams::{
     AdapterSeam, EmbeddingPurpose, EmbeddingSeam, SearchDepth, SearchInput, SearchSeam,
@@ -25,8 +26,8 @@ use crate::skills::search::TavilySearchProvider;
 use crate::skills::web_read::{fetch_public_bytes_sandboxed, fetch_public_url_sandboxed};
 use async_trait::async_trait;
 use sha2::Digest;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio_util::sync::CancellationToken;
 
@@ -232,8 +233,6 @@ pub struct SearchApiConfig {
     pub api_key: Option<String>,
 }
 
-pub type SharedAdapterSlot = Arc<RwLock<Option<Arc<dyn AdapterSeam>>>>;
-
 /// System-0-sandboxed tool executor injected into `LlmSeam::run_tool_loop`.
 /// Every call enforces `effective_tier`, `ScopeFirewall` IFC isolation, Anti-SSRF pinning,
 /// XML-safe pre-wrap truncation, bounded response body caps, and atomic per-scope/per-actor reminder caps.
@@ -243,7 +242,7 @@ pub struct SandboxedToolExecutor {
     search: Option<Arc<dyn SearchSeam>>,
     embedding: Option<Arc<dyn EmbeddingSeam>>,
     mcp: Option<Arc<McpGateway>>,
-    attachment_adapter: SharedAdapterSlot,
+    adapters: AdapterRegistry,
 }
 
 impl SandboxedToolExecutor {
@@ -275,7 +274,7 @@ impl SandboxedToolExecutor {
             search,
             embedding: None,
             mcp: None,
-            attachment_adapter: Arc::new(RwLock::new(None)),
+            adapters: AdapterRegistry::new(),
         }
     }
 
@@ -291,7 +290,7 @@ impl SandboxedToolExecutor {
             search,
             embedding,
             mcp: None,
-            attachment_adapter: Arc::new(RwLock::new(None)),
+            adapters: AdapterRegistry::new(),
         }
     }
 
@@ -308,20 +307,17 @@ impl SandboxedToolExecutor {
             search,
             embedding,
             mcp,
-            attachment_adapter: Arc::new(RwLock::new(None)),
+            adapters: AdapterRegistry::new(),
         }
     }
 
-    pub fn with_attachment_adapter_slot(mut self, slot: SharedAdapterSlot) -> Self {
-        self.attachment_adapter = slot;
+    pub fn with_adapter_registry(mut self, adapters: AdapterRegistry) -> Self {
+        self.adapters = adapters;
         self
     }
 
     pub fn attach_adapter(&self, adapter: Arc<dyn AdapterSeam>) {
-        *self
-            .attachment_adapter
-            .write()
-            .unwrap_or_else(|e| e.into_inner()) = Some(adapter);
+        self.adapters.register(adapter);
     }
 
     /// Creates a per-`SlowWorker`-execution wrapper enforcing max 1 `schedule_reminder` per turn,
@@ -379,6 +375,28 @@ impl SandboxedToolExecutor {
         limits: ContentLimits,
         tz_spec: String,
     ) -> Arc<dyn ToolExecutor> {
+        self.scoped_for_task_ctx_with_live_sources(
+            allow_reminder_for_member,
+            active_scope,
+            complexity,
+            mounted_knowledge_packs,
+            limits,
+            tz_spec,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn scoped_for_task_ctx_with_live_sources(
+        self: &Arc<Self>,
+        allow_reminder_for_member: bool,
+        active_scope: ActiveScope,
+        complexity: TaskComplexity,
+        mounted_knowledge_packs: Vec<String>,
+        limits: ContentLimits,
+        tz_spec: String,
+        live_source_event_ids: Option<Arc<std::sync::Mutex<Vec<String>>>>,
+    ) -> Arc<dyn ToolExecutor> {
         Arc::new(TaskScopedToolExecutor {
             inner: Arc::clone(self),
             allow_reminder_for_member,
@@ -387,6 +405,7 @@ impl SandboxedToolExecutor {
             mounted_knowledge_packs,
             limits,
             tz_spec,
+            live_source_event_ids,
             reminders_used: AtomicUsize::new(0),
             mutating_mcp_calls: AtomicUsize::new(0),
             committed_side_effects: AtomicBool::new(false),
@@ -904,11 +923,7 @@ impl SandboxedToolExecutor {
 
                 // 3. On-demand sandboxed download (adapter-authenticated first, else Anti-SSRF public HTTP(S) ONLY;
                 //    `file://` and raw host filesystem paths are NEVER read directly).
-                let adapter_opt = self
-                    .attachment_adapter
-                    .read()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .clone();
+                let adapter_opt = self.adapters.get_or_default(ctx.active_scope.platform());
                 let fetched_via_adapter = if let Some(adapter) = adapter_opt {
                     adapter
                         .fetch_attachment_bytes(&att, limits.attachment_max_bytes, cancel.clone())
@@ -1192,6 +1207,14 @@ impl SandboxedToolExecutor {
                 let max_cron_per_scope = limits.reminder_max_cron_per_scope;
                 let max_cron_per_actor = limits.reminder_max_cron_per_actor;
                 tokio::task::spawn_blocking(move || -> Result<(), String> {
+                    for eid in &sources {
+                        if mem
+                            .is_event_recalled(&scope, eid)
+                            .map_err(|e| e.to_string())?
+                        {
+                            return Err("triggering or steering message was recalled".to_string());
+                        }
+                    }
                     let mut mention_targets = Vec::new();
                     for aid in validated_ids {
                         if aid != req_id {
@@ -1431,6 +1454,7 @@ struct TaskScopedToolExecutor {
     mounted_knowledge_packs: Vec<String>,
     limits: ContentLimits,
     tz_spec: String,
+    live_source_event_ids: Option<Arc<std::sync::Mutex<Vec<String>>>>,
     reminders_used: AtomicUsize,
     mutating_mcp_calls: AtomicUsize,
     committed_side_effects: AtomicBool,
@@ -1523,6 +1547,22 @@ impl ToolExecutor for TaskScopedToolExecutor {
         if ctx.effective_tier < TrustTier::Member {
             return Err("insufficient trust tier for tool execution".to_string());
         }
+        // Merge any mid-flight steered `source_event_ids` so child side-effects (e.g.
+        // `schedule_reminder`) inherit atomic recall cancellation for BOTH original and steered events.
+        let merged_ctx;
+        let ctx = if let Some(ref live) = self.live_source_event_ids {
+            let mut next = ctx.clone();
+            let extra = live.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            for eid in extra {
+                if !next.source_event_ids.iter().any(|s| s == &eid) {
+                    next.source_event_ids.push(eid);
+                }
+            }
+            merged_ctx = next;
+            &merged_ctx
+        } else {
+            ctx
+        };
         if tool_name == "update_self_status" {
             if !self.active_scope.is_private()
                 || !ctx.active_scope.is_private()

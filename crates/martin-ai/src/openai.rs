@@ -4,7 +4,7 @@
 //! DashScope, Groq, and local vLLM/Ollama/SGLang gateways in both JSON `complete` and SSE `stream` modes.
 
 use crate::message::{ContentBlock, ModelMessage, ModelUsage, StopReason, ToolDefinition};
-use crate::model::{AiError, ChatModel, ChatRequest, ChatResponse};
+use crate::model::{AiError, ChatModel, ChatRequest, ChatResponse, ToolChoice};
 use crate::stream::{ModelStream, SseParser, StreamEvent};
 use async_trait::async_trait;
 use futures_util::StreamExt;
@@ -143,14 +143,22 @@ pub fn build_openai_payload(
                             id,
                             name,
                             arguments,
-                        } => Some(serde_json::json!({
-                            "id": id,
-                            "type": "function",
-                            "function": {
-                                "name": name,
-                                "arguments": serde_json::to_string(arguments).unwrap_or_else(|_| "{}".to_string()),
-                            }
-                        })),
+                        } => {
+                            let wire_args = if arguments.is_object() {
+                                serde_json::to_string(arguments)
+                                    .unwrap_or_else(|_| "{}".to_string())
+                            } else {
+                                "{}".to_string()
+                            };
+                            Some(serde_json::json!({
+                                "id": id,
+                                "type": "function",
+                                "function": {
+                                    "name": name,
+                                    "arguments": wire_args,
+                                }
+                            }))
+                        }
                         _ => None,
                     })
                     .collect();
@@ -203,13 +211,17 @@ pub fn build_openai_payload(
     if !req.tools.is_empty() {
         let tools_json: Vec<serde_json::Value> = req.tools.iter().map(tool_to_openai).collect();
         payload["tools"] = serde_json::Value::Array(tools_json);
+        payload["tool_choice"] = match req.tool_choice {
+            ToolChoice::Auto => serde_json::json!("auto"),
+            ToolChoice::None => serde_json::json!("none"),
+        };
     }
 
     if let (Some(extra), Some(obj)) = (&cfg.extra_body, payload.as_object_mut()) {
         for (k, v) in extra {
             if !matches!(
                 k.as_str(),
-                "model" | "messages" | "tools" | "max_tokens" | "stream"
+                "model" | "messages" | "tools" | "tool_choice" | "max_tokens" | "stream"
             ) {
                 obj.insert(k.clone(), v.clone());
             }
@@ -279,12 +291,15 @@ struct OpenAiPromptDetails {
 
 impl OpenAiUsageWire {
     fn into_usage(self) -> ModelUsage {
-        let cached = self
-            .prompt_tokens_details
-            .and_then(|d| d.cached_tokens)
-            .or(self.prompt_cache_hit_tokens)
-            .or(self.cache_read_input_tokens)
-            .unwrap_or(0);
+        let cached = [
+            self.prompt_tokens_details.and_then(|d| d.cached_tokens),
+            self.prompt_cache_hit_tokens,
+            self.cache_read_input_tokens,
+        ]
+        .into_iter()
+        .flatten()
+        .max()
+        .unwrap_or(0);
         ModelUsage {
             prompt_tokens: self.prompt_tokens.unwrap_or(0),
             completion_tokens: self.completion_tokens.unwrap_or(0),
@@ -446,9 +461,10 @@ impl ChatModel for OpenAiChatModel {
             content.push(ContentBlock::text(text));
         }
         let has_tools = !choice.message.tool_calls.is_empty();
+        let truncated_by_length = choice.finish_reason.as_deref() == Some("length");
         for tc in choice.message.tool_calls {
-            let arguments = serde_json::from_str(&tc.function.arguments)
-                .unwrap_or_else(|_| serde_json::Value::Object(serde_json::Map::new()));
+            let arguments =
+                crate::stream::parse_tool_arguments(&tc.function.arguments, truncated_by_length);
             content.push(ContentBlock::ToolCall {
                 id: tc.id,
                 name: tc.function.name,
@@ -623,9 +639,10 @@ impl ChatModel for OpenAiChatModel {
             }
 
             let has_tools = !tool_acc.is_empty();
+            let truncated_by_length = finish_reason.as_deref() == Some("length");
             for (idx, (id, name, args_raw)) in tool_acc {
-                let arguments = serde_json::from_str(&args_raw)
-                    .unwrap_or_else(|_| serde_json::Value::Object(serde_json::Map::new()));
+                let arguments =
+                    crate::stream::parse_tool_arguments(&args_raw, truncated_by_length);
                 let _ = tx
                     .send(Ok(StreamEvent::ToolCallEnd {
                         index: idx,

@@ -34,7 +34,8 @@ impl SocialEngine {
             return Ok(None);
         }
 
-        let scope_cfg = self.persona.load_scope_config(scope);
+        let persona = self.persona_snapshot();
+        let scope_cfg = persona.load_scope_config(scope);
         let tz_offset = scope_cfg
             .timezone_offset_hours
             .or_else(env_tz_offset_hours)
@@ -187,7 +188,7 @@ impl SocialEngine {
 
         // Exact Zone 1 + Zone 2 + Zone 3 prefix reuse (zero KV-Cache invalidation!);
         // volatile proactive trigger stays strictly inside Zone 4!
-        let zone1_prefix = self.persona.render_zone1(scope).to_string();
+        let zone1_prefix = persona.render_zone1(scope).to_string();
         let low_freq_memory_block = render_zone2_block(&injected, &scope_cfg);
         let mut tail_parts = self.build_zone4_tail(
             scope,
@@ -217,7 +218,7 @@ impl SocialEngine {
             scope.to_key(),
             "proactive",
         );
-        let out = crate::telemetry::with_call_attribution(
+        let (out, _tier) = crate::telemetry::with_call_attribution(
             proactive_attr,
             self.generate_voice_reply(scope, prompt, Vec::new(), &cancel),
         )
@@ -244,6 +245,7 @@ impl SocialEngine {
                 false,
                 false,
                 None,
+                true,
                 &cancel,
             )
             .await?;

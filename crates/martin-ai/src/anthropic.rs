@@ -7,7 +7,7 @@
 use crate::message::{
     CacheControl, ContentBlock, MediaSource, ModelMessage, ModelUsage, StopReason,
 };
-use crate::model::{AiError, ChatModel, ChatRequest, ChatResponse};
+use crate::model::{AiError, ChatModel, ChatRequest, ChatResponse, ToolChoice};
 use crate::stream::{ModelStream, SseParser, StreamEvent};
 use async_trait::async_trait;
 use futures_util::StreamExt;
@@ -131,25 +131,30 @@ pub fn build_anthropic_payload(
                             source,
                             cache_control,
                         } => {
-                            let mut obj = match source {
-                                MediaSource::Base64 { media_type, data } => serde_json::json!({
+                            let obj_opt = match source {
+                                MediaSource::Base64 { media_type, data } => Some(serde_json::json!({
                                     "type": "image",
                                     "source": {
                                         "type": "base64",
                                         "media_type": media_type,
                                         "data": data,
                                     }
-                                }),
-                                MediaSource::Url { url } => serde_json::json!({
-                                    "type": "image",
-                                    "source": {
-                                        "type": "url",
-                                        "url": url,
-                                    }
-                                }),
+                                })),
+                                MediaSource::Url { url } if url.starts_with("https://") => {
+                                    Some(serde_json::json!({
+                                        "type": "image",
+                                        "source": {
+                                            "type": "url",
+                                            "url": url,
+                                        }
+                                    }))
+                                }
+                                MediaSource::Url { .. } => None,
                             };
-                            attach_cache(&mut obj, *cache_control);
-                            blocks.push(obj);
+                            if let Some(mut obj) = obj_opt {
+                                attach_cache(&mut obj, *cache_control);
+                                blocks.push(obj);
+                            }
                         }
                         _ => {}
                     }
@@ -176,7 +181,7 @@ pub fn build_anthropic_payload(
                         ContentBlock::Text {
                             text,
                             cache_control,
-                        } if !text.is_empty() => {
+                        } if !text.trim().is_empty() => {
                             let mut obj = serde_json::json!({
                                 "type": "text",
                                 "text": text,
@@ -189,11 +194,16 @@ pub fn build_anthropic_payload(
                             name,
                             arguments,
                         } => {
+                            let wire_input = if arguments.is_object() {
+                                arguments.clone()
+                            } else {
+                                serde_json::json!({})
+                            };
                             blocks.push(serde_json::json!({
                                 "type": "tool_use",
                                 "id": id,
                                 "name": name,
-                                "input": arguments,
+                                "input": wire_input,
                             }));
                         }
                         _ => {}
@@ -218,6 +228,16 @@ pub fn build_anthropic_payload(
                 push_turn_blocks(&mut wire_msgs, "user", vec![obj]);
             }
         }
+    }
+
+    if wire_msgs.first().is_some_and(|(role, _)| role == "assistant") {
+        wire_msgs.insert(
+            0,
+            (
+                "user".to_string(),
+                vec![serde_json::json!({ "type": "text", "text": "<context_continued/>" })],
+            ),
+        );
     }
 
     if wire_msgs.is_empty() {
@@ -257,13 +277,17 @@ pub fn build_anthropic_payload(
             })
             .collect();
         payload["tools"] = serde_json::Value::Array(tools_json);
+        payload["tool_choice"] = match req.tool_choice {
+            ToolChoice::Auto => serde_json::json!({ "type": "auto" }),
+            ToolChoice::None => serde_json::json!({ "type": "none" }),
+        };
     }
 
     if let (Some(extra), Some(obj)) = (&cfg.extra_body, payload.as_object_mut()) {
         for (k, v) in extra {
             if !matches!(
                 k.as_str(),
-                "model" | "messages" | "system" | "tools" | "max_tokens" | "stream"
+                "model" | "messages" | "system" | "tools" | "tool_choice" | "max_tokens" | "stream"
             ) {
                 obj.insert(k.clone(), v.clone());
             }
@@ -432,17 +456,24 @@ impl ChatModel for AnthropicChatModel {
                     }
                 }
                 "text" => {
-                    if let Some(text) = b.text.filter(|s| !s.is_empty()) {
+                    if let Some(text) = b.text.filter(|s| !s.trim().is_empty()) {
                         content.push(ContentBlock::text(text));
                     }
                 }
                 "tool_use" => {
                     if let (Some(id), Some(name)) = (b.id, b.name) {
                         has_tools = true;
+                        let arguments = match b.input {
+                            Some(v) if v.is_object() => v,
+                            _ => serde_json::Value::String(
+                                "malformed or null tool_use input (expected JSON object)"
+                                    .to_string(),
+                            ),
+                        };
                         content.push(ContentBlock::ToolCall {
                             id,
                             name,
-                            arguments: b.input.unwrap_or_else(|| serde_json::json!({})),
+                            arguments,
                         });
                     }
                 }
@@ -506,6 +537,7 @@ impl ChatModel for AnthropicChatModel {
             let mut parser = SseParser::new();
             let mut stop_reason: Option<String> = None;
             let mut tool_blocks: BTreeMap<usize, (String, String, String)> = BTreeMap::new();
+            let mut completed_tool_blocks: Vec<(usize, String, String, String)> = Vec::new();
             let mut has_tools = false;
             let mut stream = byte_stream;
 
@@ -639,20 +671,7 @@ impl ChatModel for AnthropicChatModel {
                             let idx =
                                 val.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
                             if let Some((id, name, args_raw)) = tool_blocks.remove(&idx) {
-                                let arguments = if args_raw.trim().is_empty() {
-                                    serde_json::json!({})
-                                } else {
-                                    serde_json::from_str(&args_raw)
-                                        .unwrap_or_else(|_| serde_json::json!({}))
-                                };
-                                let _ = tx
-                                    .send(Ok(StreamEvent::ToolCallEnd {
-                                        index: idx,
-                                        id,
-                                        name,
-                                        arguments,
-                                    }))
-                                    .await;
+                                completed_tool_blocks.push((idx, id, name, args_raw));
                             }
                         }
                         "message_delta" => {
@@ -675,6 +694,25 @@ impl ChatModel for AnthropicChatModel {
                         _ => {}
                     }
                 }
+            }
+
+            // Drain any unclosed tool_use blocks (e.g. abrupt EOF or max_tokens truncation)
+            // and validate all tool arguments once `stop_reason` is known.
+            for (idx, (id, name, args_raw)) in tool_blocks {
+                completed_tool_blocks.push((idx, id, name, args_raw));
+            }
+            let truncated_by_length = stop_reason.as_deref() == Some("max_tokens");
+            for (idx, id, name, args_raw) in completed_tool_blocks {
+                let arguments =
+                    crate::stream::parse_tool_arguments(&args_raw, truncated_by_length);
+                let _ = tx
+                    .send(Ok(StreamEvent::ToolCallEnd {
+                        index: idx,
+                        id,
+                        name,
+                        arguments,
+                    }))
+                    .await;
             }
 
             let _ = tx

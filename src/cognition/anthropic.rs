@@ -1,11 +1,12 @@
+use crate::cognition::bridge::{run_unified_tool_loop, stream_four_zone_with_model};
 use crate::core::seams::{
-    GenerateTextInput, GenerateTextOutput, LlmSeam, SeamError, ToolCallContext, ToolLoopInput,
-    ToolLoopOutput,
+    GenerateTextInput, GenerateTextOutput, LlmSeam, SeamError, ToolLoopInput, ToolLoopOutput,
 };
 use crate::core::types::{DecisionMediaPart, TokenUsage};
-use crate::harness::firewall::escape_xml_text;
 use async_trait::async_trait;
+use martin_ai::{AnthropicChatModel, AnthropicModelConfig};
 use serde::Deserialize;
+use std::sync::Arc;
 use std::time::Duration;
 
 /// Configuration for `AnthropicCompatibleLlm` (`/v1/messages` with explicit KV-Cache breakpoints).
@@ -72,12 +73,24 @@ impl AnthropicCompatibleLlm {
             .iter()
             .any(|z| z.eq_ignore_ascii_case(zone))
     }
+
+    fn chat_model(&self) -> Arc<AnthropicChatModel> {
+        let mut ai_cfg = AnthropicModelConfig::new(
+            self.cfg.endpoint.clone(),
+            self.cfg.api_key.clone(),
+            self.cfg.model.clone(),
+        )
+        .with_temperature(self.cfg.temperature)
+        .with_timeout(self.cfg.timeout.unwrap_or(Duration::from_secs(90)));
+        ai_cfg.extra_headers = self.cfg.extra_headers.clone();
+        ai_cfg.extra_body = self.cfg.extra_body.clone();
+        Arc::new(AnthropicChatModel::new(ai_cfg))
+    }
 }
 
 #[derive(Deserialize)]
 struct AnthropicResp {
     content: Vec<AnthropicContentBlock>,
-    stop_reason: Option<String>,
     usage: Option<AnthropicUsage>,
 }
 
@@ -86,9 +99,6 @@ struct AnthropicContentBlock {
     #[serde(rename = "type")]
     kind: String,
     text: Option<String>,
-    id: Option<String>,
-    name: Option<String>,
-    input: Option<serde_json::Value>,
 }
 
 #[derive(Deserialize)]
@@ -317,239 +327,24 @@ impl LlmSeam for AnthropicCompatibleLlm {
         Ok(GenerateTextOutput { text, usage })
     }
 
+    async fn stream_text(
+        &self,
+        input: GenerateTextInput,
+        delta_tx: tokio::sync::mpsc::UnboundedSender<String>,
+    ) -> Result<GenerateTextOutput, SeamError> {
+        let model = self.chat_model();
+        stream_four_zone_with_model(
+            model.as_ref(),
+            input,
+            delta_tx,
+            Some(&self.cfg.cache_breakpoints),
+        )
+        .await
+    }
+
     async fn run_tool_loop(&self, input: ToolLoopInput) -> Result<ToolLoopOutput, SeamError> {
-        let defs = input.executor.definitions(input.effective_tier);
-        let tools_json: Vec<serde_json::Value> = defs
-            .iter()
-            .map(|t| {
-                serde_json::json!({
-                    "name": t.name,
-                    "description": t.description,
-                    "input_schema": t.parameters_schema,
-                })
-            })
-            .collect();
-
-        let system_blocks = if input.system_prompt.trim().is_empty() {
-            Vec::new()
-        } else {
-            let mut system_block = serde_json::json!({
-                "type": "text",
-                "text": input.system_prompt,
-            });
-            if self.has_breakpoint("zone1") {
-                system_block["cache_control"] = serde_json::json!({ "type": "ephemeral" });
-            }
-            vec![system_block]
-        };
-
-        let mut initial_blocks = vec![serde_json::json!({ "type": "text", "text": input.goal })];
-        for media in &input.media {
-            if let Some(img_block) = media_to_anthropic_block(media) {
-                initial_blocks.push(img_block);
-            }
-        }
-        let mut messages: Vec<serde_json::Value> = vec![serde_json::json!({
-            "role": "user",
-            "content": initial_blocks,
-        })];
-
-        let ctx = ToolCallContext {
-            active_scope: input.active_scope,
-            channel_id: input.channel_id,
-            trigger_event_id: input.trigger_event_id,
-            source_event_ids: input.source_event_ids,
-            requester_id: input.requester_id,
-            effective_tier: input.effective_tier,
-            search_depth: input.search_depth,
-        };
-
-        let max_steps = input.max_steps.clamp(1, 12);
-        let mut total_usage = TokenUsage::default();
-        let mut tools_called = Vec::new();
-        let mut last_text = String::new();
-
-        for step in 0..max_steps {
-            if input.cancel.is_cancelled() {
-                return Err(SeamError::Cancelled);
-            }
-            let is_final_step = step + 1 == max_steps;
-            let mut body = serde_json::json!({
-                "model": self.cfg.model,
-                "max_tokens": input.max_tokens,
-                "temperature": self.cfg.temperature,
-                "messages": messages,
-            });
-            if !system_blocks.is_empty() {
-                body["system"] = serde_json::Value::Array(system_blocks.clone());
-            }
-            // Keep `tools` defined on the final step whenever prior steps invoked tools
-            // (Anthropic requires `tools` whenever `tool_use`/`tool_result` blocks exist in `messages`),
-            // and disable further tool calls via `tool_choice: { type: "none" }` so the model synthesizes cleanly.
-            if !tools_json.is_empty() {
-                if !is_final_step {
-                    body["tools"] = serde_json::Value::Array(tools_json.clone());
-                    body["tool_choice"] = serde_json::json!({ "type": "auto" });
-                } else if !tools_called.is_empty() {
-                    body["tools"] = serde_json::Value::Array(tools_json.clone());
-                    body["tool_choice"] = serde_json::json!({ "type": "none" });
-                }
-            }
-
-            if let Some(extra) = self.cfg.extra_body.as_ref()
-                && let Some(obj) = body.as_object_mut()
-            {
-                for (k, v) in extra {
-                    if !matches!(
-                        k.as_str(),
-                        "model" | "messages" | "system" | "tools" | "tool_choice"
-                    ) {
-                        obj.insert(k.clone(), v.clone());
-                    }
-                }
-            }
-
-            let mut req = self
-                .client
-                .post(&self.cfg.endpoint)
-                .header("anthropic-version", "2023-06-01");
-            if !self.cfg.api_key.is_empty() {
-                req = req.header("x-api-key", &self.cfg.api_key);
-            }
-            for (hk, hv) in &self.cfg.extra_headers {
-                req = req.header(hk, hv);
-            }
-            let req = req.json(&body);
-
-            let parsed: AnthropicResp = tokio::select! {
-                _ = input.cancel.cancelled() => return Err(SeamError::Cancelled),
-                res = async {
-                    let resp = req.send().await.map_err(|e| SeamError::Llm(e.to_string()))?;
-                    if !resp.status().is_success() {
-                        return Err(SeamError::Llm(format!("HTTP {} from Anthropic tool loop", resp.status())));
-                    }
-                    resp.json::<AnthropicResp>()
-                        .await
-                        .map_err(|e| SeamError::Llm(e.to_string()))
-                } => res?,
-            };
-
-            if let Some(u) = parsed.usage {
-                let cached = u.cache_read_input_tokens.unwrap_or(0);
-                total_usage.input_tokens += u.input_tokens.unwrap_or(0)
-                    + cached
-                    + u.cache_creation_input_tokens.unwrap_or(0);
-                total_usage.cached_tokens += cached;
-                total_usage.output_tokens += u.output_tokens.unwrap_or(0);
-            }
-
-            let mut assistant_blocks = Vec::new();
-            let mut tool_calls = Vec::new();
-            let mut step_texts = Vec::new();
-            for blk in parsed.content {
-                match blk.kind.as_str() {
-                    "text" => {
-                        let t = blk.text.unwrap_or_default();
-                        // Never push empty text blocks (Anthropic rejects `text: ""` with HTTP 400!)
-                        if !t.trim().is_empty() {
-                            step_texts.push(t.clone());
-                            assistant_blocks.push(serde_json::json!({ "type": "text", "text": t }));
-                        }
-                    }
-                    "tool_use" => {
-                        let id = blk.id.unwrap_or_else(|| format!("tu-{step}"));
-                        let name = blk.name.unwrap_or_default();
-                        let valid_input = matches!(blk.input, Some(serde_json::Value::Object(_)));
-                        let echo_args = match blk.input {
-                            Some(v) if v.is_object() => v,
-                            _ => serde_json::json!({}),
-                        };
-                        assistant_blocks.push(serde_json::json!({
-                            "type": "tool_use",
-                            "id": id,
-                            "name": name,
-                            "input": echo_args,
-                        }));
-                        tool_calls.push((id, name, echo_args, valid_input));
-                    }
-                    _ => {}
-                }
-            }
-            if !step_texts.is_empty() {
-                last_text = step_texts.join("\n");
-            }
-
-            if is_final_step
-                || tool_calls.is_empty()
-                || parsed.stop_reason.as_deref() != Some("tool_use")
-            {
-                return Ok(ToolLoopOutput {
-                    text: last_text,
-                    steps_used: step + 1,
-                    tools_called,
-                    usage: total_usage,
-                });
-            }
-
-            messages.push(serde_json::json!({
-                "role": "assistant",
-                "content": assistant_blocks,
-            }));
-
-            let mut result_blocks = Vec::new();
-            for (call_id, name, args, valid_input) in tool_calls {
-                tools_called.push(name.clone());
-                let (content, is_error) = if !valid_input {
-                    (
-                        format!(
-                            "<tool_error name=\"{}\">malformed or null tool_use input (expected JSON object)</tool_error>",
-                            escape_xml_text(&name)
-                        ),
-                        true,
-                    )
-                } else {
-                    match input
-                        .executor
-                        .execute(&name, args, &ctx, input.cancel.clone())
-                        .await
-                    {
-                        Ok(ok_str) => (
-                            format!(
-                                "<tool_result name=\"{}\">\n{}\n</tool_result>",
-                                escape_xml_text(&name),
-                                ok_str
-                            ),
-                            false,
-                        ),
-                        Err(err_str) => (
-                            format!(
-                                "<tool_error name=\"{}\">{}</tool_error>",
-                                escape_xml_text(&name),
-                                escape_xml_text(&err_str)
-                            ),
-                            true,
-                        ),
-                    }
-                };
-                result_blocks.push(serde_json::json!({
-                    "type": "tool_result",
-                    "tool_use_id": call_id,
-                    "content": content,
-                    "is_error": is_error,
-                }));
-            }
-            messages.push(serde_json::json!({
-                "role": "user",
-                "content": result_blocks,
-            }));
-        }
-
-        Ok(ToolLoopOutput {
-            text: last_text,
-            steps_used: max_steps,
-            tools_called,
-            usage: total_usage,
-        })
+        let model = self.chat_model();
+        run_unified_tool_loop(model, input, self.has_breakpoint("zone1"), None).await
     }
 }
 
@@ -637,7 +432,7 @@ mod tests {
 
     #[tokio::test]
     async fn anthropic_tool_loop_keeps_tools_with_tool_choice_none_on_final_synthesis_step() {
-        use crate::core::seams::{ToolExecutor, ToolSpec};
+        use crate::core::seams::{ToolCallContext, ToolExecutor, ToolSpec};
         use crate::core::types::{ActiveScope, TrustTier};
         use std::sync::Mutex;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -745,6 +540,7 @@ mod tests {
                 tier: LlmTier::Strong,
                 system_prompt: "SYS".into(),
                 goal: "run echo".into(),
+                initial_messages: None,
                 media: vec![],
                 active_scope: ActiveScope::group("qq", "1").unwrap(),
                 channel_id: "1".into(),
@@ -754,6 +550,7 @@ mod tests {
                 effective_tier: TrustTier::Member,
                 search_depth: crate::core::seams::SearchDepth::Basic,
                 executor: Arc::new(EchoTool),
+                controller: None,
                 max_steps: 2,
                 max_tokens: 200,
                 cancel: CancellationToken::new(),

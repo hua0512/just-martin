@@ -98,7 +98,7 @@ impl SocialEngine {
 
         let rate_now = host_now_ms();
         let limits = self.effective_content_limits(&plan.scope);
-        let loop_entry = {
+        let loop_entry = if plan.count_loop_guard {
             let mut guard = self.loop_guard.lock().unwrap_or_else(|e| e.into_inner());
             guard.record_bot_reply_to_with_limits(
                 &plan.scope,
@@ -108,6 +108,8 @@ impl SocialEngine {
                 &limits,
             );
             guard.entry(&plan.scope)
+        } else {
+            None
         };
         let drift_entry = {
             let mut st = self
@@ -274,7 +276,7 @@ impl SocialEngine {
         if let Some(plan) = standalone_plan {
             let rate_now = host_now_ms();
             let limits = self.effective_content_limits(&plan.scope);
-            let loop_entry = {
+            let loop_entry = if plan.count_loop_guard {
                 let mut guard = self.loop_guard.lock().unwrap_or_else(|e| e.into_inner());
                 guard.record_bot_reply_to_with_limits(
                     &plan.scope,
@@ -284,6 +286,8 @@ impl SocialEngine {
                     &limits,
                 );
                 guard.entry(&plan.scope)
+            } else {
+                None
             };
             let drift_entry = {
                 let mut st = self
@@ -335,9 +339,11 @@ impl SocialEngine {
         preserve_markdown: bool,
         exempt_casual_length_drift: bool,
         artifact_placeholder: Option<String>,
+        count_loop_guard: bool,
         cancel: &CancellationToken,
     ) -> Result<PreparedOutbound, Box<dyn std::error::Error + Send + Sync>> {
-        let audit = self.persona.sanitize_and_audit_outbound(
+        let persona = self.persona_snapshot();
+        let audit = persona.sanitize_and_audit_outbound(
             raw_output_text,
             scope,
             tempo_tag,
@@ -366,7 +372,7 @@ impl SocialEngine {
         }
         let corrective_hint = drift.to_corrective_hint();
 
-        let scope_cfg = self.persona.load_scope_config(scope);
+        let scope_cfg = persona.load_scope_config(scope);
         let scope_sticker_allowed = scope_cfg.sticker_enabled != Some(false);
         // Optional `<sticker vibe="..."/>` resolution (0 extra LLM calls by default, `<2ms`)
         let resolved_sticker = if !preserve_markdown
@@ -426,6 +432,7 @@ impl SocialEngine {
                     artifact_placeholder: None,
                     corrective_hint,
                     now_ts,
+                    count_loop_guard,
                 };
                 if persist_events
                     && !defer_outbound_persist
@@ -569,6 +576,7 @@ impl SocialEngine {
             artifact_placeholder,
             corrective_hint,
             now_ts,
+            count_loop_guard,
         };
 
         let limits = self.effective_content_limits(scope);

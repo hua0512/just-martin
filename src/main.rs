@@ -7,6 +7,7 @@ use just_martin::bootstrap::{
     build_sticker_config_from_env, build_telegram_adapter_from_env,
 };
 use just_martin::core::types::WikiFilename;
+use just_martin::eval::cognitive_bridge::run_cognitive_bridge_eval;
 use just_martin::eval::gate::{GateCalibrationFit, GateReport};
 use just_martin::eval::jargon_and_media::run_jargon_and_media_eval;
 use just_martin::eval::mcp::run_mcp_eval;
@@ -154,6 +155,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             println!("{}", webui_summary.format_report());
             let jargon_media_summary = run_jargon_and_media_eval().await?;
             println!("{}", jargon_media_summary.format_report());
+            let cognitive_bridge_summary = run_cognitive_bridge_eval().await?;
+            println!("{}", cognitive_bridge_summary.format_report());
             harness.shutdown().await;
             if summary.passed != summary.total
                 || summary.privacy_leaks > 0
@@ -168,6 +171,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 || reminder_summary.passed != reminder_summary.total
                 || webui_summary.passed != webui_summary.total
                 || jargon_media_summary.passed != jargon_media_summary.total
+                || cognitive_bridge_summary.passed != cognitive_bridge_summary.total
             {
                 std::process::exit(1);
             }

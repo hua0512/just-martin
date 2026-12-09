@@ -241,6 +241,8 @@ impl Plugin for WebConsolePlugin {
             telemetry_config: kernel.telemetry_config.clone(),
             mode_label: self.config.mode_label.clone(),
             shutdown: webui_shutdown.clone(),
+            engine_slot: Arc::clone(&kernel.engine_slot),
+            reloader_slot: Arc::clone(&kernel.reloader_slot),
         });
         let router = build_router(app_state);
 

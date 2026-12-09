@@ -1,3 +1,4 @@
+use crate::adapters::AdapterRegistry;
 use crate::config::ContentLimits;
 use crate::core::seams::{
     AdapterSeam, EmbeddingSeam, GenerateTextInput, LlmSeam, SeamError, SearchDepth, SearchSeam,
@@ -12,11 +13,10 @@ use crate::memory::store::ScopedMemoryStore;
 use crate::persona::PersonaRegistry;
 use crate::skills::mcp::McpGateway;
 use crate::skills::web_read::fetch_public_url_sandboxed;
-use crate::skills::{
-    SandboxedToolExecutor, SearchApiConfig, SharedAdapterSlot, goal_has_reminder_intent,
-};
+use crate::skills::{SandboxedToolExecutor, SearchApiConfig, goal_has_reminder_intent};
+use martin_agent::RunController;
 use serde::Deserialize;
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio_util::sync::CancellationToken;
 
@@ -34,6 +34,9 @@ pub struct SlowTaskInput {
     pub requester_id: String,
     pub effective_tier: TrustTier,
     pub goal: String,
+    /// Optional bounded, XML-isolated recent dialogue tail (`<= 6` non-recalled messages, `<= 1200` chars)
+    /// so elliptical follow-ups (`"@bot search it"`) resolve cleanly without Zone 3 bloat.
+    pub recent_dialogue: Option<String>,
     /// Only URLs originating from `effective_tier >= Member` direct events may be fetched!
     pub allowed_urls: Vec<String>,
     /// Optional System-0 verified image attachments (`data:image/...;base64,...`).
@@ -75,13 +78,13 @@ pub struct SlowWorker {
     firewall: ScopeFirewall,
     memory: Arc<ScopedMemoryStore>,
     llm: Arc<dyn LlmSeam>,
-    persona: Option<Arc<PersonaRegistry>>,
+    persona: std::sync::RwLock<Option<Arc<PersonaRegistry>>>,
     search: Option<Arc<dyn SearchSeam>>,
     embedding: Option<Arc<dyn EmbeddingSeam>>,
     mcp: Option<Arc<McpGateway>>,
-    attachment_adapter: SharedAdapterSlot,
+    adapters: AdapterRegistry,
     tool_executor: Arc<SandboxedToolExecutor>,
-    content_limits: ContentLimits,
+    content_limits: std::sync::RwLock<ContentLimits>,
     fast_tool_max_steps: usize,
     max_tool_steps: usize,
     telemetry: Option<Arc<crate::telemetry::TelemetrySink>>,
@@ -93,7 +96,7 @@ impl SlowWorker {
         memory: Arc<ScopedMemoryStore>,
         llm: Arc<dyn LlmSeam>,
     ) -> Self {
-        let attachment_adapter: SharedAdapterSlot = Arc::new(RwLock::new(None));
+        let adapters = AdapterRegistry::new();
         let tool_executor = Arc::new(
             SandboxedToolExecutor::with_seams(
                 firewall.clone(),
@@ -101,36 +104,37 @@ impl SlowWorker {
                 None,
                 None,
             )
-            .with_attachment_adapter_slot(Arc::clone(&attachment_adapter)),
+            .with_adapter_registry(adapters.clone()),
         );
         Self {
             firewall,
             memory,
             llm,
-            persona: None,
+            persona: std::sync::RwLock::new(None),
             search: None,
             embedding: None,
             mcp: None,
-            attachment_adapter,
+            adapters,
             tool_executor,
-            content_limits: ContentLimits::default(),
+            content_limits: std::sync::RwLock::new(ContentLimits::default()),
             fast_tool_max_steps: 3,
             max_tool_steps: 8,
             telemetry: None,
         }
     }
 
-    pub fn with_attachment_adapter_slot(mut self, slot: SharedAdapterSlot) -> Self {
-        self.attachment_adapter = slot;
+    pub fn with_adapter_registry(mut self, adapters: AdapterRegistry) -> Self {
+        self.adapters = adapters;
         self.rebuild_tool_executor();
         self
     }
 
     pub fn attach_adapter(&self, adapter: Arc<dyn AdapterSeam>) {
-        *self
-            .attachment_adapter
-            .write()
-            .unwrap_or_else(|e| e.into_inner()) = Some(adapter);
+        self.adapters.register(adapter);
+    }
+
+    pub fn tool_executor(&self) -> Arc<SandboxedToolExecutor> {
+        Arc::clone(&self.tool_executor)
     }
 
     pub fn with_telemetry(mut self, telemetry: Option<Arc<crate::telemetry::TelemetrySink>>) -> Self {
@@ -138,14 +142,28 @@ impl SlowWorker {
         self
     }
 
-    pub fn with_content_limits(mut self, limits: ContentLimits) -> Self {
-        self.content_limits = limits.sanitized();
+    pub fn with_content_limits(self, limits: ContentLimits) -> Self {
+        *self
+            .content_limits
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = limits.sanitized();
         self
     }
 
-    pub fn with_persona(mut self, persona: Arc<PersonaRegistry>) -> Self {
-        self.persona = Some(persona);
+    pub fn update_content_limits(&self, limits: ContentLimits) {
+        *self
+            .content_limits
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = limits.sanitized();
+    }
+
+    pub fn with_persona(self, persona: Arc<PersonaRegistry>) -> Self {
+        *self.persona.write().unwrap_or_else(|e| e.into_inner()) = Some(persona);
         self
+    }
+
+    pub fn swap_persona(&self, persona: Arc<PersonaRegistry>) {
+        *self.persona.write().unwrap_or_else(|e| e.into_inner()) = Some(persona);
     }
 
     pub fn with_search_config(mut self, search_cfg: Option<SearchApiConfig>) -> Self {
@@ -190,7 +208,7 @@ impl SlowWorker {
                 self.embedding.clone(),
                 self.mcp.clone(),
             )
-            .with_attachment_adapter_slot(Arc::clone(&self.attachment_adapter)),
+            .with_adapter_registry(self.adapters.clone()),
         );
     }
 
@@ -209,6 +227,40 @@ impl SlowWorker {
         req: SlowTaskInput,
         cancel: CancellationToken,
     ) -> Result<SlowTaskOutput, Box<dyn std::error::Error + Send + Sync>> {
+        self.execute_with_controller(req, RunController::new(cancel))
+            .await
+    }
+
+    pub async fn execute_with_controller(
+        &self,
+        req: SlowTaskInput,
+        controller: RunController,
+    ) -> Result<SlowTaskOutput, Box<dyn std::error::Error + Send + Sync>> {
+        self.execute_with_controller_and_sources(req, controller, None)
+            .await
+    }
+
+    pub async fn execute_with_controller_and_sources(
+        &self,
+        req: SlowTaskInput,
+        controller: RunController,
+        live_source_event_ids: Option<Arc<std::sync::Mutex<Vec<String>>>>,
+    ) -> Result<SlowTaskOutput, Box<dyn std::error::Error + Send + Sync>> {
+        let collect_live_sources = |base: &[String], trigger: &str| -> Vec<String> {
+            let mut all_ids = base.to_vec();
+            if !all_ids.iter().any(|s| s == trigger) {
+                all_ids.push(trigger.to_string());
+            }
+            if let Some(ref live) = live_source_event_ids {
+                for eid in live.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+                    if !all_ids.iter().any(|s| s == eid) {
+                        all_ids.push(eid.clone());
+                    }
+                }
+            }
+            all_ids
+        };
+        let cancel = controller.cancellation_token();
         if self
             .telemetry
             .as_ref()
@@ -246,16 +298,14 @@ impl SlowWorker {
             format!("[\"{}\",\"web_read\"]", effective_complexity.as_str())
         };
 
-        // 1. Audit task start in `worker_tasks` (offloaded via spawn_blocking), tracking all burst sources
+        // 1. Audit task start in `worker_tasks` (offloaded via spawn_blocking), tracking all burst
+        //    AND early-steered sources atomically.
         let mem_init = Arc::clone(&self.memory);
         let req_init = req.clone();
+        let initial_all_ids = collect_live_sources(&req.source_event_ids, &req.trigger_event_id);
         let skills_c = skills_json.clone();
         let already_recalled: bool = tokio::task::spawn_blocking(move || {
-            let mut all_ids = req_init.source_event_ids.clone();
-            if !all_ids.iter().any(|s| s == &req_init.trigger_event_id) {
-                all_ids.push(req_init.trigger_event_id.clone());
-            }
-            for eid in &all_ids {
+            for eid in &initial_all_ids {
                 if mem_init.is_event_recalled(&req_init.scope, eid)? {
                     return Ok(true);
                 }
@@ -265,7 +315,7 @@ impl SlowWorker {
                 &req_init.scope,
                 &req_init.channel_id,
                 &req_init.trigger_event_id,
-                &all_ids,
+                &initial_all_ids,
                 &req_init.requester_id,
                 req_init.effective_tier,
                 &req_init.goal,
@@ -315,10 +365,12 @@ impl SlowWorker {
             }
         }
 
-        let scope_cfg = self
+        let persona_snap = self
             .persona
-            .as_ref()
-            .map(|p| p.load_scope_config(&req.scope));
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let scope_cfg = persona_snap.as_ref().map(|p| p.load_scope_config(&req.scope));
         let tz_iana = scope_cfg.as_ref().and_then(|c| c.timezone.as_deref());
         let tz_offset = scope_cfg
             .as_ref()
@@ -326,20 +378,22 @@ impl SlowWorker {
             .or_else(super::env_tz_offset_hours);
         let current_time_str = super::coarse_15m_timestamp_with_scope_tz(now, tz_iana, tz_offset);
 
-        let worker_context = if fetched_docs.is_empty() {
-            format!(
-                "<current_time>{}</current_time>\n<task_goal>{}</task_goal>",
-                escape_xml_text(&current_time_str),
-                escape_xml_text(&req.goal)
-            )
-        } else {
-            format!(
-                "<current_time>{}</current_time>\n<task_goal>{}</task_goal>\n\n{}",
-                escape_xml_text(&current_time_str),
-                escape_xml_text(&req.goal),
-                fetched_docs.join("\n\n")
-            )
-        };
+        let mut context_parts = vec![
+            format!("<current_time>{}</current_time>", escape_xml_text(&current_time_str)),
+            format!("<task_goal>{}</task_goal>", escape_xml_text(&req.goal)),
+        ];
+        if let Some(ref dialogue) = req.recent_dialogue
+            && !dialogue.trim().is_empty()
+        {
+            context_parts.push(format!(
+                "<recent_dialogue untrusted=\"true\">\n{}\n</recent_dialogue>",
+                escape_xml_text(dialogue.trim())
+            ));
+        }
+        if !fetched_docs.is_empty() {
+            context_parts.push(fetched_docs.join("\n\n"));
+        }
+        let worker_context = context_parts.join("\n\n");
 
         let (sys, max_tokens) = if req.is_artifact {
             (
@@ -376,18 +430,24 @@ impl SlowWorker {
             scope_cfg.as_ref().and_then(|c| c.timezone.as_deref()),
             tz_offset,
         );
+        let base_limits = self
+            .content_limits
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         let eff_limits = match scope_cfg.as_ref().and_then(|c| c.limits.as_ref()) {
-            Some(ov) => self.content_limits.apply_override(ov),
-            None => self.content_limits.sanitized(),
+            Some(ov) => base_limits.apply_override(ov),
+            None => base_limits.sanitized(),
         };
         let mounted_knowledge_packs = scope_cfg.map(|c| c.knowledge_packs).unwrap_or_default();
-        let scoped_executor = self.tool_executor.scoped_for_task_ctx_full(
+        let scoped_executor = self.tool_executor.scoped_for_task_ctx_with_live_sources(
             goal_has_reminder_intent(&req.goal),
             req.scope.clone(),
             effective_complexity,
             mounted_knowledge_packs,
             eff_limits,
             tz_spec,
+            live_source_event_ids.clone(),
         );
         let slow_attr = crate::telemetry::CallAttribution::new(
             req.task_id.clone(),
@@ -407,10 +467,12 @@ impl SlowWorker {
                 search_depth,
                 system_prompt: sys.to_string(),
                 goal: worker_context.clone(),
+                initial_messages: None,
                 media: req.media.clone(),
                 max_steps: step_budget,
                 max_tokens,
                 executor: Arc::clone(&scoped_executor),
+                controller: Some(controller),
                 cancel: cancel.clone(),
             }),
         )
@@ -524,16 +586,26 @@ impl SlowWorker {
                     folded.exact_anchors.join(", ")
                 )
             };
-            // Persist `worker_fold` into Zone 3 history with requester's effective_tier (NEVER OWNER!)
+            // Sync any mid-flight steered sources into `worker_task_sources` + re-verify recall
+            // BEFORE persisting `<worker_fold>` into Zone 3 history (prevents recall leaks!).
             let mem_f = Arc::clone(&self.memory);
             let scope_c = req.scope.clone();
             let ch_c = req.channel_id.clone();
             let trig_c = req.trigger_event_id.clone();
-            let sources_c = req.source_event_ids.clone();
+            let task_id_c = req.task_id.clone();
+            let sources_c = collect_live_sources(&req.source_event_ids, &req.trigger_event_id);
             let tier_c = req.effective_tier;
             let sum_c = persisted_summary.clone();
             let ts = now_ms();
-            tokio::task::spawn_blocking(move || {
+            let fold_aborted_by_recall = tokio::task::spawn_blocking(move || {
+                for eid in &sources_c {
+                    let _ = mem_f.append_worker_task_source_event(&task_id_c, eid);
+                }
+                for eid in &sources_c {
+                    if mem_f.is_event_recalled(&scope_c, eid)? {
+                        return Ok::<_, crate::memory::store::MemoryError>(true);
+                    }
+                }
                 mem_f.append_worker_fold_with_sources(
                     &scope_c,
                     &ch_c,
@@ -542,9 +614,15 @@ impl SlowWorker {
                     tier_c,
                     &sum_c,
                     ts,
-                )
+                )?;
+                Ok(false)
             })
             .await??;
+            if fold_aborted_by_recall {
+                self.finish_task_status(&req.task_id, "CANCELLED", None)
+                    .await;
+                return Err(Box::new(SeamError::Cancelled));
+            }
 
             self.finish_task_status(&req.task_id, "FOLDED", Some(&persisted_summary))
                 .await;
@@ -688,6 +766,7 @@ mod tests {
                     requester_id: "u1".into(),
                     effective_tier: TrustTier::Member,
                     goal: "查一下 tokio 最新版本".into(),
+                    recent_dialogue: None,
                     allowed_urls: vec![],
                     media: vec![],
                     is_artifact: false,
@@ -740,6 +819,7 @@ mod tests {
                     requester_id: "u1".into(),
                     effective_tier: TrustTier::Member,
                     goal: "1分钟后提醒我检查构建".into(),
+                    recent_dialogue: None,
                     allowed_urls: vec![],
                     media: vec![],
                     is_artifact: false,
@@ -823,6 +903,7 @@ mod tests {
                     requester_id: "u1".into(),
                     effective_tier: TrustTier::Member,
                     goal: "30分钟后提醒我收衣服".into(),
+                    recent_dialogue: None,
                     allowed_urls: vec![],
                     media: vec![],
                     is_artifact: false,
@@ -845,6 +926,7 @@ mod tests {
                     requester_id: "u1".into(),
                     effective_tier: TrustTier::Member,
                     goal: "对比分析一下三个Rust异步运行时方案".into(),
+                    recent_dialogue: None,
                     allowed_urls: vec![],
                     media: vec![],
                     is_artifact: false,

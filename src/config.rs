@@ -42,6 +42,13 @@ pub const DEFAULT_ATTACHMENT_MAX_BYTES: usize = 8 * 1024 * 1024;
 pub const DEFAULT_VIDEO_STORYBOARD_ENABLED: bool = true;
 pub const DEFAULT_VIDEO_MAX_DURATION_SECS: u32 = 45;
 pub const DEFAULT_VIDEO_MAX_BYTES: usize = 12 * 1024 * 1024;
+pub const DEFAULT_AMBIENT_SLOW_MIN_PROB: f64 = 0.78;
+pub const DEFAULT_AMBIENT_SLOW_MAX_ENTROPY: f64 = 0.55;
+pub const DEFAULT_ADDRESSED_SLOW_MIN_PROB: f64 = 0.50;
+pub const DEFAULT_ADDRESSED_SLOW_MAX_ENTROPY: f64 = 0.75;
+pub const DEFAULT_CACHE_WARM_WINDOW_SECS: u64 = 270;
+pub const DEFAULT_ZONE3_COLD_STEP_CAP: usize = 24;
+pub const DEFAULT_DM_DIRECT_TOOLS_ENABLED: bool = false;
 
 pub const HARD_CAP_FORWARD_MAX_DEPTH: usize = 6;
 pub const HARD_CAP_FORWARD_MAX_ITEMS: usize = 200;
@@ -74,6 +81,7 @@ pub const HARD_CAP_POKE_COOLDOWN_SECS: u64 = 3_600;
 pub const HARD_CAP_ATTACHMENT_MAX_BYTES: usize = 20 * 1024 * 1024;
 pub const HARD_CAP_VIDEO_MAX_DURATION_SECS: u32 = 120;
 pub const HARD_CAP_VIDEO_MAX_BYTES: usize = 25 * 1024 * 1024;
+pub const HARD_CAP_CACHE_WARM_WINDOW_SECS: u64 = 3_600;
 
 fn default_forward_max_depth() -> usize {
     DEFAULT_FORWARD_MAX_DEPTH
@@ -189,6 +197,27 @@ fn default_video_max_duration_secs() -> u32 {
 fn default_video_max_bytes() -> usize {
     DEFAULT_VIDEO_MAX_BYTES
 }
+fn default_ambient_slow_min_prob() -> f64 {
+    DEFAULT_AMBIENT_SLOW_MIN_PROB
+}
+fn default_ambient_slow_max_entropy() -> f64 {
+    DEFAULT_AMBIENT_SLOW_MAX_ENTROPY
+}
+fn default_addressed_slow_min_prob() -> f64 {
+    DEFAULT_ADDRESSED_SLOW_MIN_PROB
+}
+fn default_addressed_slow_max_entropy() -> f64 {
+    DEFAULT_ADDRESSED_SLOW_MAX_ENTROPY
+}
+fn default_cache_warm_window_secs() -> u64 {
+    DEFAULT_CACHE_WARM_WINDOW_SECS
+}
+fn default_zone3_cold_step_cap() -> usize {
+    DEFAULT_ZONE3_COLD_STEP_CAP
+}
+fn default_dm_direct_tools_enabled() -> bool {
+    DEFAULT_DM_DIRECT_TOOLS_ENABLED
+}
 
 /// How System 0 / Stage 1 handles inbound platform `Poke` nudges directed at the bot.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -253,7 +282,7 @@ impl Zone3Format {
 /// Can be set globally in `config/model-quirks.json` (`"limits"`), overridden via
 /// `JUST_MARTIN_*` env vars, and hot-overridden per scope in `data/persona/masks/*.json`
 /// (including inherited presets).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ContentLimits {
     /// Max recursive expansion depth for nested merged forwards (`1..=6`, default `2`).
@@ -335,7 +364,7 @@ pub struct ContentLimits {
     pub media_caption_max_chars: usize,
     /// Max visible events kept in the Zone 3 chunked step-compaction window (`12..=240`, default `60`;
     /// step stride is `2/3 * zone3_step_cap`, so `120` slides every 80 events for busy high-frequency groups).
-    #[serde(default = "default_zone3_step_cap")]
+    #[serde(default = "default_zone3_step_cap", alias = "zone3WarmStepCap")]
     pub zone3_step_cap: usize,
     /// Rendering format for Zone 3 transcript messages (`"compact"` default | `"xml"` legacy per-message XML).
     #[serde(default)]
@@ -389,6 +418,27 @@ pub struct ContentLimits {
     /// Maximum video download size for storyboard extraction (`1 MiB..=25 MiB`, default `12 MiB`).
     #[serde(default = "default_video_max_bytes")]
     pub video_max_bytes: usize,
+    /// Minimum Stage 1 probability for unaddressed ambient group slow-task delegation (`0.30..=0.98`, default `0.78`).
+    #[serde(default = "default_ambient_slow_min_prob")]
+    pub ambient_slow_min_prob: f64,
+    /// Maximum Stage 1 entropy for unaddressed ambient group slow-task delegation (`0.10..=1.50`, default `0.55`).
+    #[serde(default = "default_ambient_slow_max_entropy")]
+    pub ambient_slow_max_entropy: f64,
+    /// Minimum Stage 1 probability for explicitly addressed (`@bot` or `private/*`) slow-task delegation (`0.20..=0.95`, default `0.50`).
+    #[serde(default = "default_addressed_slow_min_prob")]
+    pub addressed_slow_min_prob: f64,
+    /// Maximum Stage 1 entropy for explicitly addressed (`@bot` or `private/*`) slow-task delegation (`0.15..=1.50`, default `0.75`).
+    #[serde(default = "default_addressed_slow_max_entropy")]
+    pub addressed_slow_max_entropy: f64,
+    /// Warm KV-Cache window in seconds for prefix-safe adaptive Zone 3 (`0` disables cold shrink; default `270`).
+    #[serde(default = "default_cache_warm_window_secs")]
+    pub cache_warm_window_secs: u64,
+    /// Cold-start Zone 3 window size in messages (`8..=zone3_step_cap`, default `24`).
+    #[serde(default = "default_zone3_cold_step_cap")]
+    pub zone3_cold_step_cap: usize,
+    /// Opt-in single-pass native tool loop strictly for `private/*` DMs (never `group/*`; default `false`).
+    #[serde(default = "default_dm_direct_tools_enabled")]
+    pub dm_direct_tools_enabled: bool,
 }
 
 impl Default for ContentLimits {
@@ -435,13 +485,20 @@ impl Default for ContentLimits {
             video_storyboard_enabled: DEFAULT_VIDEO_STORYBOARD_ENABLED,
             video_max_duration_secs: DEFAULT_VIDEO_MAX_DURATION_SECS,
             video_max_bytes: DEFAULT_VIDEO_MAX_BYTES,
+            ambient_slow_min_prob: DEFAULT_AMBIENT_SLOW_MIN_PROB,
+            ambient_slow_max_entropy: DEFAULT_AMBIENT_SLOW_MAX_ENTROPY,
+            addressed_slow_min_prob: DEFAULT_ADDRESSED_SLOW_MIN_PROB,
+            addressed_slow_max_entropy: DEFAULT_ADDRESSED_SLOW_MAX_ENTROPY,
+            cache_warm_window_secs: DEFAULT_CACHE_WARM_WINDOW_SECS,
+            zone3_cold_step_cap: DEFAULT_ZONE3_COLD_STEP_CAP,
+            dm_direct_tools_enabled: DEFAULT_DM_DIRECT_TOOLS_ENABLED,
         }
     }
 }
 
 /// Partial per-scope or preset override for `ContentLimits`. Any `Some(...)` field overrides
 /// the parent preset or global default.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ContentLimitsOverride {
     #[serde(default)]
@@ -490,7 +547,7 @@ pub struct ContentLimitsOverride {
     pub media_caption_ambient: Option<bool>,
     #[serde(default)]
     pub media_caption_max_chars: Option<usize>,
-    #[serde(default)]
+    #[serde(default, alias = "zone3WarmStepCap")]
     pub zone3_step_cap: Option<usize>,
     #[serde(default)]
     pub zone3_format: Option<Zone3Format>,
@@ -526,6 +583,20 @@ pub struct ContentLimitsOverride {
     pub video_max_duration_secs: Option<u32>,
     #[serde(default)]
     pub video_max_bytes: Option<usize>,
+    #[serde(default)]
+    pub ambient_slow_min_prob: Option<f64>,
+    #[serde(default)]
+    pub ambient_slow_max_entropy: Option<f64>,
+    #[serde(default)]
+    pub addressed_slow_min_prob: Option<f64>,
+    #[serde(default)]
+    pub addressed_slow_max_entropy: Option<f64>,
+    #[serde(default)]
+    pub cache_warm_window_secs: Option<u64>,
+    #[serde(default)]
+    pub zone3_cold_step_cap: Option<usize>,
+    #[serde(default)]
+    pub dm_direct_tools_enabled: Option<bool>,
 }
 
 impl ContentLimitsOverride {
@@ -654,12 +725,65 @@ impl ContentLimitsOverride {
         if child.video_max_bytes.is_some() {
             self.video_max_bytes = child.video_max_bytes;
         }
+        if child.ambient_slow_min_prob.is_some() {
+            self.ambient_slow_min_prob = child.ambient_slow_min_prob;
+        }
+        if child.ambient_slow_max_entropy.is_some() {
+            self.ambient_slow_max_entropy = child.ambient_slow_max_entropy;
+        }
+        if child.addressed_slow_min_prob.is_some() {
+            self.addressed_slow_min_prob = child.addressed_slow_min_prob;
+        }
+        if child.addressed_slow_max_entropy.is_some() {
+            self.addressed_slow_max_entropy = child.addressed_slow_max_entropy;
+        }
+        if child.cache_warm_window_secs.is_some() {
+            self.cache_warm_window_secs = child.cache_warm_window_secs;
+        }
+        if child.zone3_cold_step_cap.is_some() {
+            self.zone3_cold_step_cap = child.zone3_cold_step_cap;
+        }
+        if child.dm_direct_tools_enabled.is_some() {
+            self.dm_direct_tools_enabled = child.dm_direct_tools_enabled;
+        }
     }
 }
 
 impl ContentLimits {
     /// Clamps every field within safe operational bounds so typos cannot trigger OOM or runaway recursion.
     pub fn sanitized(&self) -> Self {
+        let zone3_step_cap = self.zone3_step_cap.clamp(12, HARD_CAP_ZONE3_STEP_CAP);
+        let clamp_f = |v: f64, lo: f64, hi: f64, fallback: f64| -> f64 {
+            if v.is_finite() {
+                v.clamp(lo, hi)
+            } else {
+                fallback
+            }
+        };
+        let ambient_slow_min_prob = clamp_f(
+            self.ambient_slow_min_prob,
+            0.30,
+            0.98,
+            DEFAULT_AMBIENT_SLOW_MIN_PROB,
+        );
+        let ambient_slow_max_entropy = clamp_f(
+            self.ambient_slow_max_entropy,
+            0.10,
+            1.50,
+            DEFAULT_AMBIENT_SLOW_MAX_ENTROPY,
+        );
+        let addressed_slow_min_prob = clamp_f(
+            self.addressed_slow_min_prob,
+            0.20,
+            0.95,
+            DEFAULT_ADDRESSED_SLOW_MIN_PROB,
+        );
+        let addressed_slow_max_entropy = clamp_f(
+            self.addressed_slow_max_entropy,
+            0.15,
+            1.50,
+            DEFAULT_ADDRESSED_SLOW_MAX_ENTROPY,
+        );
         let vision_max_images = self.vision_max_images.min(HARD_CAP_VISION_MAX_IMAGES);
         Self {
             forward_max_depth: self.forward_max_depth.clamp(1, HARD_CAP_FORWARD_MAX_DEPTH),
@@ -716,7 +840,7 @@ impl ContentLimits {
             media_caption_max_chars: self
                 .media_caption_max_chars
                 .clamp(20, HARD_CAP_MEDIA_CAPTION_MAX_CHARS),
-            zone3_step_cap: self.zone3_step_cap.clamp(12, HARD_CAP_ZONE3_STEP_CAP),
+            zone3_step_cap,
             zone3_format: self.zone3_format,
             reminder_max_per_scope: self
                 .reminder_max_per_scope
@@ -761,6 +885,15 @@ impl ContentLimits {
             video_max_bytes: self
                 .video_max_bytes
                 .clamp(1024 * 1024, HARD_CAP_VIDEO_MAX_BYTES),
+            ambient_slow_min_prob,
+            ambient_slow_max_entropy,
+            addressed_slow_min_prob,
+            addressed_slow_max_entropy,
+            cache_warm_window_secs: self
+                .cache_warm_window_secs
+                .min(HARD_CAP_CACHE_WARM_WINDOW_SECS),
+            zone3_cold_step_cap: self.zone3_cold_step_cap.clamp(8, zone3_step_cap),
+            dm_direct_tools_enabled: self.dm_direct_tools_enabled,
         }
     }
 
@@ -889,6 +1022,27 @@ impl ContentLimits {
         if let Some(v) = ov.video_max_bytes {
             next.video_max_bytes = v;
         }
+        if let Some(v) = ov.ambient_slow_min_prob {
+            next.ambient_slow_min_prob = v;
+        }
+        if let Some(v) = ov.ambient_slow_max_entropy {
+            next.ambient_slow_max_entropy = v;
+        }
+        if let Some(v) = ov.addressed_slow_min_prob {
+            next.addressed_slow_min_prob = v;
+        }
+        if let Some(v) = ov.addressed_slow_max_entropy {
+            next.addressed_slow_max_entropy = v;
+        }
+        if let Some(v) = ov.cache_warm_window_secs {
+            next.cache_warm_window_secs = v;
+        }
+        if let Some(v) = ov.zone3_cold_step_cap {
+            next.zone3_cold_step_cap = v;
+        }
+        if let Some(v) = ov.dm_direct_tools_enabled {
+            next.dm_direct_tools_enabled = v;
+        }
         next.sanitized()
     }
 
@@ -920,6 +1074,14 @@ impl ContentLimits {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .and_then(|s| s.parse::<u64>().ok())
+        };
+        let parse_f64 = |key: &str| -> Option<f64> {
+            get_env(key)
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .and_then(|s| s.parse::<f64>().ok())
+                .filter(|v| v.is_finite())
         };
         let parse_bool = |key: &str| -> Option<bool> {
             match get_env(key)
@@ -984,6 +1146,13 @@ impl ContentLimits {
             video_storyboard_enabled: parse_bool("JUST_MARTIN_VIDEO_STORYBOARD_ENABLED"),
             video_max_duration_secs: parse_u32("JUST_MARTIN_VIDEO_MAX_DURATION_SECS"),
             video_max_bytes: parse_usize("JUST_MARTIN_VIDEO_MAX_BYTES"),
+            ambient_slow_min_prob: parse_f64("JUST_MARTIN_AMBIENT_SLOW_MIN_PROB"),
+            ambient_slow_max_entropy: parse_f64("JUST_MARTIN_AMBIENT_SLOW_MAX_ENTROPY"),
+            addressed_slow_min_prob: parse_f64("JUST_MARTIN_ADDRESSED_SLOW_MIN_PROB"),
+            addressed_slow_max_entropy: parse_f64("JUST_MARTIN_ADDRESSED_SLOW_MAX_ENTROPY"),
+            cache_warm_window_secs: parse_u64("JUST_MARTIN_CACHE_WARM_WINDOW_SECS"),
+            zone3_cold_step_cap: parse_usize("JUST_MARTIN_ZONE3_COLD_STEP_CAP"),
+            dm_direct_tools_enabled: parse_bool("JUST_MARTIN_DM_DIRECT_TOOLS_ENABLED"),
         };
         self.apply_override(&ov)
     }

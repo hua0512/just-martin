@@ -581,8 +581,153 @@ async function loadConfigAndPersona() {
   }
 }
 
+async function loadWebChatAndSetup() {
+  const [setup, hist] = await Promise.all([
+    apiGet("/api/v1/read/setup/status"),
+    apiGet("/api/v1/read/webchat/history?limit=60"),
+  ]);
+  $("setup-live-badge").textContent = setup.liveLlm ? "live" : "mock";
+  $("setup-roles-pre").textContent = setup.activeRoles || "direct/mock";
+  renderWebChatHistory(hist.events || []);
+}
+
+function appendWebChatBubble(roleLabel, text, isBot) {
+  const box = $("webchat-messages");
+  const wrap = document.createElement("div");
+  wrap.className = `chat-msg ${isBot ? "bot" : "user"}`;
+  const hdr = document.createElement("div");
+  hdr.className = "chat-role";
+  hdr.textContent = roleLabel;
+  const body = document.createElement("div");
+  body.textContent = text;
+  wrap.append(hdr, body);
+  box.appendChild(wrap);
+  box.scrollTop = box.scrollHeight;
+  return body;
+}
+
+function renderWebChatHistory(events) {
+  const box = $("webchat-messages");
+  clearEl(box);
+  if (!events.length) {
+    appendWebChatBubble("system", "Start chatting with Martin in private/webui/owner (or paste an API key on the right).", true);
+    return;
+  }
+  // `WebReadPool::query_scope_events` already returns events in chronological (seq ASC) order.
+  for (const ev of events) {
+    const isBot =
+      ev.actorId === "just-martin" ||
+      ev.eventType === "bot_reply" ||
+      ev.eventType === "bot_followup" ||
+      ev.eventType === "external_self_msg";
+    appendWebChatBubble(isBot ? "Martin" : (ev.actorName || "Owner"), ev.text || "", isBot);
+  }
+}
+
+async function sendWebChatMessage(text) {
+  const trimmed = (text || "").trim();
+  if (!trimmed) return;
+  appendWebChatBubble("Owner", trimmed, false);
+  const botBody = appendWebChatBubble("Martin", "...", true);
+  $("webchat-status-badge").textContent = "streaming";
+  $("webchat-meta").textContent = "";
+  let streamed = "";
+  try {
+    const res = await fetch("/api/v1/admin/webchat/send", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Martin-CSRF": "1",
+      },
+      body: JSON.stringify({ text: trimmed, stream: true }),
+    });
+    if (res.status === 401) {
+      showLogin();
+      return;
+    }
+    if (!res.ok || !res.body) {
+      const err = await res.json().catch(() => ({}));
+      throw new Error(err.error || `HTTP ${res.status}`);
+    }
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buf = "";
+    let currentEvent = "message";
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += decoder.decode(value, { stream: true });
+      const lines = buf.split(/\r?\n/);
+      buf = lines.pop() || "";
+      for (const line of lines) {
+        if (line.startsWith("event:")) {
+          currentEvent = line.slice(6).trim();
+        } else if (line.startsWith("data:")) {
+          const payload = line.slice(5).trim();
+          if (!payload) continue;
+          try {
+            const obj = JSON.parse(payload);
+            if (currentEvent === "delta" && obj.text) {
+              streamed += obj.text;
+              botBody.textContent = streamed;
+              $("webchat-messages").scrollTop = $("webchat-messages").scrollHeight;
+            } else if (currentEvent === "done") {
+              botBody.textContent = obj.reply || streamed || "(no reply)";
+              $("webchat-meta").textContent = `gate=${obj.gateAction || "-"} · provider=${obj.provider || "-"}`;
+            } else if (currentEvent === "error") {
+              botBody.textContent = `Error: ${obj.error || "unknown"}`;
+            }
+          } catch {}
+        }
+      }
+    }
+  } catch (e) {
+    botBody.textContent = `Error: ${e.message}`;
+    showToast(e.message);
+  } finally {
+    $("webchat-status-badge").textContent = "ready";
+  }
+}
+
+async function loadTraces() {
+  const scopeFilter = ($("traces-scope-filter").value || "").trim();
+  const qs = scopeFilter ? `?scope=${encodeURIComponent(scopeFilter)}&limit=80` : "?limit=80";
+  const data = await apiGet(`/api/v1/read/traces${qs}`);
+  const tbody = $("traces-table").querySelector("tbody");
+  clearEl(tbody);
+  const rows = data.traces || [];
+  if (!rows.length) {
+    const tr = document.createElement("tr");
+    const td = cell("No recorded turn traces yet.");
+    td.colSpan = 7;
+    tr.appendChild(td);
+    tbody.appendChild(tr);
+    return;
+  }
+  for (const t of rows) {
+    const tr = document.createElement("tr");
+    tr.style.cursor = "pointer";
+    tr.append(
+      cell(fmtTs(t.ts)),
+      cell(t.scope, true),
+      cell(t.downgradeReason ? `${t.gateAction} (<- ${t.modelAction})` : t.gateAction, true),
+      cell(`${(t.gateProb || 0).toFixed(2)} / ${(t.gateEntropy || 0).toFixed(2)}`, true),
+      cell(`${t.zone1Chars}/${t.zone2Chars}/${t.zone3Chars}/${t.zone4Chars}`, true),
+      cell(`${t.inputTokens} (${t.cachedTokens})`, true),
+      cell(t.decisionLatencyMs, true),
+    );
+    tr.addEventListener("click", () => {
+      $("trace-detail-pre").textContent = JSON.stringify(t, null, 2);
+    });
+    tbody.appendChild(tr);
+  }
+}
+
 async function refreshActiveTab() {
   if (state.activeTab === "overview") return loadOverview();
+  if (state.activeTab === "webchat") return loadWebChatAndSetup();
+  if (state.activeTab === "traces") return loadTraces();
   if (state.activeTab === "gate") return loadGate();
   if (state.activeTab === "scopes") return loadScopes();
   if (state.activeTab === "jargon") return loadJargon();
@@ -609,6 +754,53 @@ function bindEvents() {
     refreshActiveTab().catch((e) => {
       if (e.message !== "unauthorized") showToast(e.message);
     });
+  });
+
+  $("hot-reload-btn").addEventListener("click", async () => {
+    try {
+      const res = await apiPost("/api/v1/admin/reload", {});
+      showToast(`Reloaded config (${(res.summary && res.summary.activeRoles) || "ok"})`);
+      refreshActiveTab().catch(() => {});
+    } catch (e) {
+      showToast(`Reload failed: ${e.message}`);
+    }
+  });
+
+  $("webchat-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const input = $("webchat-input");
+    const msg = input.value;
+    input.value = "";
+    await sendWebChatMessage(msg);
+  });
+
+  $("webchat-status-cmd").addEventListener("click", () => {
+    sendWebChatMessage("/status");
+  });
+
+  $("setup-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    $("setup-result").textContent = "Activating...";
+    try {
+      const res = await apiPost("/api/v1/admin/setup/configure", {
+        provider: $("setup-provider").value,
+        apiKey: $("setup-apikey").value,
+        model: $("setup-model").value || null,
+        baseUrl: $("setup-baseurl").value || null,
+      });
+      $("setup-apikey").value = "";
+      $("setup-result").textContent = `Active: ${res.provider} (${res.model})`;
+      $("setup-live-badge").textContent = "live";
+      $("setup-roles-pre").textContent = res.activeRoles || "";
+      showToast(`Provider ${res.provider} activated live`);
+    } catch (err) {
+      $("setup-result").textContent = err.message;
+      showToast(`Setup error: ${err.message}`);
+    }
+  });
+
+  $("traces-reload-btn").addEventListener("click", () => {
+    loadTraces().catch((e) => showToast(e.message));
   });
 
   $("login-form").addEventListener("submit", async (e) => {

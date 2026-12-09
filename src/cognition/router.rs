@@ -15,7 +15,7 @@ use crate::core::types::LlmTier;
 use crate::telemetry::{LlmUsageRecord, TelemetrySink, current_call_attribution};
 use async_trait::async_trait;
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 fn now_epoch_ms() -> i64 {
@@ -73,16 +73,85 @@ impl RoleBackend {
 /// explicit chain configured, it falls back across compatible roles (`tier.fallback_roles()`)
 /// while deduplicating by `profile_id` so the same failing backend is never retried twice.
 pub struct RoleLlmRouter {
-    role_chains: HashMap<LlmTier, Vec<RoleBackend>>,
+    role_chains: RwLock<HashMap<LlmTier, Vec<RoleBackend>>>,
+    all_profiles: RwLock<HashMap<String, RoleBackend>>,
+    fallback_llm: Option<Arc<dyn LlmSeam>>,
     telemetry: Mutex<Option<Arc<TelemetrySink>>>,
 }
 
 impl RoleLlmRouter {
     pub fn new(role_chains: HashMap<LlmTier, Vec<RoleBackend>>) -> Self {
+        let mut all_profiles = HashMap::new();
+        for chain in role_chains.values() {
+            for b in chain {
+                all_profiles
+                    .entry(b.profile_id.clone())
+                    .or_insert_with(|| b.clone());
+            }
+        }
         Self {
-            role_chains,
+            role_chains: RwLock::new(role_chains),
+            all_profiles: RwLock::new(all_profiles),
+            fallback_llm: None,
             telemetry: Mutex::new(None),
         }
+    }
+
+    pub fn with_fallback_llm(mut self, fallback: Arc<dyn LlmSeam>) -> Self {
+        self.fallback_llm = Some(fallback);
+        self
+    }
+
+    pub fn with_profile_catalog(self, catalog: HashMap<String, RoleBackend>) -> Self {
+        {
+            let mut map = self.all_profiles.write().unwrap_or_else(|e| e.into_inner());
+            for (k, v) in catalog {
+                map.insert(k, v);
+            }
+        }
+        self
+    }
+
+    /// Atomically replaces active role chains (used by SIGHUP / WebUI hot-reload & 1-Key Setup Wizard).
+    pub fn swap_role_chains(
+        &self,
+        new_chains: HashMap<LlmTier, Vec<RoleBackend>>,
+        extra_catalog: HashMap<String, RoleBackend>,
+    ) {
+        let mut catalog = extra_catalog;
+        for chain in new_chains.values() {
+            for b in chain {
+                catalog
+                    .entry(b.profile_id.clone())
+                    .or_insert_with(|| b.clone());
+            }
+        }
+        *self.role_chains.write().unwrap_or_else(|e| e.into_inner()) = new_chains;
+        *self.all_profiles.write().unwrap_or_else(|e| e.into_inner()) = catalog;
+    }
+
+    /// Switches `tier`'s primary profile to a known configured `profile_id` (used by `/model <role> <profile>`).
+    pub fn switch_role_primary(&self, tier: LlmTier, profile_id: &str) -> Result<String, String> {
+        let target = {
+            let catalog = self.all_profiles.read().unwrap_or_else(|e| e.into_inner());
+            catalog.get(profile_id).cloned()
+        }
+        .ok_or_else(|| format!("unknown configured profile `{profile_id}`"))?;
+
+        let label = format!("{}({})", target.profile_id, target.model_label);
+        let mut chains = self.role_chains.write().unwrap_or_else(|e| e.into_inner());
+        let entry = chains.entry(tier).or_default();
+        entry.retain(|b| b.profile_id != target.profile_id);
+        entry.insert(0, target);
+        Ok(label)
+    }
+
+    /// Lists all known configured profile IDs available for hot-switching.
+    pub fn known_profile_ids(&self) -> Vec<String> {
+        let catalog = self.all_profiles.read().unwrap_or_else(|e| e.into_inner());
+        let mut ids: Vec<String> = catalog.keys().cloned().collect();
+        ids.sort();
+        ids
     }
 
     pub fn from_tiers(fast: RoleBackend, strong: RoleBackend, vision: RoleBackend) -> Self {
@@ -92,10 +161,7 @@ impl RoleLlmRouter {
         map.insert(LlmTier::Strong, vec![strong.clone()]);
         map.insert(LlmTier::Vision, vec![vision]);
         map.insert(LlmTier::Dreaming, vec![strong, fast]);
-        Self {
-            role_chains: map,
-            telemetry: Mutex::new(None),
-        }
+        Self::new(map)
     }
 
     pub fn attach_telemetry(&self, sink: Arc<TelemetrySink>) {
@@ -125,7 +191,7 @@ impl RoleLlmRouter {
             }
             let items = chain
                 .into_iter()
-                .map(|b| (b.profile_id.clone(), b.model_label.clone()))
+                .map(|b| (b.profile_id, b.model_label))
                 .collect();
             out.push((role.as_str().to_string(), items));
         }
@@ -133,13 +199,22 @@ impl RoleLlmRouter {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.role_chains.values().all(Vec::is_empty)
+        self.role_chains
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .all(Vec::is_empty)
     }
 
     /// Returns the first active backend that will handle `tier` (used to pull active `maxOutputTokens`
     /// and `maxToolSteps` instead of inspecting an unconfigured primary profile).
-    pub fn active_primary_for(&self, tier: LlmTier) -> Option<&RoleBackend> {
+    pub fn active_primary_for(&self, tier: LlmTier) -> Option<RoleBackend> {
         self.candidates_for(tier).into_iter().next()
+    }
+
+    /// Returns the resolved primary `profile_id` for `tier` (used for per-profile Zone 3 cache epochs).
+    pub fn active_profile_id_for(&self, tier: LlmTier) -> Option<String> {
+        self.active_primary_for(tier).map(|b| b.profile_id)
     }
 
     /// Returns a concise human-readable summary of active role -> profile(model) chains for startup logs.
@@ -166,14 +241,15 @@ impl RoleLlmRouter {
         parts.join(", ")
     }
 
-    fn candidates_for(&self, tier: LlmTier) -> Vec<&RoleBackend> {
+    fn candidates_for(&self, tier: LlmTier) -> Vec<RoleBackend> {
+        let chains = self.role_chains.read().unwrap_or_else(|e| e.into_inner());
         let mut out = Vec::new();
         let mut seen = HashSet::new();
 
-        if let Some(primary_chain) = self.role_chains.get(&tier) {
+        if let Some(primary_chain) = chains.get(&tier) {
             for b in primary_chain {
-                if seen.insert(b.profile_id.as_str()) {
-                    out.push(b);
+                if seen.insert(b.profile_id.clone()) {
+                    out.push(b.clone());
                 }
             }
         }
@@ -182,10 +258,10 @@ impl RoleLlmRouter {
         // letting `SocialEngine::generate_voice_reply` explicitly retry text-only instead).
         if out.is_empty() {
             for &fb_role in tier.fallback_roles() {
-                if let Some(fb_chain) = self.role_chains.get(&fb_role) {
+                if let Some(fb_chain) = chains.get(&fb_role) {
                     for b in fb_chain {
-                        if seen.insert(b.profile_id.as_str()) {
-                            out.push(b);
+                        if seen.insert(b.profile_id.clone()) {
+                            out.push(b.clone());
                         }
                     }
                 }
@@ -203,6 +279,9 @@ impl LlmSeam for RoleLlmRouter {
     ) -> Result<GenerateTextOutput, SeamError> {
         let candidates = self.candidates_for(input.tier);
         if candidates.is_empty() {
+            if let Some(ref fb) = self.fallback_llm {
+                return fb.generate_text(input).await;
+            }
             return Err(SeamError::Llm(format!(
                 "no LLM backend configured for role `{}`",
                 input.tier.as_str()
@@ -289,9 +368,80 @@ impl LlmSeam for RoleLlmRouter {
         Err(last_err.unwrap_or_else(|| SeamError::Llm("all role backends failed".to_string())))
     }
 
+    async fn stream_text(
+        &self,
+        input: GenerateTextInput,
+        delta_tx: tokio::sync::mpsc::UnboundedSender<String>,
+    ) -> Result<GenerateTextOutput, SeamError> {
+        let candidates = self.candidates_for(input.tier);
+        let Some(first) = candidates.into_iter().next() else {
+            if let Some(ref fb) = self.fallback_llm {
+                return fb.stream_text(input, delta_tx).await;
+            }
+            return Err(SeamError::Llm(format!(
+                "no LLM backend configured for role `{}`",
+                input.tier.as_str()
+            )));
+        };
+        let sink = self.telemetry();
+        let attr = current_call_attribution();
+        let started = Instant::now();
+        let res = first.llm.stream_text(input.clone(), delta_tx).await;
+        if let Some(ref s) = sink {
+            match &res {
+                Ok(out) => s.record(LlmUsageRecord::build(
+                    now_epoch_ms(),
+                    attr,
+                    input.tier.as_str(),
+                    &first.profile_id,
+                    &first.model_label,
+                    out.usage.input_tokens,
+                    out.usage.cached_tokens,
+                    0,
+                    out.usage.output_tokens,
+                    started.elapsed().as_millis() as u64,
+                    first.pricing.as_ref(),
+                    "ok",
+                )),
+                Err(SeamError::Cancelled) => s.record(LlmUsageRecord::build(
+                    now_epoch_ms(),
+                    attr,
+                    input.tier.as_str(),
+                    &first.profile_id,
+                    &first.model_label,
+                    0,
+                    0,
+                    0,
+                    0,
+                    started.elapsed().as_millis() as u64,
+                    first.pricing.as_ref(),
+                    "cancelled",
+                )),
+                Err(_) => s.record(LlmUsageRecord::build(
+                    now_epoch_ms(),
+                    attr,
+                    input.tier.as_str(),
+                    &first.profile_id,
+                    &first.model_label,
+                    0,
+                    0,
+                    0,
+                    0,
+                    started.elapsed().as_millis() as u64,
+                    first.pricing.as_ref(),
+                    "error",
+                )),
+            }
+        }
+        res
+    }
+
     async fn run_tool_loop(&self, input: ToolLoopInput) -> Result<ToolLoopOutput, SeamError> {
         let candidates = self.candidates_for(input.tier);
         if candidates.is_empty() {
+            if let Some(ref fb) = self.fallback_llm {
+                return fb.run_tool_loop(input).await;
+            }
             return Err(SeamError::Llm(format!(
                 "no tool-loop LLM backend configured for role `{}`",
                 input.tier.as_str()
@@ -429,6 +579,69 @@ impl LlmSeam for MeteredLlmWrapper {
         let attr = current_call_attribution();
         let started = Instant::now();
         match self.inner.generate_text(input).await {
+            Ok(out) => {
+                self.telemetry.record(LlmUsageRecord::build(
+                    now_epoch_ms(),
+                    attr,
+                    tier.as_str(),
+                    &self.profile_id,
+                    &self.model_label,
+                    out.usage.input_tokens,
+                    out.usage.cached_tokens,
+                    0,
+                    out.usage.output_tokens,
+                    started.elapsed().as_millis() as u64,
+                    self.pricing.as_ref(),
+                    "ok",
+                ));
+                Ok(out)
+            }
+            Err(SeamError::Cancelled) => {
+                self.telemetry.record(LlmUsageRecord::build(
+                    now_epoch_ms(),
+                    attr,
+                    tier.as_str(),
+                    &self.profile_id,
+                    &self.model_label,
+                    0,
+                    0,
+                    0,
+                    0,
+                    started.elapsed().as_millis() as u64,
+                    self.pricing.as_ref(),
+                    "cancelled",
+                ));
+                Err(SeamError::Cancelled)
+            }
+            Err(err) => {
+                self.telemetry.record(LlmUsageRecord::build(
+                    now_epoch_ms(),
+                    attr,
+                    tier.as_str(),
+                    &self.profile_id,
+                    &self.model_label,
+                    0,
+                    0,
+                    0,
+                    0,
+                    started.elapsed().as_millis() as u64,
+                    self.pricing.as_ref(),
+                    "error",
+                ));
+                Err(err)
+            }
+        }
+    }
+
+    async fn stream_text(
+        &self,
+        input: GenerateTextInput,
+        delta_tx: tokio::sync::mpsc::UnboundedSender<String>,
+    ) -> Result<GenerateTextOutput, SeamError> {
+        let tier = input.tier;
+        let attr = current_call_attribution();
+        let started = Instant::now();
+        match self.inner.stream_text(input, delta_tx).await {
             Ok(out) => {
                 self.telemetry.record(LlmUsageRecord::build(
                     now_epoch_ms(),
@@ -730,10 +943,12 @@ mod tests {
                 search_depth: SearchDepth::Basic,
                 system_prompt: "sys".into(),
                 goal: "remind me".into(),
+                initial_messages: None,
                 media: vec![],
                 max_steps: 2,
                 max_tokens: 128,
                 executor: Arc::new(EmptyTools),
+                controller: None,
                 cancel: CancellationToken::new(),
             })
             .await
@@ -847,12 +1062,14 @@ mod tests {
                 search_depth: SearchDepth::Basic,
                 system_prompt: "sys".into(),
                 goal: "remind me".into(),
+                initial_messages: None,
                 media: vec![],
                 max_steps: 2,
                 max_tokens: 128,
                 executor: Arc::new(SideEffectTool {
                     committed: AtomicBool::new(false),
                 }),
+                controller: None,
                 cancel: CancellationToken::new(),
             })
             .await;

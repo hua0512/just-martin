@@ -12,8 +12,8 @@ use crate::core::types::{ActiveScope, MentionTarget, ReplyContext};
 use crate::eval::gate::{GateCalibrationFit, GateReport};
 use crate::harness::firewall::render_event_plain_summary;
 use crate::memory::store::{
-    GateDecisionSample, MemoryError, ScopedMemoryStore, list_gate_decisions_conn,
-    parse_rich_payload, sample_unlabeled_gate_decisions_conn,
+    GateDecisionSample, MemoryError, ScopedMemoryStore, TurnTraceRow, list_gate_decisions_conn,
+    list_turn_traces_conn, parse_rich_payload, sample_unlabeled_gate_decisions_conn,
 };
 use crate::telemetry::utc_day_bucket;
 use rusqlite::{Connection, OpenFlags, params};
@@ -723,6 +723,14 @@ impl WebReadPool {
         self.with_readonly(|conn| {
             crate::memory::jargon::list_scope_jargon_conn(conn, scope_filter, status_filter, limit)
         })
+    }
+
+    pub fn query_turn_traces(
+        &self,
+        scope_filter: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<TurnTraceRow>, MemoryError> {
+        self.with_readonly(|conn| list_turn_traces_conn(conn, scope_filter, limit))
     }
 }
 

@@ -1,0 +1,8 @@
+target/
+.git/
+.env
+data/events.db*
+data/memory/groups/
+data/memory/private/
+data/stickers/
+*.log

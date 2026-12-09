@@ -96,6 +96,28 @@ struct PartialToolCall {
     finalized: Option<serde_json::Value>,
 }
 
+/// Validates raw JSON tool-call arguments identically across `complete()`, `stream()`, and
+/// `collect_stream()`. Truncated (`StopReason::MaxTokens`), malformed, or non-object JSON is
+/// preserved as `Value::String(...)` so `AgentLoopRunner` rejects `!arguments.is_object()`
+/// without executing the tool with empty/default arguments.
+pub(crate) fn parse_tool_arguments(args_raw: &str, truncated_by_length: bool) -> serde_json::Value {
+    let trimmed = args_raw.trim();
+    if truncated_by_length {
+        serde_json::Value::String(
+            "tool call truncated by max_tokens (finish_reason=length); retry with concise arguments"
+                .to_string(),
+        )
+    } else if trimmed.is_empty() {
+        serde_json::Value::Object(serde_json::Map::new())
+    } else {
+        match serde_json::from_str::<serde_json::Value>(trimmed) {
+            Ok(v) if v.is_object() => v,
+            Ok(_) => serde_json::Value::String("tool arguments JSON must be an object".to_string()),
+            Err(e) => serde_json::Value::String(format!("malformed JSON tool arguments: {e}")),
+        }
+    }
+}
+
 /// Collects a [`ModelStream`] into a single [`ChatResponse`].
 pub async fn collect_stream(mut stream: ModelStream) -> Result<ChatResponse, AiError> {
     let mut model = String::new();
@@ -164,11 +186,12 @@ pub async fn collect_stream(mut stream: ModelStream) -> Result<ChatResponse, AiE
         content.push(ContentBlock::text(text_buf));
     }
     let has_tools = !tool_calls.is_empty();
+    let truncated_by_length = stop_reason == StopReason::MaxTokens;
     for (idx, tc) in tool_calls {
         let arguments = match tc.finalized {
+            Some(v) if truncated_by_length && v.is_object() => parse_tool_arguments("", true),
             Some(v) => v,
-            None => serde_json::from_str(&tc.args_buf)
-                .unwrap_or_else(|_| serde_json::Value::Object(serde_json::Map::new())),
+            None => parse_tool_arguments(&tc.args_buf, truncated_by_length),
         };
         let id = if tc.id.is_empty() {
             format!("call_{idx}")
@@ -292,5 +315,56 @@ mod tests {
         assert_eq!(frames[0].event.as_deref(), Some("content_block_delta"));
         assert_eq!(frames[0].data, "{\"text\":\"你好，世界\"}");
         assert_eq!(frames[1].data, "[DONE]");
+    }
+
+    #[tokio::test]
+    async fn collect_stream_rejects_malformed_and_length_truncated_tool_args() {
+        let malformed_stream: ModelStream = Box::pin(futures_util::stream::iter(vec![
+            Ok(StreamEvent::ToolCallStart {
+                index: 0,
+                id: "c1".into(),
+                name: "web_read".into(),
+            }),
+            Ok(StreamEvent::ToolCallDelta {
+                index: 0,
+                arguments_delta: "{\"url\":\"https://example.com".into(),
+            }),
+            Ok(StreamEvent::MessageEnd {
+                stop_reason: StopReason::ToolUse,
+            }),
+        ]));
+        let resp = collect_stream(malformed_stream).await.unwrap();
+        let tc = resp.tool_calls();
+        assert_eq!(tc.len(), 1);
+        assert!(
+            tc[0].2.is_string(),
+            "malformed tool args must stay Value::String so AgentLoopRunner blocks execution, got {:?}",
+            tc[0].2
+        );
+
+        let trunc_stream: ModelStream = Box::pin(futures_util::stream::iter(vec![
+            Ok(StreamEvent::ToolCallStart {
+                index: 0,
+                id: "c2".into(),
+                name: "schedule_reminder".into(),
+            }),
+            Ok(StreamEvent::ToolCallEnd {
+                index: 0,
+                id: "c2".into(),
+                name: "schedule_reminder".into(),
+                arguments: serde_json::json!({}),
+            }),
+            Ok(StreamEvent::MessageEnd {
+                stop_reason: StopReason::MaxTokens,
+            }),
+        ]));
+        let resp2 = collect_stream(trunc_stream).await.unwrap();
+        let tc2 = resp2.tool_calls();
+        assert_eq!(tc2.len(), 1);
+        assert!(
+            tc2[0].2.is_string(),
+            "StopReason::MaxTokens tool args must be rejected as Value::String, got {:?}",
+            tc2[0].2
+        );
     }
 }

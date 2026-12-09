@@ -212,11 +212,15 @@ pub struct ToolLoopInput {
     pub search_depth: SearchDepth,
     pub system_prompt: String,
     pub goal: String,
+    /// Optional pre-lowered 4-Zone messages (used by opt-in `dmDirectToolsEnabled` single-pass DM loops).
+    pub initial_messages: Option<Vec<martin_ai::ModelMessage>>,
     /// Optional System-0 verified image attachments (`data:image/...;base64,...`) attached to the initial goal.
     pub media: Vec<DecisionMediaPart>,
     pub max_steps: usize,
     pub max_tokens: u32,
     pub executor: Arc<dyn ToolExecutor>,
+    /// Optional duplex `RunController` enabling mid-flight `steer()` / `follow_up()` / `abort()`.
+    pub controller: Option<martin_agent::RunController>,
     pub cancel: CancellationToken,
 }
 
@@ -235,6 +239,20 @@ pub trait LlmSeam: Send + Sync {
         &self,
         input: GenerateTextInput,
     ) -> Result<GenerateTextOutput, SeamError>;
+
+    /// Optional incremental streaming text generation (used by WebChat SSE and DM progressive edits).
+    /// Providers without native streaming inherit a safe fallback that emits the full completed text.
+    async fn stream_text(
+        &self,
+        input: GenerateTextInput,
+        delta_tx: tokio::sync::mpsc::UnboundedSender<String>,
+    ) -> Result<GenerateTextOutput, SeamError> {
+        let out = self.generate_text(input).await?;
+        if !out.text.is_empty() {
+            let _ = delta_tx.send(out.text.clone());
+        }
+        Ok(out)
+    }
 
     async fn run_tool_loop(&self, _input: ToolLoopInput) -> Result<ToolLoopOutput, SeamError> {
         Err(SeamError::Llm(

@@ -17,6 +17,8 @@
     </div>
     <nav class="tabs" id="nav-tabs">
       <button type="button" class="tab active" data-tab="overview">Overview &amp; Cost</button>
+      <button type="button" class="tab" data-tab="webchat">WebChat &amp; Setup</button>
+      <button type="button" class="tab" data-tab="traces">Traces</button>
       <button type="button" class="tab" data-tab="gate">Gate Labeller</button>
       <button type="button" class="tab" data-tab="scopes">Scopes &amp; Masks</button>
       <button type="button" class="tab" data-tab="jargon">Jargon</button>
@@ -24,6 +26,7 @@
       <button type="button" class="tab" data-tab="config">Config &amp; Persona</button>
     </nav>
     <div class="top-actions">
+      <button type="button" class="btn ghost" id="hot-reload-btn" title="Hot-reload model-quirks.json, ContentLimits &amp; scope masks">Reload Config</button>
       <button type="button" class="btn ghost" id="refresh-btn">Refresh</button>
       <button type="button" class="btn ghost hidden" id="logout-btn">Logout</button>
     </div>
@@ -93,6 +96,98 @@
               </thead>
               <tbody></tbody>
             </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- Tab 1b: Embedded WebChat & 1-Key Setup Wizard -->
+      <section class="tab-panel hidden" data-panel="webchat">
+        <div class="split-2">
+          <div class="panel">
+            <div class="panel-head">
+              <h2>Private WebChat (<code>private/webui/owner</code>)</h2>
+              <span class="badge" id="webchat-status-badge">ready</span>
+            </div>
+            <div id="webchat-messages" class="chat-box"></div>
+            <form id="webchat-form" class="chat-form">
+              <textarea id="webchat-input" class="code-input" rows="2" placeholder="Talk to Martin (or run /status, /dream, /model ...)" required></textarea>
+              <div class="row">
+                <button type="submit" class="btn primary" id="webchat-send-btn">Send (SSE)</button>
+                <button type="button" class="btn ghost" id="webchat-status-cmd">/status</button>
+                <span id="webchat-meta" class="muted"></span>
+              </div>
+            </form>
+          </div>
+          <div class="panel">
+            <div class="panel-head">
+              <h2>1-Key Quick Setup</h2>
+              <span class="badge" id="setup-live-badge">mock</span>
+            </div>
+            <p class="muted">
+              Paste a single API key to activate all roles live without restarting. Keys are never echoed back by any read API.
+            </p>
+            <form id="setup-form" class="setup-form">
+              <label for="setup-provider">Provider Preset</label>
+              <select id="setup-provider" class="select-input">
+                <option value="openai">OpenAI</option>
+                <option value="anthropic">Anthropic</option>
+                <option value="deepseek">DeepSeek</option>
+                <option value="openrouter">OpenRouter</option>
+                <option value="gemini">Gemini (OpenAI compat)</option>
+                <option value="ollama">Local Ollama / vLLM</option>
+                <option value="custom">Custom Relay</option>
+              </select>
+              <label for="setup-apikey">API Key</label>
+              <input id="setup-apikey" type="password" autocomplete="off" placeholder="sk-... (optional for local Ollama)">
+              <label for="setup-model">Model (optional override)</label>
+              <input id="setup-model" type="text" placeholder="Leave blank for preset default">
+              <label for="setup-baseurl">Base URL (optional override)</label>
+              <input id="setup-baseurl" type="text" placeholder="https://...">
+              <div class="row">
+                <button type="submit" class="btn primary">Activate Provider Live</button>
+                <span id="setup-result" class="muted"></span>
+              </div>
+            </form>
+            <h3>Active Roles</h3>
+            <pre id="setup-roles-pre" class="code-box"></pre>
+          </div>
+        </div>
+      </section>
+
+      <!-- Tab 1c: Turn Trace Drawer -->
+      <section class="tab-panel hidden" data-panel="traces">
+        <div class="split-2">
+          <div class="panel">
+            <div class="panel-head">
+              <h2>Turn Trace Inspector</h2>
+              <div class="row">
+                <input id="traces-scope-filter" type="text" placeholder="Filter scope (optional)">
+                <button type="button" class="btn ghost" id="traces-reload-btn">Filter</button>
+              </div>
+            </div>
+            <div class="table-wrap">
+              <table id="traces-table">
+                <thead>
+                  <tr>
+                    <th>Time</th>
+                    <th>Scope</th>
+                    <th>Gate</th>
+                    <th>Prob/Ent</th>
+                    <th>Z1/Z2/Z3/Z4</th>
+                    <th>Tok (Cached)</th>
+                    <th>ms</th>
+                  </tr>
+                </thead>
+                <tbody></tbody>
+              </table>
+            </div>
+          </div>
+          <div class="panel">
+            <div class="panel-head">
+              <h2>Trace Drawer Detail</h2>
+              <span class="muted">Recalled turns are atomically scrubbed</span>
+            </div>
+            <pre id="trace-detail-pre" class="code-box">Select a trace row to inspect Zone sizes, Lore/Jargon hits, tools, and downgrade reasons.</pre>
           </div>
         </div>
       </section>

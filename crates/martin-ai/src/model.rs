@@ -6,6 +6,7 @@
 use crate::message::{ContentBlock, ModelMessage, ModelUsage, StopReason, ToolDefinition};
 use crate::stream::{ModelStream, collect_stream, response_to_stream};
 use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use thiserror::Error;
@@ -45,11 +46,23 @@ impl AiError {
     }
 }
 
+/// Tool selection policy passed alongside `ChatRequest::tools`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolChoice {
+    #[default]
+    Auto,
+    /// Keeps `tools` declared on the wire (required by Anthropic and strict OpenAI/vLLM servers
+    /// whenever prior messages contain tool calls/results) while forcing pure text synthesis.
+    None,
+}
+
 /// Provider-neutral single-turn model invocation payload.
 #[derive(Debug, Clone)]
 pub struct ChatRequest {
     pub messages: Vec<ModelMessage>,
     pub tools: Vec<ToolDefinition>,
+    pub tool_choice: ToolChoice,
     pub max_tokens: u32,
     pub temperature: Option<f64>,
     pub cancel: CancellationToken,
@@ -60,6 +73,7 @@ impl ChatRequest {
         Self {
             messages,
             tools: Vec::new(),
+            tool_choice: ToolChoice::Auto,
             max_tokens,
             temperature: None,
             cancel: CancellationToken::new(),
@@ -68,6 +82,11 @@ impl ChatRequest {
 
     pub fn with_tools(mut self, tools: Vec<ToolDefinition>) -> Self {
         self.tools = tools;
+        self
+    }
+
+    pub fn with_tool_choice(mut self, tool_choice: ToolChoice) -> Self {
+        self.tool_choice = tool_choice;
         self
     }
 

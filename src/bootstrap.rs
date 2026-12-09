@@ -70,6 +70,7 @@ fn parse_csv_env(name: &str) -> Vec<String> {
 pub fn build_firewall_from_env() -> ScopeFirewall {
     let mut owners = HashMap::new();
     owners.insert("local-sim".to_string(), vec!["owner".to_string()]);
+    owners.insert("webui".to_string(), vec!["owner".to_string()]);
     for (platform, var) in [
         ("telegram", "OWNER_TELEGRAM_IDS"),
         ("qq", "OWNER_QQ_IDS"),
@@ -504,9 +505,17 @@ pub struct BuiltLlm {
     pub live_llm: bool,
 }
 
-/// Builds System 2 [`RoleLlmRouter`] from `config/model-quirks.json` and environment overrides.
-pub fn build_llm(cfg: Option<&ModelQuirksConfig>, is_example_fallback: bool) -> BuiltLlm {
+/// Builds ordered role chains plus the full configured profile catalog (for live `/model`
+/// switching and `SIGHUP` / WebUI hot-reload).
+pub fn build_llm_chains_and_catalog(
+    cfg: Option<&ModelQuirksConfig>,
+    is_example_fallback: bool,
+) -> (
+    HashMap<LlmTier, Vec<RoleBackend>>,
+    HashMap<String, RoleBackend>,
+) {
     let mut chains: HashMap<LlmTier, Vec<RoleBackend>> = HashMap::new();
+    let mut catalog: HashMap<String, RoleBackend> = HashMap::new();
 
     if let Some(c) = cfg {
         for (tier, binding) in [
@@ -518,7 +527,41 @@ pub fn build_llm(cfg: Option<&ModelQuirksConfig>, is_example_fallback: bool) -> 
         ] {
             let resolved = resolve_llm_role_chain(c, binding, is_example_fallback);
             if !resolved.is_empty() {
+                for b in &resolved {
+                    catalog
+                        .entry(b.profile_id.clone())
+                        .or_insert_with(|| b.clone());
+                }
                 chains.insert(tier, resolved);
+            }
+        }
+        // Populate profile catalog with any other configured LLM profiles in `model-quirks.json`
+        // so `/model <role> <profile>` can switch to standby profiles without restarting.
+        let custom_gw_active = env_non_empty("CUSTOM_GATEWAY_BASE_URL").is_some();
+        let anthropic_ep_override = env_non_empty("ANTHROPIC_ENDPOINT");
+        for (id, profile) in &c.profiles {
+            if catalog.contains_key(id)
+                || !matches!(
+                    profile.kind.as_str(),
+                    "openai-compatible" | "anthropic-compatible"
+                )
+            {
+                continue;
+            }
+            if is_example_fallback && custom_gw_active {
+                continue;
+            }
+            if let Some(mut resolved) = c.resolve_profile_with_env(id, env_non_empty) {
+                if is_example_fallback
+                    && resolved.kind == "anthropic-compatible"
+                    && resolved.api_key_env.as_deref() == Some("ANTHROPIC_API_KEY")
+                    && let Some(ref ep) = anthropic_ep_override
+                {
+                    resolved.endpoint = join_protocol_url(ep, "anthropic-compatible");
+                }
+                if let Some(backend) = instantiate_llm_from_resolved(resolved, Some(profile)) {
+                    catalog.insert(id.clone(), backend);
+                }
             }
         }
     }
@@ -719,11 +762,30 @@ pub fn build_llm(cfg: Option<&ModelQuirksConfig>, is_example_fallback: bool) -> 
         }
     }
 
-    let router = Arc::new(RoleLlmRouter::new(chains));
+    for chain in chains.values() {
+        for b in chain {
+            catalog
+                .entry(b.profile_id.clone())
+                .or_insert_with(|| b.clone());
+        }
+    }
+    (chains, catalog)
+}
+
+/// Builds System 2 [`RoleLlmRouter`] from `config/model-quirks.json` and environment overrides.
+/// Always exposes a hot-swappable [`RoleLlmRouter`] (falling back to [`MockFastLlm`] on 0-key
+/// startup) so the embedded 1-Key Setup Wizard and `SIGHUP` hot-reload work with zero restarts.
+pub fn build_llm(cfg: Option<&ModelQuirksConfig>, is_example_fallback: bool) -> BuiltLlm {
+    let (chains, catalog) = build_llm_chains_and_catalog(cfg, is_example_fallback);
+    let router = Arc::new(
+        RoleLlmRouter::new(chains)
+            .with_profile_catalog(catalog)
+            .with_fallback_llm(Arc::new(MockFastLlm)),
+    );
     if router.is_empty() {
         BuiltLlm {
-            llm: Arc::new(MockFastLlm),
-            router: None,
+            llm: Arc::clone(&router) as Arc<dyn LlmSeam>,
+            router: Some(router),
             live_llm: false,
         }
     } else {
@@ -733,6 +795,330 @@ pub fn build_llm(cfg: Option<&ModelQuirksConfig>, is_example_fallback: bool) -> 
             router: Some(router),
             live_llm: true,
         }
+    }
+}
+
+/// Summary returned by [`HotReloader::reload`] (for `SIGHUP` logs and WebUI `/api/admin/reload`).
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HotReloadSummary {
+    pub reloaded_at_ms: i64,
+    pub quirks_reloaded: bool,
+    pub persona_reloaded: bool,
+    pub role_chains_updated: bool,
+    pub limits_updated: bool,
+    pub allowlist_updated: bool,
+    pub active_roles: String,
+}
+
+/// Payload for the 1-Key WebUI Setup Wizard (`POST /api/v1/admin/setup/configure`).
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SingleKeySetupRequest {
+    pub provider: String,
+    #[serde(default)]
+    pub api_key: String,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub base_url: Option<String>,
+    #[serde(default)]
+    pub protocol: Option<String>,
+}
+
+/// Secret-free confirmation returned by [`HotReloader::configure_single_key`].
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SingleKeySetupResult {
+    pub ok: bool,
+    pub provider: String,
+    pub protocol: String,
+    pub base_url: String,
+    pub model: String,
+    pub active_roles: String,
+}
+
+type LiveAllowScopesHandle = Arc<std::sync::RwLock<Option<HashSet<String>>>>;
+
+/// Parses `JUST_MARTIN_ALLOW_SCOPES` (falling back to legacy `LIVE_ALLOW_SCOPES`), normalizing
+/// `"__"` path separators to `"/"` identically between startup and hot-reload.
+pub fn parse_live_allow_scopes_from_env() -> Option<HashSet<String>> {
+    env_non_empty("JUST_MARTIN_ALLOW_SCOPES")
+        .or_else(|| env_non_empty("LIVE_ALLOW_SCOPES"))
+        .map(|raw| {
+            raw.split(',')
+                .map(|s| s.trim().replace("__", "/"))
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+}
+
+/// Coordinates zero-downtime hot-reload (`SIGHUP` + WebUI `/api/admin/reload`) and 1-Key live
+/// provider configuration across `SocialEngine`, `RoleLlmRouter`, `PersonaRegistry`, and
+/// `AgentRuntime`'s live scope allowlist.
+pub struct HotReloader {
+    engine: Arc<SocialEngine>,
+    role_router: Option<Arc<RoleLlmRouter>>,
+    persona_dir: PathBuf,
+    fallback_persona: String,
+    quirks_path: Option<PathBuf>,
+    live_allow_scopes: std::sync::RwLock<Option<LiveAllowScopesHandle>>,
+}
+
+impl HotReloader {
+    pub fn new(
+        engine: Arc<SocialEngine>,
+        role_router: Option<Arc<RoleLlmRouter>>,
+        persona_dir: impl Into<PathBuf>,
+        fallback_persona: impl Into<String>,
+    ) -> Self {
+        Self {
+            engine,
+            role_router,
+            persona_dir: persona_dir.into(),
+            fallback_persona: fallback_persona.into(),
+            quirks_path: None,
+            live_allow_scopes: std::sync::RwLock::new(None),
+        }
+    }
+
+    pub fn with_quirks_path(mut self, path: impl Into<PathBuf>) -> Self {
+        self.quirks_path = Some(path.into());
+        self
+    }
+
+    pub fn attach_live_allow_scopes(
+        &self,
+        handle: Arc<std::sync::RwLock<Option<HashSet<String>>>>,
+    ) {
+        *self
+            .live_allow_scopes
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = Some(handle);
+    }
+
+    pub fn update_live_allow_scopes(&self, allow: Option<HashSet<String>>) {
+        if let Some(handle) = self
+            .live_allow_scopes
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
+            *handle.write().unwrap_or_else(|e| e.into_inner()) = allow;
+        }
+    }
+
+    /// Reloads `model-quirks.json` (role chains + `ContentLimits`), `PersonaRegistry` (scope masks),
+    /// and `LIVE_ALLOW_SCOPES` without restarting the process or dropping active connections.
+    pub fn reload(&self) -> Result<HotReloadSummary, String> {
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as i64;
+
+        let loaded_quirks: Option<(ModelQuirksConfig, bool)> = if let Some(ref p) = self.quirks_path
+        {
+            let cfg = ModelQuirksConfig::load_from_file(p)
+                .map_err(|e| format!("failed to reload {}: {e}", p.display()))?;
+            Some((cfg, false))
+        } else {
+            ModelQuirksConfig::load_with_source()
+        };
+
+        let mut quirks_reloaded = false;
+        let mut role_chains_updated = false;
+        let mut limits_updated = false;
+
+        if let Some((cfg, is_example)) = loaded_quirks {
+            quirks_reloaded = true;
+            let new_limits = cfg.limits.with_env_overrides().sanitized();
+            self.engine.update_content_limits(new_limits);
+            limits_updated = true;
+
+            if let Some(ref router) = self.role_router {
+                let (chains, catalog) = build_llm_chains_and_catalog(Some(&cfg), is_example);
+                if !chains.is_empty() {
+                    router.swap_role_chains(chains, catalog);
+                    role_chains_updated = true;
+                }
+            }
+        }
+
+        let fresh_persona = crate::persona::PersonaRegistry::load_or_fallback(
+            &self.persona_dir,
+            &self.fallback_persona,
+        );
+        self.engine.swap_persona(Arc::new(fresh_persona));
+        let persona_reloaded = true;
+
+        let mut allowlist_updated = false;
+        if let Some(handle) = self
+            .live_allow_scopes
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
+            let env_present =
+                env::var("JUST_MARTIN_ALLOW_SCOPES").is_ok() || env::var("LIVE_ALLOW_SCOPES").is_ok();
+            if env_present {
+                *handle.write().unwrap_or_else(|e| e.into_inner()) =
+                    parse_live_allow_scopes_from_env();
+                allowlist_updated = true;
+            }
+        }
+
+        let active_roles = self
+            .role_router
+            .as_ref()
+            .map(|r| r.describe_roles())
+            .unwrap_or_else(|| "direct/mock".to_string());
+
+        tracing::info!(
+            quirks_reloaded,
+            persona_reloaded,
+            role_chains_updated,
+            limits_updated,
+            allowlist_updated,
+            active_roles = %active_roles,
+            "hot-reloaded Just-Martin configuration"
+        );
+
+        Ok(HotReloadSummary {
+            reloaded_at_ms: now_ms,
+            quirks_reloaded,
+            persona_reloaded,
+            role_chains_updated,
+            limits_updated,
+            allowlist_updated,
+            active_roles,
+        })
+    }
+
+    /// Applies a single API key + provider preset directly into the live [`RoleLlmRouter`]
+    /// (zero restart, zero secret echo).
+    pub fn configure_single_key(
+        &self,
+        req: SingleKeySetupRequest,
+    ) -> Result<SingleKeySetupResult, String> {
+        let Some(ref router) = self.role_router else {
+            return Err("live RoleLlmRouter is not available in this harness".to_string());
+        };
+        let provider_key = req.provider.trim().to_ascii_lowercase();
+        if provider_key.is_empty() {
+            return Err("provider is required".to_string());
+        }
+        let (default_base, default_model, default_proto) = match provider_key.as_str() {
+            "openai" => ("https://api.openai.com/v1", "gpt-4o-mini", "openai-compatible"),
+            "anthropic" => (
+                "https://api.anthropic.com",
+                "claude-sonnet-4-5",
+                "anthropic-compatible",
+            ),
+            "deepseek" => (
+                "https://api.deepseek.com/v1",
+                "deepseek-chat",
+                "openai-compatible",
+            ),
+            "openrouter" => (
+                "https://openrouter.ai/api/v1",
+                "openai/gpt-4o-mini",
+                "openai-compatible",
+            ),
+            "gemini" => (
+                "https://generativelanguage.googleapis.com/v1beta/openai",
+                "gemini-2.5-flash",
+                "openai-compatible",
+            ),
+            "ollama" | "local" => (
+                "http://127.0.0.1:11434/v1",
+                "qwen2.5:7b",
+                "openai-compatible",
+            ),
+            "custom" => ("", "", "openai-compatible"),
+            other => {
+                return Err(format!(
+                    "unsupported provider `{other}` (use openai, anthropic, deepseek, openrouter, gemini, ollama, or custom)"
+                ));
+            }
+        };
+
+        let base_url = req
+            .base_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(default_base)
+            .to_string();
+        if !base_url.starts_with("https://") && !base_url.starts_with("http://") {
+            return Err("baseUrl must start with https:// or http://".to_string());
+        }
+        let model = req
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(default_model)
+            .to_string();
+        if model.is_empty() {
+            return Err("model is required".to_string());
+        }
+        let api_key = req.api_key.trim().to_string();
+        let is_local_base = base_url.starts_with("http://127.0.0.1")
+            || base_url.starts_with("http://localhost");
+        if api_key.is_empty() && !is_local_base {
+            return Err("apiKey is required for non-local providers".to_string());
+        }
+        let protocol = req
+            .protocol
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(default_proto)
+            .to_ascii_lowercase();
+        let endpoint = join_protocol_url(&base_url, &protocol);
+        let profile_id = format!("setup-{provider_key}");
+
+        let client: Arc<dyn LlmSeam> = if protocol == "anthropic-compatible" {
+            Arc::new(AnthropicCompatibleLlm::new(AnthropicConfig::new(
+                endpoint,
+                api_key,
+                model.clone(),
+                0.6,
+                vec!["zone1".into(), "zone2".into(), "zone3".into()],
+            )))
+        } else {
+            Arc::new(OpenAiCompatibleLlm::single(LlmTierConfig::new(
+                endpoint,
+                api_key,
+                model.clone(),
+                0.6,
+            )))
+        };
+
+        let backend = RoleBackend::new(profile_id.clone(), model.clone(), client);
+        let mut chains = HashMap::new();
+        for tier in [
+            LlmTier::Fast,
+            LlmTier::FastTools,
+            LlmTier::Strong,
+            LlmTier::Vision,
+            LlmTier::Dreaming,
+        ] {
+            chains.insert(tier, vec![backend.clone()]);
+        }
+        let mut catalog = HashMap::new();
+        catalog.insert(profile_id, backend);
+        router.swap_role_chains(chains, catalog);
+
+        let active_roles = router.describe_roles();
+        Ok(SingleKeySetupResult {
+            ok: true,
+            provider: provider_key,
+            protocol,
+            base_url,
+            model,
+            active_roles,
+        })
     }
 }
 
@@ -1167,13 +1553,7 @@ pub fn build_runtime_config_from_env(shadow_override: bool) -> RuntimeConfig {
         || env::var("JUST_MARTIN_SHADOW")
             .ok()
             .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "YES"));
-    let live_allow_scopes: Option<HashSet<String>> =
-        env_non_empty("JUST_MARTIN_ALLOW_SCOPES").map(|raw| {
-            raw.split(',')
-                .map(|s| s.trim().replace("__", "/"))
-                .filter(|s| !s.is_empty())
-                .collect()
-        });
+    let live_allow_scopes = parse_live_allow_scopes_from_env();
 
     let mut proactive = ProactiveConfig::default();
     if let Some(v) = env_non_empty("PROACTIVE_ENABLED") {

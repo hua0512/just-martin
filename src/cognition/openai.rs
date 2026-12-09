@@ -1,13 +1,14 @@
 //! OpenAI-compatible HTTP LlmSeam implementation and offline MockFastLlm.
 
+use crate::cognition::bridge::{run_unified_tool_loop, stream_four_zone_with_model};
 use crate::core::seams::{
-    GenerateTextInput, GenerateTextOutput, LlmSeam, SeamError, ToolCallContext, ToolLoopInput,
-    ToolLoopOutput,
+    GenerateTextInput, GenerateTextOutput, LlmSeam, SeamError, ToolLoopInput, ToolLoopOutput,
 };
 use crate::core::types::{LlmTier, TokenUsage};
-use crate::harness::firewall::escape_xml_text;
 use async_trait::async_trait;
+use martin_ai::{OpenAiChatModel, OpenAiModelConfig};
 use serde::Deserialize;
+use std::sync::Arc;
 use std::time::Duration;
 
 /// Configuration for one LLM tier (`VoiceFast`, `WorkerStrong`, or `Vision`).
@@ -105,6 +106,24 @@ impl OpenAiCompatibleLlm {
             LlmTier::Strong | LlmTier::Vision | LlmTier::Dreaming => &self.strong_client,
         }
     }
+
+    fn chat_model_for_tier(&self, tier: LlmTier) -> Arc<OpenAiChatModel> {
+        let cfg = self.config_for_tier(tier);
+        let default_timeout = match tier {
+            LlmTier::Fast | LlmTier::FastTools => Duration::from_secs(30),
+            LlmTier::Strong | LlmTier::Vision | LlmTier::Dreaming => Duration::from_secs(90),
+        };
+        let mut ai_cfg = OpenAiModelConfig::new(
+            cfg.endpoint.clone(),
+            cfg.api_key.clone(),
+            cfg.model.clone(),
+        )
+        .with_temperature(cfg.temperature)
+        .with_timeout(cfg.timeout.unwrap_or(default_timeout));
+        ai_cfg.extra_headers = cfg.extra_headers.clone();
+        ai_cfg.extra_body = cfg.extra_body.clone();
+        Arc::new(OpenAiChatModel::new(ai_cfg))
+    }
 }
 
 #[derive(Deserialize)]
@@ -116,27 +135,11 @@ struct ChatCompletionResp {
 #[derive(Deserialize)]
 struct ChatChoice {
     message: ChatMessageResp,
-    #[serde(default)]
-    finish_reason: Option<String>,
 }
 
 #[derive(Deserialize)]
 struct ChatMessageResp {
     content: Option<String>,
-    #[serde(default)]
-    tool_calls: Option<Vec<OpenAiToolCall>>,
-}
-
-#[derive(Deserialize, Clone)]
-struct OpenAiToolCall {
-    id: String,
-    function: OpenAiFunctionCall,
-}
-
-#[derive(Deserialize, Clone)]
-struct OpenAiFunctionCall {
-    name: String,
-    arguments: String,
 }
 
 #[derive(Deserialize)]
@@ -287,209 +290,18 @@ impl LlmSeam for OpenAiCompatibleLlm {
         Ok(GenerateTextOutput { text, usage })
     }
 
+    async fn stream_text(
+        &self,
+        input: GenerateTextInput,
+        delta_tx: tokio::sync::mpsc::UnboundedSender<String>,
+    ) -> Result<GenerateTextOutput, SeamError> {
+        let model = self.chat_model_for_tier(input.tier);
+        stream_four_zone_with_model(model.as_ref(), input, delta_tx, Some(&[])).await
+    }
+
     async fn run_tool_loop(&self, input: ToolLoopInput) -> Result<ToolLoopOutput, SeamError> {
-        let tier_cfg = self.config_for_tier(input.tier);
-        let defs = input.executor.definitions(input.effective_tier);
-        let tools_json: Vec<serde_json::Value> = defs
-            .iter()
-            .map(|t| {
-                serde_json::json!({
-                    "type": "function",
-                    "function": {
-                        "name": t.name,
-                        "description": t.description,
-                        "parameters": t.parameters_schema,
-                    }
-                })
-            })
-            .collect();
-
-        let initial_user = if input.media.is_empty() {
-            serde_json::json!({ "role": "user", "content": input.goal })
-        } else {
-            let mut parts = vec![serde_json::json!({ "type": "text", "text": input.goal })];
-            for media in &input.media {
-                parts.push(serde_json::json!({
-                    "type": "image_url",
-                    "image_url": { "url": media.data_or_url },
-                }));
-            }
-            serde_json::json!({ "role": "user", "content": parts })
-        };
-        let mut messages = vec![
-            serde_json::json!({ "role": "system", "content": input.system_prompt }),
-            initial_user,
-        ];
-
-        let ctx = ToolCallContext {
-            active_scope: input.active_scope,
-            channel_id: input.channel_id,
-            trigger_event_id: input.trigger_event_id,
-            source_event_ids: input.source_event_ids,
-            requester_id: input.requester_id,
-            effective_tier: input.effective_tier,
-            search_depth: input.search_depth,
-        };
-
-        let max_steps = input.max_steps.clamp(1, 12);
-        let mut total_usage = TokenUsage::default();
-        let mut tools_called = Vec::new();
-        let mut last_text = String::new();
-
-        for step in 0..max_steps {
-            if input.cancel.is_cancelled() {
-                return Err(SeamError::Cancelled);
-            }
-            let is_final_step = step + 1 == max_steps;
-            let mut body = serde_json::json!({
-                "model": tier_cfg.model,
-                "temperature": tier_cfg.temperature,
-                "max_tokens": input.max_tokens,
-                "messages": messages,
-            });
-            // Keep `tools` defined on the final step whenever prior steps invoked tools
-            // (strict OpenAI/vLLM servers require `tools` when `tool_calls`/`role: "tool"` exist),
-            // and force pure final synthesis via `tool_choice: "none"`.
-            if !tools_json.is_empty() {
-                if !is_final_step {
-                    body["tools"] = serde_json::Value::Array(tools_json.clone());
-                    body["tool_choice"] = serde_json::json!("auto");
-                } else if !tools_called.is_empty() {
-                    body["tools"] = serde_json::Value::Array(tools_json.clone());
-                    body["tool_choice"] = serde_json::json!("none");
-                }
-            }
-
-            if let Some(extra) = tier_cfg.extra_body.as_ref()
-                && let Some(obj) = body.as_object_mut()
-            {
-                for (k, v) in extra {
-                    if !matches!(k.as_str(), "model" | "messages" | "tools" | "tool_choice") {
-                        obj.insert(k.clone(), v.clone());
-                    }
-                }
-            }
-
-            let mut req = self.client_for_tier(input.tier).post(&tier_cfg.endpoint);
-            if !tier_cfg.api_key.is_empty() {
-                req = req.bearer_auth(&tier_cfg.api_key);
-            }
-            for (hk, hv) in &tier_cfg.extra_headers {
-                req = req.header(hk, hv);
-            }
-            let req = req.json(&body);
-
-            let parsed: ChatCompletionResp = tokio::select! {
-                _ = input.cancel.cancelled() => return Err(SeamError::Cancelled),
-                res = async {
-                    let resp = req.send().await.map_err(|e| SeamError::Llm(e.to_string()))?;
-                    if !resp.status().is_success() {
-                        return Err(SeamError::Llm(format!("HTTP {} from LLM tool loop", resp.status())));
-                    }
-                    resp.json::<ChatCompletionResp>()
-                        .await
-                        .map_err(|e| SeamError::Llm(e.to_string()))
-                } => res?,
-            };
-
-            if let Some(u) = parsed.usage {
-                let tu = u.into_token_usage();
-                total_usage.input_tokens += tu.input_tokens;
-                total_usage.cached_tokens += tu.cached_tokens;
-                total_usage.output_tokens += tu.output_tokens;
-            }
-
-            let Some(choice) = parsed.choices.into_iter().next() else {
-                break;
-            };
-            if let Some(ref c) = choice.message.content
-                && !c.trim().is_empty()
-            {
-                last_text = c.clone();
-            }
-
-            let calls = choice.message.tool_calls.unwrap_or_default();
-            if is_final_step || calls.is_empty() {
-                return Ok(ToolLoopOutput {
-                    text: last_text,
-                    steps_used: step + 1,
-                    tools_called,
-                    usage: total_usage,
-                });
-            }
-
-            // Record assistant message preserving JSON `null` when `content` is `None` (strict OpenAI spec!)
-            let raw_calls_json: Vec<serde_json::Value> = calls
-                .iter()
-                .map(|c| {
-                    serde_json::json!({
-                        "id": c.id,
-                        "type": "function",
-                        "function": {
-                            "name": c.function.name,
-                            "arguments": c.function.arguments,
-                        }
-                    })
-                })
-                .collect();
-            messages.push(serde_json::json!({
-                "role": "assistant",
-                "content": choice.message.content,
-                "tool_calls": raw_calls_json,
-            }));
-
-            let truncated_by_length = choice.finish_reason.as_deref() == Some("length");
-            for call in calls {
-                tools_called.push(call.function.name.clone());
-                let raw_args = call.function.arguments.trim();
-                let parsed_args: Result<serde_json::Value, String> = if truncated_by_length {
-                    Err("tool call truncated by max_tokens (finish_reason=length); retry with concise arguments".to_string())
-                } else if raw_args.is_empty() {
-                    Ok(serde_json::json!({}))
-                } else {
-                    match serde_json::from_str::<serde_json::Value>(raw_args) {
-                        Ok(v) if v.is_object() => Ok(v),
-                        Ok(_) => Err("tool arguments JSON must be an object".to_string()),
-                        Err(e) => Err(format!("malformed JSON tool arguments: {e}")),
-                    }
-                };
-                let result_xml = match parsed_args {
-                    Err(parse_err) => format!(
-                        "<tool_error name=\"{}\">{}</tool_error>",
-                        escape_xml_text(&call.function.name),
-                        escape_xml_text(&parse_err)
-                    ),
-                    Ok(args) => match input
-                        .executor
-                        .execute(&call.function.name, args, &ctx, input.cancel.clone())
-                        .await
-                    {
-                        Ok(ok_str) => format!(
-                            "<tool_result name=\"{}\">\n{}\n</tool_result>",
-                            escape_xml_text(&call.function.name),
-                            ok_str
-                        ),
-                        Err(err_str) => format!(
-                            "<tool_error name=\"{}\">{}</tool_error>",
-                            escape_xml_text(&call.function.name),
-                            escape_xml_text(&err_str)
-                        ),
-                    },
-                };
-                messages.push(serde_json::json!({
-                    "role": "tool",
-                    "tool_call_id": call.id,
-                    "content": result_xml,
-                }));
-            }
-        }
-
-        Ok(ToolLoopOutput {
-            text: last_text,
-            steps_used: max_steps,
-            tools_called,
-            usage: total_usage,
-        })
+        let model = self.chat_model_for_tier(input.tier);
+        run_unified_tool_loop(model, input, false, None).await
     }
 }
 

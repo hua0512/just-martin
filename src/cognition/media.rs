@@ -161,11 +161,7 @@ impl SocialEngine {
                     .is_none_or(|sz| sz <= limits.video_max_bytes as u64)
                 && crate::skills::attachment::find_ffmpeg_binary().is_some()
             {
-                let adapter_opt = self
-                    .attachment_adapter
-                    .read()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .clone();
+                let adapter_opt = self.adapters.get_or_default(scope.platform());
                 let fetched_bytes: Option<Vec<u8>> = if let Some(adapter) = adapter_opt {
                     match adapter
                         .fetch_attachment_bytes(vid_att, limits.video_max_bytes, cancel.clone())

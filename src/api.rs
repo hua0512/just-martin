@@ -370,6 +370,12 @@ impl HarnessBuilder {
             ));
         }
 
+        let engine_slot: Arc<std::sync::RwLock<Option<Arc<SocialEngine>>>> =
+            Arc::new(std::sync::RwLock::new(None));
+        let reloader_slot: Arc<std::sync::RwLock<Option<Arc<crate::bootstrap::HotReloader>>>> =
+            Arc::new(std::sync::RwLock::new(None));
+        let persona_dir_path = env_non_empty("PERSONA_DIR").unwrap_or_else(|| "data/persona".to_string());
+
         // Assemble and install plugins in topological order via `PluginHost`.
         let kernel_services = KernelServices {
             firewall: firewall.clone(),
@@ -381,6 +387,8 @@ impl HarnessBuilder {
             role_router: models.role_router.clone(),
             limits: limits.clone(),
             telemetry_config,
+            engine_slot: Arc::clone(&engine_slot),
+            reloader_slot: Arc::clone(&reloader_slot),
         };
         let mut host_builder =
             PluginHostBuilder::new(self.events.clone()).with_service(kernel_services);
@@ -446,6 +454,7 @@ impl HarnessBuilder {
         }
 
         if let Some(router) = models.role_router.as_ref() {
+            engine = engine.with_role_router(Arc::clone(router));
             if let Some(max_out) = router
                 .active_primary_for(LlmTier::Fast)
                 .and_then(|b| b.max_output_tokens)
@@ -480,8 +489,19 @@ impl HarnessBuilder {
             .runtime_config
             .unwrap_or_else(|| build_runtime_config_from_env(false));
 
+        let engine = Arc::new(engine);
+        let reloader = Arc::new(crate::bootstrap::HotReloader::new(
+            Arc::clone(&engine),
+            models.role_router.clone(),
+            persona_dir_path,
+            DEFAULT_PERSONA,
+        ));
+        *engine_slot.write().unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&engine));
+        *reloader_slot.write().unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&reloader));
+
         Ok(Harness {
-            engine: Arc::new(engine),
+            engine,
+            reloader,
             models,
             plugin_host,
             events: self.events,
@@ -531,6 +551,7 @@ impl HarnessBuilder {
 /// ```
 pub struct Harness {
     engine: Arc<SocialEngine>,
+    reloader: Arc<crate::bootstrap::HotReloader>,
     models: ModelSuite,
     plugin_host: Arc<PluginHost>,
     events: EventBus,
@@ -570,6 +591,11 @@ impl Harness {
     /// Returns the underlying [`SocialEngine`].
     pub fn engine(&self) -> &Arc<SocialEngine> {
         &self.engine
+    }
+
+    /// Returns the zero-downtime [`crate::bootstrap::HotReloader`] handle.
+    pub fn reloader(&self) -> &Arc<crate::bootstrap::HotReloader> {
+        &self.reloader
     }
 
     /// Returns the System 0 [`ScopeFirewall`].
@@ -663,6 +689,31 @@ impl Harness {
             as_seam,
             self.runtime_config.clone(),
         );
+        self.reloader
+            .attach_live_allow_scopes(runtime.live_allow_scopes_handle());
+
+        #[cfg(unix)]
+        {
+            let reloader = Arc::clone(&self.reloader);
+            let sighup_cancel = shutdown.clone();
+            tokio::spawn(async move {
+                match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()) {
+                    Ok(mut stream) => loop {
+                        tokio::select! {
+                            _ = sighup_cancel.cancelled() => break,
+                            _ = stream.recv() => {
+                                if let Err(err) = reloader.reload() {
+                                    tracing::warn!(error = %err, "SIGHUP hot-reload failed");
+                                }
+                            }
+                        }
+                    },
+                    Err(err) => {
+                        tracing::debug!(error = %err, "failed to install SIGHUP hot-reload handler");
+                    }
+                }
+            });
+        }
         let ingress_shutdown = shutdown.clone();
         let ingress_task = tokio::spawn(async move {
             if let Err(err) = adapter.run_ingress(handle, ingress_shutdown.clone()).await {

@@ -694,3 +694,55 @@ CREATE TABLE IF NOT EXISTS attachment_cache_sightings (
 
 CREATE INDEX IF NOT EXISTS idx_att_cache_sightings_event
   ON attachment_cache_sightings(scope, event_id);
+
+-- =============================================================================
+-- RFC-0005 Phase 0: Bounded Turn Traces & Scope Runtime Mutes
+-- =============================================================================
+CREATE TABLE IF NOT EXISTS turn_traces (
+  trace_id                  TEXT PRIMARY KEY,
+  ts                        INTEGER NOT NULL,
+  scope                     TEXT NOT NULL,
+  frame_id                  TEXT NOT NULL,
+  primary_event_id          TEXT NOT NULL,
+  gate_action               TEXT NOT NULL,
+  model_action              TEXT NOT NULL,
+  gate_prob                 REAL NOT NULL DEFAULT 0.0,
+  gate_entropy              REAL NOT NULL DEFAULT 0.0,
+  downgrade_reason          TEXT,
+  decision_provider         TEXT NOT NULL DEFAULT '',
+  decision_latency_ms       INTEGER NOT NULL DEFAULT 0,
+  llm_profile               TEXT,
+  zone1_chars               INTEGER NOT NULL DEFAULT 0,
+  zone2_chars               INTEGER NOT NULL DEFAULT 0,
+  zone3_chars               INTEGER NOT NULL DEFAULT 0,
+  zone4_chars               INTEGER NOT NULL DEFAULT 0,
+  input_tokens              INTEGER NOT NULL DEFAULT 0,
+  cached_tokens             INTEGER NOT NULL DEFAULT 0,
+  output_tokens             INTEGER NOT NULL DEFAULT 0,
+  lore_hits_json            TEXT NOT NULL DEFAULT '[]',
+  jargon_hits_json          TEXT NOT NULL DEFAULT '[]',
+  fact_hits_json            TEXT NOT NULL DEFAULT '[]',
+  tools_json                TEXT NOT NULL DEFAULT '[]'
+);
+
+CREATE INDEX IF NOT EXISTS idx_turn_traces_scope_ts
+  ON turn_traces(scope, ts DESC);
+CREATE INDEX IF NOT EXISTS idx_turn_traces_ts
+  ON turn_traces(ts ASC);
+
+CREATE TABLE IF NOT EXISTS turn_trace_sources (
+  scope                     TEXT NOT NULL,
+  trace_id                  TEXT NOT NULL REFERENCES turn_traces(trace_id) ON DELETE CASCADE,
+  event_id                  TEXT NOT NULL,
+  PRIMARY KEY (scope, trace_id, event_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_turn_trace_sources_event
+  ON turn_trace_sources(scope, event_id);
+
+CREATE TABLE IF NOT EXISTS scope_mutes (
+  scope                     TEXT PRIMARY KEY,
+  muted_until_ms            INTEGER NOT NULL,
+  muted_by                  TEXT NOT NULL DEFAULT '',
+  updated_at                INTEGER NOT NULL
+);

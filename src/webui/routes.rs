@@ -7,10 +7,10 @@
 //! - `/api/v1/read/persona/readonly` exposes core `data/persona/` files strictly read-only.
 //! - `/api/v1/admin/*` routes enforce Auth + `X-Martin-CSRF: 1` + same-origin + `allow_mutations`.
 
-use crate::bootstrap::env_non_empty;
-use crate::cognition::RoleLlmRouter;
+use crate::bootstrap::{HotReloader, SingleKeySetupRequest, env_non_empty};
+use crate::cognition::{DispatchOptions, RoleLlmRouter, SocialEngine};
 use crate::config::{ContentLimits, ModelQuirksConfig, TelemetryBudgetConfig};
-use crate::core::types::ActiveScope;
+use crate::core::types::{ActiveScope, EventFrame, InboundEvent, InboundEventKind, OutboundAction, TrustTier};
 use crate::memory::read_pool::WebReadPool;
 use crate::memory::store::ScopedMemoryStore;
 use crate::persona::PersonaRegistry;
@@ -56,6 +56,8 @@ pub struct WebAppState {
     pub telemetry_config: TelemetryBudgetConfig,
     pub mode_label: String,
     pub shutdown: CancellationToken,
+    pub engine_slot: Arc<std::sync::RwLock<Option<Arc<SocialEngine>>>>,
+    pub reloader_slot: Arc<std::sync::RwLock<Option<Arc<HotReloader>>>>,
 }
 
 fn now_epoch_ms() -> i64 {
@@ -100,6 +102,9 @@ pub fn build_router(state: Arc<WebAppState>) -> Router {
         .route("/api/v1/read/jargon", get(handle_jargon_list))
         .route("/api/v1/read/config/safe", get(handle_safe_config))
         .route("/api/v1/read/persona/readonly", get(handle_persona_readonly))
+        .route("/api/v1/read/traces", get(handle_read_traces))
+        .route("/api/v1/read/webchat/history", get(handle_webchat_history))
+        .route("/api/v1/read/setup/status", get(handle_setup_status))
         .route("/api/v1/read/stream", get(handle_sse_stream))
         .layer(middleware::from_fn_with_state(
             Arc::clone(&auth_state),
@@ -122,6 +127,13 @@ pub fn build_router(state: Arc<WebAppState>) -> Router {
             "/api/v1/admin/jargon/{jargon_id}/update",
             post(handle_admin_update_jargon),
         )
+        .route("/api/v1/admin/reload", post(handle_admin_reload))
+        .route("/api/admin/reload", post(handle_admin_reload))
+        .route(
+            "/api/v1/admin/setup/configure",
+            post(handle_admin_setup_configure),
+        )
+        .route("/api/v1/admin/webchat/send", post(handle_admin_webchat_send))
         .layer(middleware::from_fn_with_state(
             Arc::clone(&auth_state),
             require_csrf_middleware,
@@ -921,4 +933,307 @@ async fn handle_admin_update_jargon(
         Ok(Err(e)) => err_json(StatusCode::BAD_REQUEST, e.to_string()),
         Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
+}
+
+#[derive(Deserialize)]
+struct TracesQuery {
+    scope: Option<String>,
+    #[serde(default = "default_traces_limit")]
+    limit: usize,
+}
+
+fn default_traces_limit() -> usize {
+    60
+}
+
+async fn handle_read_traces(
+    State(state): State<Arc<WebAppState>>,
+    Query(q): Query<TracesQuery>,
+) -> Response {
+    let pool = Arc::clone(&state.read_pool);
+    let scope = q.scope.filter(|s| !s.trim().is_empty());
+    let limit = q.limit.clamp(1, 200);
+    let res = tokio::task::spawn_blocking(move || pool.query_turn_traces(scope.as_deref(), limit))
+        .await;
+    match res {
+        Ok(Ok(traces)) => Json(serde_json::json!({ "traces": traces })).into_response(),
+        Ok(Err(e)) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+struct WebChatHistoryQuery {
+    #[serde(default = "default_webchat_history_limit")]
+    limit: usize,
+}
+
+fn default_webchat_history_limit() -> usize {
+    80
+}
+
+async fn handle_webchat_history(
+    State(state): State<Arc<WebAppState>>,
+    Query(q): Query<WebChatHistoryQuery>,
+) -> Response {
+    let pool = Arc::clone(&state.read_pool);
+    let limit = q.limit.clamp(1, 200);
+    let res = tokio::task::spawn_blocking(move || {
+        pool.query_scope_events("private/webui/owner", limit)
+    })
+    .await;
+    match res {
+        Ok(Ok(events)) => Json(serde_json::json!({
+            "scope": "private/webui/owner",
+            "events": events,
+        }))
+        .into_response(),
+        Ok(Err(e)) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+async fn handle_setup_status(State(state): State<Arc<WebAppState>>) -> Response {
+    let has_engine = state
+        .engine_slot
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_some();
+    let (live_llm, active_roles, known_profiles) = match state.role_router.as_ref() {
+        Some(r) => (
+            !r.is_empty(),
+            r.describe_roles(),
+            r.known_profile_ids(),
+        ),
+        None => (false, "direct/mock".to_string(), Vec::new()),
+    };
+    Json(serde_json::json!({
+        "liveLlm": live_llm,
+        "activeRoles": active_roles,
+        "knownProfiles": known_profiles,
+        "hasEngine": has_engine,
+        "allowMutations": state.auth.allow_mutations,
+        "webchatScope": "private/webui/owner",
+        "presets": [
+            { "id": "openai", "label": "OpenAI", "defaultModel": "gpt-4o-mini", "defaultBaseUrl": "https://api.openai.com/v1" },
+            { "id": "anthropic", "label": "Anthropic", "defaultModel": "claude-sonnet-4-5", "defaultBaseUrl": "https://api.anthropic.com" },
+            { "id": "deepseek", "label": "DeepSeek", "defaultModel": "deepseek-chat", "defaultBaseUrl": "https://api.deepseek.com/v1" },
+            { "id": "openrouter", "label": "OpenRouter", "defaultModel": "openai/gpt-4o-mini", "defaultBaseUrl": "https://openrouter.ai/api/v1" },
+            { "id": "gemini", "label": "Gemini (OpenAI compat)", "defaultModel": "gemini-2.5-flash", "defaultBaseUrl": "https://generativelanguage.googleapis.com/v1beta/openai" },
+            { "id": "ollama", "label": "Local Ollama / vLLM", "defaultModel": "qwen2.5:7b", "defaultBaseUrl": "http://127.0.0.1:11434/v1" },
+            { "id": "custom", "label": "Custom OpenAI/Anthropic Relay", "defaultModel": "", "defaultBaseUrl": "" }
+        ]
+    }))
+    .into_response()
+}
+
+async fn handle_admin_reload(State(state): State<Arc<WebAppState>>) -> Response {
+    let reloader = state
+        .reloader_slot
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let Some(reloader) = reloader else {
+        return err_json(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "hot-reloader is not attached to this WebUI instance",
+        );
+    };
+    let res = tokio::task::spawn_blocking(move || reloader.reload()).await;
+    match res {
+        Ok(Ok(summary)) => Json(serde_json::json!({
+            "ok": true,
+            "summary": summary,
+        }))
+        .into_response(),
+        Ok(Err(msg)) => err_json(StatusCode::BAD_REQUEST, msg),
+        Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+async fn handle_admin_setup_configure(
+    State(state): State<Arc<WebAppState>>,
+    Json(body): Json<SingleKeySetupRequest>,
+) -> Response {
+    let reloader = state
+        .reloader_slot
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let Some(reloader) = reloader else {
+        return err_json(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "hot-reloader is not attached to this WebUI instance",
+        );
+    };
+    match reloader.configure_single_key(body) {
+        Ok(result) => Json(result).into_response(),
+        Err(msg) => err_json(StatusCode::BAD_REQUEST, msg),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WebChatSendBody {
+    text: String,
+    #[serde(default)]
+    stream: bool,
+}
+
+fn extract_webchat_reply_text(outcome: &crate::cognition::TurnOutcome) -> String {
+    let mut parts = Vec::new();
+    if let Some(OutboundAction::Text { ref text, .. }) = outcome.outbound {
+        parts.push(text.clone());
+    }
+    for extra in &outcome.extra_outbounds {
+        if let OutboundAction::Text { ref text, .. } = *extra {
+            parts.push(text.clone());
+        }
+    }
+    parts.join("\n\n")
+}
+
+async fn handle_admin_webchat_send(
+    State(state): State<Arc<WebAppState>>,
+    Json(body): Json<WebChatSendBody>,
+) -> Response {
+    let text = body.text.trim().to_string();
+    if text.is_empty() {
+        return err_json(StatusCode::BAD_REQUEST, "message text cannot be empty");
+    }
+    if text.chars().count() > 8_000 {
+        return err_json(StatusCode::BAD_REQUEST, "message text exceeds 8000 characters");
+    }
+    let engine = state
+        .engine_slot
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let Some(engine) = engine else {
+        return err_json(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "WebChat engine is not attached to this WebUI instance",
+        );
+    };
+
+    let Ok(scope) = ActiveScope::private("webui", "owner") else {
+        return err_json(StatusCode::INTERNAL_SERVER_ERROR, "invalid webchat scope");
+    };
+    let now = now_epoch_ms();
+    let event_id = format!("webchat-{}", uuid::Uuid::new_v4());
+    let frame = EventFrame {
+        frame_id: format!("frame-webchat-{}", uuid::Uuid::new_v4()),
+        platform: "webui".to_string(),
+        scope: scope.clone(),
+        channel_id: "owner".to_string(),
+        started_at: now,
+        closed_at: now,
+        events: vec![InboundEvent {
+            seq: None,
+            event_id: event_id.clone(),
+            platform: "webui".to_string(),
+            scope,
+            channel_id: "owner".to_string(),
+            actor_id: "owner".to_string(),
+            actor_name: "Owner".to_string(),
+            trust_tier: TrustTier::Owner,
+            kind: InboundEventKind::Message,
+            text: Some(text),
+            attachments: Vec::new(),
+            mentions_bot: true,
+            reply_to_event_id: None,
+            reply_context: None,
+            forward_context: None,
+            target_event_id: None,
+            media_group_id: None,
+            ts: now,
+        }],
+    };
+    let cancel = state.shutdown.child_token();
+
+    if !body.stream {
+        return match engine
+            .handle_frame_dispatch(&frame, DispatchOptions::inline(None, true), cancel)
+            .await
+        {
+            Ok(outcome) => {
+                let reply = extract_webchat_reply_text(&outcome);
+                Json(serde_json::json!({
+                    "ok": true,
+                    "scope": "private/webui/owner",
+                    "eventId": event_id,
+                    "gateAction": outcome.gate_action.as_str(),
+                    "provider": outcome.decision_provider,
+                    "reply": reply,
+                    "usage": outcome.token_usage,
+                }))
+                .into_response()
+            }
+            Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        };
+    }
+
+    // Live SSE streaming path: emits real LLM token deltas via task-local `VOICE_STREAM_TX`,
+    // followed by a final `done` event carrying the System-0-audited reply and token usage.
+    let (sse_tx, sse_rx) = tokio::sync::mpsc::unbounded_channel::<Event>();
+    tokio::spawn(async move {
+        let (delta_tx, mut delta_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let sse_tx_deltas = sse_tx.clone();
+        let forward_task = tokio::spawn(async move {
+            while let Some(chunk) = delta_rx.recv().await {
+                if chunk.is_empty() {
+                    continue;
+                }
+                let ev = Event::default()
+                    .event("delta")
+                    .data(serde_json::json!({ "text": chunk }).to_string());
+                if sse_tx_deltas.send(ev).is_err() {
+                    break;
+                }
+            }
+        });
+
+        let result = crate::cognition::voice::with_voice_stream_tx(
+            delta_tx,
+            engine.handle_frame_dispatch(&frame, DispatchOptions::inline(None, true), cancel),
+        )
+        .await;
+        let _ = forward_task.await;
+
+        match result {
+            Ok(outcome) => {
+                let reply = extract_webchat_reply_text(&outcome);
+                let done = Event::default().event("done").data(
+                    serde_json::json!({
+                        "ok": true,
+                        "scope": "private/webui/owner",
+                        "eventId": event_id,
+                        "gateAction": outcome.gate_action.as_str(),
+                        "provider": outcome.decision_provider,
+                        "reply": reply,
+                        "usage": outcome.token_usage,
+                    })
+                    .to_string(),
+                );
+                let _ = sse_tx.send(done);
+            }
+            Err(err) => {
+                let ev = Event::default()
+                    .event("error")
+                    .data(serde_json::json!({ "error": err.to_string() }).to_string());
+                let _ = sse_tx.send(ev);
+            }
+        }
+    });
+
+    let stream = futures_util::stream::unfold(sse_rx, |mut rx| async move {
+        rx.recv().await.map(|ev| (Ok::<Event, Infallible>(ev), rx))
+    });
+    Sse::new(stream)
+        .keep_alive(
+            KeepAlive::new()
+                .interval(Duration::from_secs(10))
+                .text("keepalive"),
+        )
+        .into_response()
 }

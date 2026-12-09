@@ -1,3 +1,4 @@
+pub mod cognitive_bridge;
 pub mod gate;
 pub mod jargon_and_media;
 pub mod mcp;

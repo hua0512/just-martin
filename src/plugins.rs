@@ -33,6 +33,11 @@ pub struct KernelServices {
     pub role_router: Option<Arc<RoleLlmRouter>>,
     pub limits: ContentLimits,
     pub telemetry_config: TelemetryBudgetConfig,
+    /// Populated by [`crate::api::HarnessBuilder::build`] immediately after `SocialEngine` construction
+    /// so plugins like `WebConsolePlugin` can serve embedded WebChat without circular init.
+    pub engine_slot: Arc<std::sync::RwLock<Option<Arc<crate::cognition::SocialEngine>>>>,
+    /// Populated alongside `engine_slot` for `POST /api/admin/reload` and 1-Key Setup Wizard.
+    pub reloader_slot: Arc<std::sync::RwLock<Option<Arc<crate::bootstrap::HotReloader>>>>,
 }
 
 /// Configured canary terms provided by [`PersonaPlugin`].

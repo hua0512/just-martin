@@ -723,6 +723,7 @@ pub async fn run_mcp_eval() -> Result<McpEvalSummary, Box<dyn std::error::Error 
                     requester_id: "owner1".into(),
                     effective_tier: TrustTier::Owner,
                     goal: "Create a GitHub issue for bug #42".into(),
+                    recent_dialogue: None,
                     allowed_urls: Vec::new(),
                     media: Vec::new(),
                     is_artifact: false,
@@ -1069,6 +1070,7 @@ pub async fn run_mcp_eval() -> Result<McpEvalSummary, Box<dyn std::error::Error 
             .run_tool_loop(ToolLoopInput {
                 system_prompt: "sys".into(),
                 goal: "run dummy".into(),
+                initial_messages: None,
                 tier: LlmTier::Strong,
                 max_tokens: 128,
                 max_steps: 2,
@@ -1081,6 +1083,7 @@ pub async fn run_mcp_eval() -> Result<McpEvalSummary, Box<dyn std::error::Error 
                 search_depth: SearchDepth::Basic,
                 media: Vec::new(),
                 executor: Arc::new(CountingDummyExec(Arc::clone(&exec_calls))),
+                controller: None,
                 cancel: CancellationToken::new(),
             })
             .await?;

@@ -459,7 +459,10 @@ pub async fn require_csrf_middleware(
     }
 
     // 3. Admin routes additionally enforce `allow_mutations`.
-    if req.uri().path().starts_with("/api/v1/admin/") && !auth.allow_mutations {
+    if (req.uri().path().starts_with("/api/v1/admin/")
+        || req.uri().path().starts_with("/api/admin/"))
+        && !auth.allow_mutations
+    {
         return json_error_response(
             StatusCode::FORBIDDEN,
             "WebUI mutations are disabled in read-only mode",
