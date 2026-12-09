@@ -13,10 +13,10 @@ use crate::core::seams::{
 use crate::core::types::{
     ActiveScope, ActorStance, ActorStanceTag, AnswerStatus, AttachmentKind, AttachmentRef,
     BotIdentityStore, BotSelfIdentity, ChatTurn, DecisionAnswer, DecisionContext,
-    DecisionMediaPart, DecisionQuestion, EventFrame, FourZonePrompt, GateAction, InboundEvent,
-    InboundEventKind, InjectedMemoryContext, LlmTier, OrdinalLevel, OutboundAction, RecallResult,
-    ReplyContext, RoomTempoTag, StanceDelta, StanceReason, TaskComplexity, TempoDelta, TempoState,
-    TokenUsage, TrustTier, UntrustedEventSummary,
+    DecisionMediaPart, DecisionQuestion, EventFrame, ForwardContext, FourZonePrompt, GateAction,
+    InboundEvent, InboundEventKind, InjectedMemoryContext, LlmTier, OrdinalLevel, OutboundAction,
+    RecallResult, ReplyContext, RoomTempoTag, StanceDelta, StanceReason, TaskComplexity,
+    TempoDelta, TempoState, TokenUsage, TrustTier, UntrustedEventSummary,
 };
 use crate::decision::DecisionRouter;
 use crate::emotion::state_machine::{
@@ -1431,7 +1431,10 @@ impl SocialEngine {
                     let has_media = !e.attachments.is_empty()
                         || e.reply_context
                             .as_ref()
-                            .is_some_and(|rc| !rc.unavailable_or_recalled && !rc.media.is_empty());
+                            .is_some_and(|rc| !rc.unavailable_or_recalled && !rc.media.is_empty())
+                        || e.forward_context
+                            .as_ref()
+                            .is_some_and(|fc| fc.items.iter().any(|it| !it.attachments.is_empty()));
                     let summary_text = if e.attachments.is_empty()
                         && e.reply_context.is_none()
                         && e.forward_context.is_none()
@@ -2328,6 +2331,7 @@ impl SocialEngine {
                                 trust_tier,
                                 text_content,
                                 attachments,
+                                forward_context,
                                 is_forwarded,
                                 ..
                             } => {
@@ -2335,23 +2339,42 @@ impl SocialEngine {
                                     .reply_context
                                     .as_ref()
                                     .and_then(|r| r.quote_text.clone());
+                                let existing_snippet = normalized
+                                    .reply_context
+                                    .as_ref()
+                                    .and_then(|r| r.snippet.clone());
                                 let existing_media = normalized
                                     .reply_context
                                     .as_ref()
                                     .map(|r| r.media.clone())
                                     .unwrap_or_default();
+                                let (forward_snippet, forward_media) = forward_context
+                                    .as_ref()
+                                    .map(|fc| fc.extract_reply_summary_and_media(1_200, 4))
+                                    .unwrap_or((None, Vec::new()));
                                 let media = if !existing_media.is_empty() {
                                     existing_media
                                 } else {
-                                    attachments
+                                    let mut db_media = attachments;
+                                    if !forward_media.is_empty() || forward_snippet.is_some() {
+                                        db_media.retain(|a| !ForwardContext::is_preview_stub(a));
+                                        db_media.extend(forward_media);
+                                    }
+                                    db_media
                                 };
-                                let snippet = text_content.map(|t| {
-                                    if is_forwarded {
+                                let db_snippet = match (text_content, forward_snippet) {
+                                    (Some(t), Some(fs)) if !t.trim().is_empty() => {
+                                        Some(compact_snippet(&format!("{t} {fs}"), 1_200))
+                                    }
+                                    (_, Some(fs)) => Some(fs),
+                                    (Some(t), None) => Some(if is_forwarded {
                                         format!("[转发] {}", compact_snippet(&t, 220))
                                     } else {
                                         compact_snippet(&t, 240)
-                                    }
-                                });
+                                    }),
+                                    (None, None) => None,
+                                };
+                                let snippet = db_snippet.or(existing_snippet);
                                 let rc = ReplyContext {
                                     target_event_id: rid.to_string(),
                                     author_id: Some(actor_id),
@@ -3663,7 +3686,7 @@ impl SocialEngine {
                     slow_goal_parts.push(format!(
                         "<quote from=\"{}\">{}</quote>",
                         escape_xml_text(who),
-                        escape_xml_text(&compact_snippet(qt, 240))
+                        escape_xml_text(&compact_snippet(qt, 800))
                     ));
                 }
                 // Quoted media resolution (OpenClaw #22079 / Hermes #37970):
@@ -3721,6 +3744,19 @@ impl SocialEngine {
                         escape_xml_text(&origin),
                         escape_xml_text(&lines.join("\n"))
                     ));
+                    for item in &fc.items {
+                        for a in &item.attachments {
+                            if let Some((part, _)) = extract_vision_candidate(a) {
+                                push_media(
+                                    &mut raw_media,
+                                    Some(ev.event_id.clone()),
+                                    a.file_unique_id.clone(),
+                                    part,
+                                    true,
+                                );
+                            }
+                        }
+                    }
                 } else if ev.is_single_message_forward()
                     && let Some(txt) = ev.text.as_deref().filter(|s| !s.trim().is_empty())
                 {
@@ -5580,7 +5616,6 @@ mod tests {
     #[tokio::test]
     async fn quoted_photo_routes_to_vision_on_text_only_stage1_and_recalled_quote_never_resurrects()
     {
-        use crate::core::types::ForwardContext;
         use crate::decision::System0RulesProvider;
 
         struct VisionProbeLlm {

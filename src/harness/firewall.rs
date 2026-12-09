@@ -447,7 +447,7 @@ pub fn render_rich_msg_xml(
             if let Some(qt) = rc.quote_text.as_deref().filter(|s| !s.trim().is_empty()) {
                 q_body_parts.push(compact_snippet(qt, 240));
             } else if let Some(sn) = rc.snippet.as_deref().filter(|s| !s.trim().is_empty()) {
-                q_body_parts.push(compact_snippet(sn, 240));
+                q_body_parts.push(compact_snippet(sn, 1_200));
             }
             if !rc.media.is_empty() {
                 let q_media: Vec<String> = rc

@@ -473,6 +473,79 @@ pub struct ForwardContext {
     pub items: Vec<ForwardedItem>,
 }
 
+impl ForwardContext {
+    /// Returns true if an attachment is a truncated QQ `com.tencent.multimsg` preview card stub
+    /// that becomes redundant once the merged forward is expanded via `get_forward_msg`.
+    pub fn is_preview_stub(att: &AttachmentRef) -> bool {
+        att.kind == AttachmentKind::Link
+            && att
+                .summary
+                .as_deref()
+                .is_some_and(|s| s.starts_with("聊天记录预览:"))
+    }
+
+    /// Summarizes expanded merged-forward items into a bounded single-line snippet and collects
+    /// up to `max_media` real media attachments for quoted-reply context and Vision.
+    pub fn extract_reply_summary_and_media(
+        &self,
+        max_chars: usize,
+        max_media: usize,
+    ) -> (Option<String>, Vec<AttachmentRef>) {
+        if self.items.is_empty() {
+            return (None, Vec::new());
+        }
+        let mut text_lines = Vec::new();
+        let mut media = Vec::new();
+        for item in &self.items {
+            if let Some(t) = item
+                .text
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let compact = t.split_whitespace().collect::<Vec<_>>().join(" ");
+                if !compact.is_empty() {
+                    text_lines.push(format!("{}: {}", item.author_name, compact));
+                }
+            }
+            for att in &item.attachments {
+                if media.len() < max_media
+                    && matches!(
+                        att.kind,
+                        AttachmentKind::Image
+                            | AttachmentKind::Sticker
+                            | AttachmentKind::Voice
+                            | AttachmentKind::Video
+                            | AttachmentKind::File
+                    )
+                {
+                    media.push(att.clone());
+                }
+            }
+        }
+        let snippet = if !text_lines.is_empty() {
+            let mut body = format!(
+                "[合并转发({}条)] {}",
+                self.items.len(),
+                text_lines.join(" | ")
+            );
+            if self.truncated {
+                body.push_str(" ...");
+            }
+            if body.chars().count() > max_chars {
+                let mut clipped: String = body.chars().take(max_chars).collect();
+                clipped.push('…');
+                Some(clipped)
+            } else {
+                Some(body)
+            }
+        } else {
+            None
+        };
+        (snippet, media)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum InboundEventKind {

@@ -447,7 +447,13 @@ impl OneBotV11Adapter {
                         ..Default::default()
                     });
                 }
-                Some(ReplyLookup::Found { actor_id, .. }) => {
+                Some(ReplyLookup::Found {
+                    actor_id,
+                    text_content,
+                    attachments,
+                    forward_context,
+                    ..
+                }) => {
                     // Mark quote-reply to bot BEFORE `ChannelScheduler` so QQ quote-replies without `@bot`
                     // can also trigger safe barge-in cleanly (even when attaching a merged forward bundle!).
                     if actor_id == "just-martin"
@@ -456,10 +462,25 @@ impl OneBotV11Adapter {
                     {
                         ev.mentions_bot = true;
                     }
+                    // Upgrade legacy/unexpanded merged-forward stubs stored in SQLite (e.g. Karta
+                    // `com.tencent.multimsg` cards saved before `get_forward_msg` expansion existed
+                    // or whose initial expansion timed out) by re-hydrating via `get_msg` + `get_forward_msg`.
+                    let is_unexpanded_forward_stub = text_content.is_none()
+                        && forward_context
+                            .as_ref()
+                            .is_none_or(|fc| fc.items.is_empty())
+                        && (attachments.iter().any(ForwardContext::is_preview_stub)
+                            || forward_context
+                                .as_ref()
+                                .is_some_and(|fc| fc.origin_kind == "merged_forward"));
+                    if eff_tier >= TrustTier::Member && is_unexpanded_forward_stub {
+                        self.hydrate_missing_reply_via_get_msg(ev, &rid, false, cancel)
+                            .await;
+                    }
                 }
                 Some(ReplyLookup::NotFound) | None => {
                     if eff_tier >= TrustTier::Member {
-                        self.hydrate_missing_reply_via_get_msg(ev, &rid, cancel)
+                        self.hydrate_missing_reply_via_get_msg(ev, &rid, true, cancel)
                             .await;
                     }
                 }
@@ -494,6 +515,9 @@ impl OneBotV11Adapter {
                 fc.origin_label = format!("合并转发({}条)", items.len());
                 fc.items = items;
                 fc.truncated = truncated;
+                // Drop redundant truncated `com.tencent.multimsg` preview stub once full items are expanded
+                ev.attachments
+                    .retain(|a| !ForwardContext::is_preview_stub(a));
             } else {
                 fc.truncated = true;
             }
@@ -503,10 +527,25 @@ impl OneBotV11Adapter {
         for att in ev.attachments.iter_mut().take(4) {
             self.hydrate_onebot_attachment(att, cancel).await;
         }
+        if let Some(fc) = ev.forward_context.as_mut() {
+            let mut hydrated = 0_usize;
+            for item in &mut fc.items {
+                for att in &mut item.attachments {
+                    if hydrated >= 4 {
+                        break;
+                    }
+                    self.hydrate_onebot_attachment(att, cancel).await;
+                    hydrated += 1;
+                }
+                if hydrated >= 4 {
+                    break;
+                }
+            }
+        }
         if let Some(rc) = ev.reply_context.as_mut()
             && !rc.unavailable_or_recalled
         {
-            for att in rc.media.iter_mut().take(2) {
+            for att in rc.media.iter_mut().take(4) {
                 self.hydrate_onebot_attachment(att, cancel).await;
             }
         }
@@ -516,6 +555,7 @@ impl OneBotV11Adapter {
         &self,
         ev: &mut InboundEvent,
         rid: &str,
+        fail_soft_unavailable: bool,
         cancel: &CancellationToken,
     ) {
         let res = self
@@ -551,11 +591,59 @@ impl OneBotV11Adapter {
                     &self_id,
                     &aliases,
                 );
-                let snippet = if parsed.text.is_empty() {
+                let mut media = parsed.attachments;
+                let mut snippet = if parsed.text.is_empty() {
                     None
                 } else {
                     Some(compact_snippet(&parsed.text, 240))
                 };
+
+                // Expand quoted merged forward messages (both `"forward"` segments and NapCat
+                // `com.tencent.multimsg` JSON cards carrying `meta.detail.resid`) via `get_forward_msg`
+                // so full post text + real image attachments are visible to Zone 3 and Vision.
+                if let Some(mut fc) = parsed.forward_context
+                    && fc.origin_kind == "merged_forward"
+                {
+                    if fc.items.is_empty()
+                        && let Some(fid) = fc.forward_id.clone()
+                    {
+                        let mut visited = HashSet::new();
+                        let mut total_chars = 0_usize;
+                        let mut items = Vec::new();
+                        let mut truncated = false;
+                        self.expand_forward_chain(
+                            &fid,
+                            0,
+                            &mut visited,
+                            &mut items,
+                            &mut total_chars,
+                            &mut truncated,
+                            cancel,
+                        )
+                        .await;
+                        if !items.is_empty() {
+                            fc.items = items;
+                            fc.truncated = truncated;
+                        }
+                    }
+                    if !fc.items.is_empty() {
+                        let (forward_snippet, forward_media) =
+                            fc.extract_reply_summary_and_media(1_200, 4);
+                        if let Some(fs) = forward_snippet {
+                            snippet = Some(match snippet {
+                                Some(existing) if !existing.trim().is_empty() => {
+                                    compact_snippet(&format!("{existing} {fs}"), 1_200)
+                                }
+                                _ => fs,
+                            });
+                        }
+                        if !forward_media.is_empty() || snippet.is_some() {
+                            media.retain(|a| !ForwardContext::is_preview_stub(a));
+                            media.extend(forward_media);
+                        }
+                    }
+                }
+
                 ev.reply_context = Some(ReplyContext {
                     target_event_id: rid.to_string(),
                     author_id,
@@ -565,16 +653,19 @@ impl OneBotV11Adapter {
                     snippet,
                     is_external: false,
                     unavailable_or_recalled: false,
-                    media: parsed.attachments,
+                    media,
                 });
             }
             Err(_) => {
-                // Target recalled or evicted from NTQQ cache -> fail soft to unavailable marker.
-                ev.reply_context = Some(ReplyContext {
-                    target_event_id: rid.to_string(),
-                    unavailable_or_recalled: true,
-                    ..Default::default()
-                });
+                // Target recalled or evicted from NTQQ cache -> fail soft to unavailable marker
+                // (skipped when upgrading a legacy SQLite row that already exists locally).
+                if fail_soft_unavailable {
+                    ev.reply_context = Some(ReplyContext {
+                        target_event_id: rid.to_string(),
+                        unavailable_or_recalled: true,
+                        ..Default::default()
+                    });
+                }
             }
         }
     }
@@ -631,7 +722,7 @@ impl OneBotV11Adapter {
                 if let Some(mut item) = item {
                     let remaining = MAX_FORWARD_TOTAL_CHARS.saturating_sub(*total_chars);
                     if let Some(ref t) = item.text {
-                        let clipped = compact_snippet(t, remaining.min(360));
+                        let clipped = compact_snippet(t, remaining.min(900));
                         *total_chars += clipped.chars().count();
                         item.text = Some(clipped);
                     }
@@ -1745,10 +1836,24 @@ fn apply_onebot_segment(
             }
         }
         "json" => {
-            if let Some(raw_json) = data["data"].as_str()
-                && let Some(card_att) = parse_qq_json_card(raw_json)
-            {
-                attachments.push(card_att);
+            if let Some(raw_json) = data["data"].as_str() {
+                let (card_att, forward_resid) = parse_qq_json_card(raw_json);
+                if let Some(att) = card_att {
+                    attachments.push(att);
+                }
+                if let Some(fid) = forward_resid {
+                    nested_forward_ids.push(fid.clone());
+                    if forward_context.is_none() {
+                        *forward_context = Some(ForwardContext {
+                            origin_label: "合并转发".to_string(),
+                            origin_kind: "merged_forward".to_string(),
+                            is_automatic_forward: false,
+                            truncated: false,
+                            forward_id: Some(fid),
+                            items: Vec::new(),
+                        });
+                    }
+                }
             }
         }
         "xml" => {
@@ -1876,9 +1981,11 @@ fn unescape_cq_value(s: &str) -> String {
         .replace("&amp;", "&")
 }
 
-fn parse_qq_json_card(raw_json: &str) -> Option<AttachmentRef> {
+fn parse_qq_json_card(raw_json: &str) -> (Option<AttachmentRef>, Option<String>) {
     let unescaped = unescape_cq_value(raw_json);
-    let parsed: serde_json::Value = serde_json::from_str(&unescaped).ok()?;
+    let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&unescaped) else {
+        return (None, None);
+    };
     let app = parsed["app"].as_str().unwrap_or("");
     let prompt = parsed["prompt"]
         .as_str()
@@ -1889,8 +1996,16 @@ fn parse_qq_json_card(raw_json: &str) -> Option<AttachmentRef> {
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
-    // Multi-message forward preview wrapper (`com.tencent.multimsg`)
+    // Multi-message forward preview wrapper (`com.tencent.multimsg`):
+    // extract both fallback preview summary AND `meta.detail.resid` (or `m_resid`) so
+    // `get_forward_msg` can expand the full body and image attachments.
     if app == "com.tencent.multimsg" {
+        let resid = parsed["meta"]["detail"]["resid"]
+            .as_str()
+            .or_else(|| parsed["meta"]["detail"]["m_resid"].as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
         let mut lines = Vec::new();
         if let Some(news) = parsed["meta"]["detail"]["news"].as_array() {
             for item in news.iter().take(4) {
@@ -1910,7 +2025,7 @@ fn parse_qq_json_card(raw_json: &str) -> Option<AttachmentRef> {
         };
         let mut att = AttachmentRef::new(AttachmentKind::Link);
         att.summary = Some(summary);
-        return Some(att);
+        return (Some(att), resid);
     }
 
     let meta = &parsed["meta"];
@@ -1947,13 +2062,16 @@ fn parse_qq_json_card(raw_json: &str) -> Option<AttachmentRef> {
         (Some(t), Some(d)) if t != d => format!("{t} - {}", compact_snippet(d, 100)),
         (Some(t), _) => compact_snippet(t, 120),
         (None, Some(d)) => compact_snippet(d, 120),
-        (None, None) => prompt.map(|p| compact_snippet(p, 120))?,
+        (None, None) => match prompt {
+            Some(p) => compact_snippet(p, 120),
+            None => return (None, None),
+        },
     };
 
     let mut att = AttachmentRef::new(AttachmentKind::Link);
     att.summary = Some(summary);
     att.url = url;
-    Some(att)
+    (Some(att), None)
 }
 
 fn parse_qq_xml_card(raw_xml: &str) -> Option<AttachmentRef> {
@@ -2689,5 +2807,272 @@ mod tests {
         shutdown.cancel();
         let _ = ws_task.await;
         let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn onebot_v11_expands_quoted_and_direct_com_tencent_multimsg_with_text_and_images() {
+        use crate::cognition::{MockFastLlm, SocialEngine};
+        use crate::decision::{DecisionRouter, System0RulesProvider};
+        use crate::harness::firewall::ScopeFirewall;
+        use crate::memory::store::ScopedMemoryStore;
+        use crate::runtime::{AgentRuntime, RuntimeConfig};
+        use tempfile::tempdir;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let multimsg_json = serde_json::json!({
+            "app": "com.tencent.multimsg",
+            "desc": "[聊天记录]",
+            "meta": {
+                "detail": {
+                    "news": [
+                        { "text": "Karta: [图片]" },
+                        { "text": "Karta: 4月20日快讯预览..." }
+                    ],
+                    "resid": "resid-karta-xhs-1321749054",
+                    "source": "小红书图文解析"
+                }
+            },
+            "prompt": "[聊天记录]"
+        })
+        .to_string();
+
+        let forward_nodes = serde_json::json!([
+            {
+                "sender": { "user_id": 38890001_i64, "nickname": "Karta" },
+                "message": [
+                    { "type": "image", "data": { "url": "https://multimedia.nt.qq.com.cn/img1.jpg", "file": "img1.jpg" } }
+                ]
+            },
+            {
+                "sender": { "user_id": 38890001_i64, "nickname": "Karta" },
+                "message": [
+                    { "type": "image", "data": { "url": "https://multimedia.nt.qq.com.cn/img2.jpg", "file": "img2.jpg" } }
+                ]
+            },
+            {
+                "sender": { "user_id": 38890001_i64, "nickname": "Karta" },
+                "message": [
+                    { "type": "text", "data": { "text": "4月20日完整正文：这是小红书解析出来的完整多段内容，包含全部关键细节，绝不只是截断预览。" } }
+                ]
+            }
+        ]);
+
+        let multimsg_clone = multimsg_json.clone();
+        let forward_nodes_clone = forward_nodes.clone();
+        let srv = tokio::spawn(async move {
+            for _ in 0..8 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0u8; 8192];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                let body = if first_line.contains("/get_msg") {
+                    serde_json::json!({
+                        "status": "ok",
+                        "retcode": 0,
+                        "data": {
+                            "message_id": 1321749054_i64,
+                            "user_id": 38890001_i64,
+                            "sender": { "user_id": 38890001_i64, "nickname": "Karta" },
+                            "message": [
+                                { "type": "json", "data": { "data": multimsg_clone } }
+                            ]
+                        }
+                    })
+                    .to_string()
+                } else if first_line.contains("/get_forward_msg")
+                    && req.contains("resid-karta-xhs-1321749054")
+                {
+                    serde_json::json!({
+                        "status": "ok",
+                        "retcode": 0,
+                        "data": {
+                            "messages": forward_nodes_clone
+                        }
+                    })
+                    .to_string()
+                } else {
+                    r#"{"status":"failed","retcode":100}"#.to_string()
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let dir = tempdir().unwrap();
+        let fw = ScopeFirewall::default();
+        let store = Arc::new(ScopedMemoryStore::open_in_memory(dir.path(), fw.clone()).unwrap());
+        let router = Arc::new(DecisionRouter::new(
+            vec![Arc::new(System0RulesProvider::new())],
+            Duration::from_millis(200),
+        ));
+        let engine = Arc::new(SocialEngine::new(
+            fw,
+            Arc::clone(&store),
+            router,
+            Arc::new(MockFastLlm),
+            "persona".into(),
+        ));
+        let adapter = Arc::new(OneBotV11Adapter::new(OneBotV11Config::new(
+            format!("http://{addr}"),
+            "2107923973".into(),
+        )));
+        let (_rt, handle) = AgentRuntime::new(engine, adapter.clone(), RuntimeConfig::default());
+
+        // Case 1: Quoted Karta `com.tencent.multimsg` not yet in SQLite -> `get_msg` + `get_forward_msg(resid)`
+        let quoted_raw = serde_json::json!({
+            "post_type": "message",
+            "message_type": "group",
+            "time": 1_700_001_000,
+            "message_id": 5001,
+            "group_id": 591789178_i64,
+            "user_id": 123723119_i64,
+            "sender": { "nickname": "烟花" },
+            "message": [
+                { "type": "reply", "data": { "id": "1321749054" } },
+                { "type": "text", "data": { "text": "麦麦你怎么看这个" } }
+            ]
+        });
+        let mut quoted_ev = adapter.parse_inbound(quoted_raw).unwrap();
+        adapter
+            .hydrate_inbound_event(&mut quoted_ev, &handle, &CancellationToken::new())
+            .await;
+
+        let rc = quoted_ev
+            .reply_context
+            .as_ref()
+            .expect("quoted multimsg hydrated");
+        let snippet = rc.snippet.as_deref().expect("expanded forward snippet");
+        assert!(
+            snippet.contains("[合并转发(3条)]")
+                && snippet.contains("这是小红书解析出来的完整多段内容"),
+            "unexpected quoted snippet: {snippet}"
+        );
+        assert_eq!(
+            rc.media.len(),
+            2,
+            "must attach both real forwarded images and drop preview stub"
+        );
+        assert!(rc.media.iter().all(|a| a.kind == AttachmentKind::Image));
+        assert_eq!(
+            rc.media[0].url.as_deref(),
+            Some("https://multimedia.nt.qq.com.cn/img1.jpg")
+        );
+
+        // Case 2: Legacy unexpanded preview stub already stored in SQLite -> upgraded via `get_msg` + `get_forward_msg`
+        let scope = ActiveScope::group("qq", "591789178").unwrap();
+        let mut legacy_stub = AttachmentRef::new(AttachmentKind::Link);
+        legacy_stub.summary =
+            Some("聊天记录预览: Karta: [图片] / Karta: 4月20日快讯预览...".into());
+        let legacy_ev = InboundEvent {
+            event_id: "1321749054".into(),
+            seq: None,
+            ts: 1_700_000_900_000,
+            platform: "qq".into(),
+            scope: scope.clone(),
+            channel_id: "591789178".into(),
+            actor_id: "38890001".into(),
+            actor_name: "Karta".into(),
+            trust_tier: TrustTier::Member,
+            kind: InboundEventKind::Message,
+            text: None,
+            reply_to_event_id: None,
+            target_event_id: None,
+            mentions_bot: false,
+            attachments: vec![legacy_stub],
+            reply_context: None,
+            forward_context: None,
+            media_group_id: None,
+        };
+        store.append_inbound_event(&legacy_ev, 0.5).unwrap();
+
+        let mut legacy_quote_ev = adapter
+            .parse_inbound(serde_json::json!({
+                "post_type": "message",
+                "message_type": "group",
+                "time": 1_700_001_005,
+                "message_id": 5002,
+                "group_id": 591789178_i64,
+                "user_id": 123723119_i64,
+                "sender": { "nickname": "烟花" },
+                "message": [
+                    { "type": "reply", "data": { "id": "1321749054" } },
+                    { "type": "text", "data": { "text": "再看看这条旧的" } }
+                ]
+            }))
+            .unwrap();
+        adapter
+            .hydrate_inbound_event(&mut legacy_quote_ev, &handle, &CancellationToken::new())
+            .await;
+        let legacy_rc = legacy_quote_ev
+            .reply_context
+            .as_ref()
+            .expect("legacy preview stub in SQLite must upgrade via get_msg + get_forward_msg");
+        assert!(
+            legacy_rc
+                .snippet
+                .as_deref()
+                .is_some_and(|s| s.contains("这是小红书解析出来的完整多段内容"))
+        );
+        assert_eq!(legacy_rc.media.len(), 2);
+
+        // Case 3: Direct `com.tencent.multimsg` expands & persists `forward_context` -> SQLite `lookup_reply_target`
+        // returns full text + images with ZERO extra RPCs!
+        let mut direct_ev = adapter
+            .parse_inbound(serde_json::json!({
+                "post_type": "message",
+                "message_type": "group",
+                "time": 1_700_001_010,
+                "message_id": 1321749999_i64,
+                "group_id": 591789178_i64,
+                "user_id": 38890001_i64,
+                "sender": { "nickname": "Karta" },
+                "message": [
+                    { "type": "json", "data": { "data": multimsg_json } }
+                ]
+            }))
+            .unwrap();
+        adapter
+            .hydrate_inbound_event(&mut direct_ev, &handle, &CancellationToken::new())
+            .await;
+        assert!(
+            direct_ev.attachments.is_empty(),
+            "redundant preview stub must be dropped after direct forward expansion"
+        );
+        assert_eq!(direct_ev.forward_context.as_ref().unwrap().items.len(), 3);
+        store.append_inbound_event(&direct_ev, 0.5).unwrap();
+
+        let lookup = store.lookup_reply_target(&scope, "1321749999").unwrap();
+        match lookup {
+            ReplyLookup::Found {
+                forward_context: Some(fc),
+                ..
+            } => {
+                let (summary, media) = fc.extract_reply_summary_and_media(1_200, 4);
+                assert!(
+                    summary
+                        .as_deref()
+                        .is_some_and(|s| s.contains("这是小红书解析出来的完整多段内容"))
+                );
+                assert_eq!(media.len(), 2);
+                assert_eq!(
+                    media[1].url.as_deref(),
+                    Some("https://multimedia.nt.qq.com.cn/img2.jpg")
+                );
+            }
+            other => panic!("expected ReplyLookup::Found with forward_context, got {other:?}"),
+        }
+
+        srv.abort();
     }
 }

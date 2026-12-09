@@ -221,6 +221,7 @@ pub enum ReplyLookup {
         event_type: String,
         text_content: Option<String>,
         attachments: Vec<AttachmentRef>,
+        forward_context: Option<Box<ForwardContext>>,
         is_forwarded: bool,
     },
 }
@@ -1617,7 +1618,7 @@ impl ScopedMemoryStore {
             if recalled_at.is_some() {
                 return Ok(ReplyLookup::Recalled);
             }
-            let (attachments, _, _, is_forwarded) = parse_rich_payload(&payload_json);
+            let (attachments, _, forward_context, is_forwarded) = parse_rich_payload(&payload_json);
             return Ok(ReplyLookup::Found {
                 actor_id,
                 actor_name,
@@ -1625,6 +1626,7 @@ impl ScopedMemoryStore {
                 event_type,
                 text_content,
                 attachments,
+                forward_context: forward_context.map(Box::new),
                 is_forwarded,
             });
         }
