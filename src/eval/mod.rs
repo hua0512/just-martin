@@ -1,5 +1,6 @@
 pub mod gate;
 pub mod mcp;
+pub mod reminder;
 pub mod retrieval;
 pub mod sticker;
 

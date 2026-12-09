@@ -9,6 +9,7 @@ use just_martin::bootstrap::{
 use just_martin::core::types::WikiFilename;
 use just_martin::eval::gate::{GateCalibrationFit, GateReport};
 use just_martin::eval::mcp::run_mcp_eval;
+use just_martin::eval::reminder::run_reminder_eval;
 use just_martin::eval::retrieval::run_retrieval_eval;
 use just_martin::eval::sticker::run_sticker_eval;
 use just_martin::eval::{
@@ -104,6 +105,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             println!("{}", sticker_summary.format_report());
             let drift_summary = run_drift_and_cache_eval().await?;
             println!("{}", drift_summary.format_report());
+            let reminder_summary = run_reminder_eval().await?;
+            println!("{}", reminder_summary.format_report());
             harness.shutdown().await;
             if summary.passed != summary.total
                 || summary.privacy_leaks > 0
@@ -115,6 +118,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 || sticker_summary.ghost_stickers > 0
                 || sticker_summary.somber_stickers_sent > 0
                 || drift_summary.passed != drift_summary.total
+                || reminder_summary.passed != reminder_summary.total
             {
                 std::process::exit(1);
             }
@@ -350,13 +354,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                             .unwrap_or_else(|| "0.00".to_string()),
                         cfg.forbidden_terms.len(),
                         cfg.multi_bubble_max.unwrap_or(1),
-                        cfg.timezone_offset_hours
-                            .map(|h| format!("UTC{h:+}"))
-                            .unwrap_or_else(|| "UTC".to_string()),
+                        just_martin::skills::cron::format_tz_spec(
+                            cfg.timezone.as_deref(),
+                            cfg.timezone_offset_hours,
+                        ),
                     );
                     let eff_limits = engine.effective_content_limits(&scope);
                     println!(
-                        "Content limits: forward(depth={}, items={}, nodeChars={}, totalChars={}), replySnippet(new={}, stored={}), vision(maxImages={}, decisionImages={}, maxImageBytes={}), loopGuard(enabled={}, streak={}, windowSecs={}, baseBackoffSecs={}, exemptTrusted={}), slowBudget(windowSecs={}, perScope={}, perActor={}), mentionBareAliases={}, timeGapDividerSecs={}, dynamicQuoteReply={}, mediaCaption(enabled={}, ambient={}, maxChars={}), zone3StepCap={}, zone3Format={}",
+                        "Content limits: forward(depth={}, items={}, nodeChars={}, totalChars={}), replySnippet(new={}, stored={}), vision(maxImages={}, decisionImages={}, maxImageBytes={}), loopGuard(enabled={}, streak={}, windowSecs={}, baseBackoffSecs={}, exemptTrusted={}), slowBudget(windowSecs={}, perScope={}, perActor={}), mentionBareAliases={}, timeGapDividerSecs={}, dynamicQuoteReply={}, mediaCaption(enabled={}, ambient={}, maxChars={}), zone3StepCap={}, zone3Format={}, reminder(maxPerScope={}, maxPerActor={}, maxCronScope={}, maxCronActor={}, minCronSecs={}, maxCronFires={}, maxHorizonDays={}, maxStalenessSecs={}), outboundMaxMentions={}, poke(mode={}, cooldownSecs={})",
                         eff_limits.forward_max_depth,
                         eff_limits.forward_max_items,
                         eff_limits.forward_max_node_chars,
@@ -382,6 +387,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                         eff_limits.media_caption_max_chars,
                         eff_limits.zone3_step_cap,
                         eff_limits.zone3_format.as_str(),
+                        eff_limits.reminder_max_per_scope,
+                        eff_limits.reminder_max_per_actor,
+                        eff_limits.reminder_max_cron_per_scope,
+                        eff_limits.reminder_max_cron_per_actor,
+                        eff_limits.reminder_min_cron_interval_secs,
+                        eff_limits.reminder_max_cron_fires,
+                        eff_limits.reminder_max_horizon_days,
+                        eff_limits.reminder_max_staleness_secs,
+                        eff_limits.outbound_max_mentions,
+                        eff_limits.poke_reply_mode.as_str(),
+                        eff_limits.poke_cooldown_secs,
                     );
                     if let Some(extra) = cfg
                         .voice_policy
@@ -435,8 +451,163 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                         println!("  - @{aid}: {}", aliases.join(" / "));
                     }
                 }
+                "sync" => {
+                    let Some(raw_platform) = env::args().nth(3) else {
+                        eprintln!(
+                            "Usage: just-martin scope sync <qq|onebot|telegram|discord> <group_id|group/<platform>/<id>> [--roster] [--announcements] [--dry-run]"
+                        );
+                        std::process::exit(2);
+                    };
+                    let Some(raw_target) = env::args().nth(4) else {
+                        eprintln!(
+                            "Usage: just-martin scope sync <qq|onebot|telegram|discord> <group_id|group/<platform>/<id>> [--roster] [--announcements] [--dry-run]"
+                        );
+                        std::process::exit(2);
+                    };
+                    let flags: Vec<String> = env::args().skip(5).collect();
+                    let want_roster_flag = flags.iter().any(|f| f == "--roster");
+                    let want_ann_flag = flags.iter().any(|f| f == "--announcements");
+                    let dry_run = flags.iter().any(|f| f == "--dry-run");
+                    let sync_roster = want_roster_flag || !want_ann_flag;
+                    let sync_announcements = want_ann_flag || !want_roster_flag;
+
+                    let canonical_platform = match raw_platform.to_ascii_lowercase().as_str() {
+                        "qq" | "onebot" => "qq",
+                        "telegram" | "tg" => "telegram",
+                        "discord" | "dc" => "discord",
+                        other => {
+                            eprintln!("Unsupported platform `{other}` (expected qq|telegram|discord)");
+                            std::process::exit(2);
+                        }
+                    };
+                    let normalized_target = raw_target.trim().replace("__", "/");
+                    let scope = if normalized_target.contains('/') {
+                        match ActiveScope::try_from(normalized_target) {
+                            Ok(s) if s.is_group() && s.platform() == canonical_platform => s,
+                            Ok(s) => {
+                                eprintln!(
+                                    "Scope `{s}` must be a group scope on platform `{canonical_platform}`"
+                                );
+                                std::process::exit(2);
+                            }
+                            Err(e) => {
+                                eprintln!("Invalid scope `{raw_target}`: {e}");
+                                std::process::exit(2);
+                            }
+                        }
+                    } else {
+                        match ActiveScope::group(canonical_platform, &normalized_target) {
+                            Ok(s) => s,
+                            Err(e) => {
+                                eprintln!("Invalid group id `{raw_target}`: {e}");
+                                std::process::exit(2);
+                            }
+                        }
+                    };
+                    let channel_id = scope.id().to_string();
+                    let stickers_root = build_sticker_config_from_env().stickers_root;
+                    let adapter: Arc<dyn AdapterSeam> = match canonical_platform {
+                        "qq" => build_onebot_adapter_from_env(engine, None, stickers_root),
+                        "telegram" => {
+                            build_telegram_adapter_from_env(engine, None, stickers_root).await?
+                        }
+                        "discord" => build_discord_adapter_from_env(engine, stickers_root)?,
+                        _ => unreachable!(),
+                    };
+
+                    println!(
+                        "Syncing {} (dry_run={}, roster={}, announcements={})...",
+                        scope.to_key(),
+                        dry_run,
+                        sync_roster,
+                        sync_announcements
+                    );
+                    let mut sync_failed = false;
+                    if sync_roster {
+                        match adapter.fetch_group_roster(&channel_id).await {
+                            Ok(members) => {
+                                if dry_run {
+                                    println!(
+                                        "  [dry-run] fetched {} roster member(s) (showing up to 15):",
+                                        members.len()
+                                    );
+                                    for m in members.iter().take(15) {
+                                        println!(
+                                            "    - @{} nick={} card={:?}",
+                                            m.actor_id, m.nickname, m.card
+                                        );
+                                    }
+                                } else {
+                                    let inserted =
+                                        memory.sync_cold_start_roster_aliases(&scope, &members)?;
+                                    println!(
+                                        "  [roster] fetched {} member(s), inserted {} new cold-start alias row(s) (existing active aliases & people.md untouched)",
+                                        members.len(),
+                                        inserted
+                                    );
+                                }
+                            }
+                            Err(e) => {
+                                sync_failed = true;
+                                eprintln!("  [roster] failed: {e}");
+                                if canonical_platform == "qq"
+                                    && e.to_string().contains("WebSocket")
+                                {
+                                    eprintln!(
+                                        "  Hint: set ONEBOT_HTTP_URL for one-shot CLI `scope sync` calls."
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    if sync_announcements {
+                        match adapter.fetch_group_announcements(&channel_id).await {
+                            Ok(announcements) => {
+                                if dry_run {
+                                    println!(
+                                        "  [dry-run] fetched {} announcement(s):",
+                                        announcements.len()
+                                    );
+                                    for a in announcements.iter().take(12) {
+                                        let blocked = just_martin::persona::is_persona_override_directive(
+                                            &a.text,
+                                        );
+                                        let preview: String = a.text.chars().take(80).collect();
+                                        println!(
+                                            "    - [{}]{} {preview}",
+                                            a.id,
+                                            if blocked { " [FILTERED_INJECTION]" } else { "" }
+                                        );
+                                    }
+                                } else {
+                                    let (path, written) = memory
+                                        .write_group_announcements_knowledge(
+                                            &scope,
+                                            &announcements,
+                                        )?;
+                                    println!(
+                                        "  [announcements] fetched {}, wrote {} sanitized announcement(s) to {} (always: false)",
+                                        announcements.len(),
+                                        written,
+                                        path.display()
+                                    );
+                                }
+                            }
+                            Err(e) => {
+                                sync_failed = true;
+                                eprintln!("  [announcements] failed: {e}");
+                            }
+                        }
+                    }
+                    if sync_failed {
+                        harness.shutdown().await;
+                        std::process::exit(1);
+                    }
+                }
                 other => {
-                    eprintln!("Usage: just-martin scope <list|inspect <scope>> (unknown: {other})");
+                    eprintln!(
+                        "Usage: just-martin scope <list|inspect <scope>|sync <platform> <group_id> [--roster] [--announcements] [--dry-run]> (unknown: {other})"
+                    );
                     std::process::exit(2);
                 }
             }
@@ -630,7 +801,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         }
         other => {
             eprintln!(
-                "Usage: just-martin [sim|eval|dream|self-status <show|append|set>|scope <list|inspect <scope>>|mcp <list|sync|approve|revoke>|serve <telegram|onebot|discord> [--shadow]|gate-report|gate-fit [--min-labels N]|gate-export <file>|gate-import <file>] (unknown command: {other})"
+                "Usage: just-martin [sim|eval|dream|self-status <show|append|set>|scope <list|inspect <scope>|sync <platform> <group_id>>|mcp <list|sync|approve|revoke>|serve <telegram|onebot|discord> [--shadow]|gate-report|gate-fit [--min-labels N]|gate-export <file>|gate-import <file>] (unknown command: {other})"
             );
             std::process::exit(2);
         }

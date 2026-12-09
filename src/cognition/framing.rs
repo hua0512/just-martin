@@ -768,8 +768,20 @@ pub(super) fn select_context_reaction_emoji(
 
 /// Checks whether `now_ts` falls within `[quiet_start_hour, quiet_end_hour)` in the scope's
 /// local timezone (`tz_offset_hours` in `-12..=14`). Supports overnight wrap (e.g. 23 -> 9).
+#[cfg(test)]
 pub(super) fn is_in_quiet_hours(
     now_ts: i64,
+    tz_offset_hours: i8,
+    quiet_start: u8,
+    quiet_end: u8,
+) -> bool {
+    is_in_quiet_hours_with_scope_tz(now_ts, None, tz_offset_hours, quiet_start, quiet_end)
+}
+
+/// DST-aware quiet-hours check honoring IANA `tz_iana` when configured, falling back to `tz_offset_hours`.
+pub(super) fn is_in_quiet_hours_with_scope_tz(
+    now_ts: i64,
+    tz_iana: Option<&str>,
     tz_offset_hours: i8,
     quiet_start: u8,
     quiet_end: u8,
@@ -779,9 +791,13 @@ pub(super) fn is_in_quiet_hours(
     if start == end {
         return false;
     }
-    let offset_secs = i64::from(tz_offset_hours.clamp(-12, 14)) * 3_600;
-    let local_secs = (now_ts / 1_000).saturating_add(offset_secs);
-    let hour = (local_secs.rem_euclid(86_400) / 3_600) as u8;
+    let hour = tz_iana
+        .and_then(|tz| crate::skills::cron::local_hour_in_tz(now_ts, tz))
+        .unwrap_or_else(|| {
+            let offset_secs = i64::from(tz_offset_hours.clamp(-12, 14)) * 3_600;
+            let local_secs = (now_ts / 1_000).saturating_add(offset_secs);
+            (local_secs.rem_euclid(86_400) / 3_600) as u8
+        });
     if start > end {
         hour >= start || hour < end
     } else {
@@ -856,6 +872,21 @@ pub(super) fn env_tz_offset_hours() -> Option<i8> {
 #[cfg(test)]
 pub(super) fn coarse_15m_timestamp(epoch_ms: i64) -> String {
     coarse_15m_timestamp_with_tz(epoch_ms, None)
+}
+
+/// Formats a DST-aware 15-minute coarse timestamp honoring IANA `tz_iana` when configured,
+/// falling back cleanly to `coarse_15m_timestamp_with_tz`.
+pub(super) fn coarse_15m_timestamp_with_scope_tz(
+    epoch_ms: i64,
+    tz_iana: Option<&str>,
+    tz_offset_hours: Option<i8>,
+) -> String {
+    if let Some(tz) = tz_iana
+        && let Some(formatted) = crate::skills::cron::coarse_15m_timestamp_in_tz(epoch_ms, tz)
+    {
+        return formatted;
+    }
+    coarse_15m_timestamp_with_tz(epoch_ms, tz_offset_hours)
 }
 
 /// Formats a 15-minute coarse timestamp for Zone 4 (`<runtime_context_readonly>`).

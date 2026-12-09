@@ -2,8 +2,8 @@ use crate::config::Zone3Format;
 use crate::core::types::{
     ActiveScope, ActorStance, ActorStanceTag, AffectLevel, AttachmentKind, AttachmentRef, ChatTurn,
     ForwardContext, InboundEvent, InjectedMemoryContext, IntradayHighlight, MemoryScope,
-    RecallResult, ReplyContext, RoomTempoTag, StanceReason, TempoState, TranscriptHit, TrustTier,
-    WikiChunkHit, WikiFilename,
+    MentionTarget, RecallResult, ReplyContext, RoomTempoTag, StanceReason, TempoState,
+    TranscriptHit, TrustTier, WikiChunkHit, WikiFilename,
 };
 use crate::harness::firewall::{
     ScopeFirewall, SecurityError, escape_xml_text, format_compact_date_md, format_compact_msg_ts,
@@ -510,14 +510,144 @@ fn refresh_reply_quotes_after_edit(
     Ok(())
 }
 
+fn parse_trust_tier_db(raw: &str) -> TrustTier {
+    match raw {
+        "OWNER" => TrustTier::Owner,
+        "TRUSTED" => TrustTier::Trusted,
+        "MEMBER" => TrustTier::Member,
+        "BOT" => TrustTier::Bot,
+        _ => TrustTier::Unknown,
+    }
+}
+
+fn can_manage_reminder(
+    requester_id: &str,
+    requester_tier: TrustTier,
+    owner_id: &str,
+    owner_tier: TrustTier,
+) -> bool {
+    requester_id == owner_id
+        || (requester_tier >= TrustTier::Trusted && requester_tier >= owner_tier)
+}
+
+fn verify_sources_not_recalled_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    scope_key: &str,
+    all_sources: &[String],
+) -> Result<(), MemoryError> {
+    for eid in all_sources {
+        let is_recalled: Option<Option<i64>> = tx
+            .query_row(
+                "SELECT recalled_at FROM events WHERE scope = ?1 AND event_id = ?2",
+                params![scope_key, eid],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if is_recalled.flatten().is_some() {
+            return Err(MemoryError::PolicyViolation(
+                "source event was recalled".to_string(),
+            ));
+        }
+        let has_tombstone: Option<i64> = tx
+            .query_row(
+                "SELECT recalled_at FROM recall_tombstones WHERE scope = ?1 AND event_id = ?2 LIMIT 1",
+                params![scope_key, eid],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if has_tombstone.is_some() {
+            return Err(MemoryError::PolicyViolation(
+                "source event has pre-recall tombstone".to_string(),
+            ));
+        }
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone)]
 pub struct DueReminder {
     pub task_id: String,
+    pub short_id: String,
     pub scope: ActiveScope,
     pub channel_id: String,
     pub requester_id: String,
     pub effective_tier: crate::core::types::TrustTier,
     pub goal: String,
+    pub schedule_kind: String,
+    pub cron_expr: Option<String>,
+    pub tz_spec: String,
+    pub run_at: i64,
+    pub mention_targets: Vec<MentionTarget>,
+    pub fire_count: u32,
+    pub max_fires: u32,
+    pub expires_at: Option<i64>,
+    pub consecutive_failures: u32,
+}
+
+#[derive(Debug, Clone)]
+pub struct ScheduledReminderRow {
+    pub task_id: String,
+    pub short_id: String,
+    pub requester_id: String,
+    pub effective_tier: TrustTier,
+    pub goal: String,
+    pub schedule_kind: String,
+    pub cron_expr: Option<String>,
+    pub tz_spec: String,
+    pub run_at: i64,
+    pub fire_count: u32,
+    pub max_fires: u32,
+    pub expires_at: Option<i64>,
+    pub mention_targets: Vec<MentionTarget>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ReminderScheduleSpec {
+    pub task_id: String,
+    pub short_id: String,
+    pub scope: ActiveScope,
+    pub channel_id: String,
+    pub trigger_event_id: String,
+    pub source_event_ids: Vec<String>,
+    pub requester_id: String,
+    pub effective_tier: TrustTier,
+    pub goal: String,
+    pub schedule_kind: String,
+    pub cron_expr: Option<String>,
+    pub tz_spec: String,
+    pub run_at: i64,
+    pub max_fires: u32,
+    pub expires_at: Option<i64>,
+    pub mention_targets: Vec<MentionTarget>,
+    pub created_at: i64,
+    pub max_per_scope: usize,
+    pub max_per_actor: usize,
+    pub max_cron_per_scope: usize,
+    pub max_cron_per_actor: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct ReminderUpdateSpec {
+    pub scope: ActiveScope,
+    pub reminder_id: String,
+    pub requester_id: String,
+    pub requester_tier: TrustTier,
+    pub trigger_event_id: String,
+    pub source_event_ids: Vec<String>,
+    pub new_goal: Option<String>,
+    /// Optional one-shot delay in seconds (`Some(delay)` switches/keeps `schedule_kind = "once"`).
+    pub new_delay_secs: Option<i64>,
+    /// Optional 5-field cron expression (`Some(expr)` switches/keeps `schedule_kind = "cron"`).
+    pub new_cron_expr: Option<String>,
+    /// Optional timezone override (validated IANA TZ or `UTC±HH:MM`).
+    pub new_tz_spec: Option<String>,
+    pub new_max_fires: Option<u32>,
+    pub now_ts: i64,
+    pub min_cron_interval_secs: u64,
+    pub default_cron_max_fires: u32,
+    pub max_horizon_days: u32,
+    pub max_cron_per_scope: usize,
+    pub max_cron_per_actor: usize,
 }
 
 /// Upgrades legacy V1 `memory_embeddings` and `sticker_bank` tables BEFORE executing `SCHEMA_SQL`,
@@ -549,6 +679,29 @@ fn prepare_legacy_tables_before_schema(conn: &mut Connection) -> Result<bool, Me
         if !cols.iter().any(|c| c == "section_prior") {
             conn.execute(
                 "ALTER TABLE wiki_chunks ADD COLUMN section_prior REAL NOT NULL DEFAULT 1.0",
+                [],
+            )?;
+        }
+    }
+
+    // 0b. Ensure legacy pre-V3 `worker_tasks` tables have `short_id` BEFORE `SCHEMA_SQL`
+    //     creates `idx_worker_scope_short_id ON worker_tasks(scope, short_id)`.
+    let has_worker_tasks: i64 = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'worker_tasks')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    if has_worker_tasks != 0 {
+        let cols: Vec<String> = {
+            let mut stmt = conn.prepare("PRAGMA table_info(worker_tasks)")?;
+            stmt.query_map([], |r| r.get(1))?
+                .collect::<Result<Vec<_>, _>>()?
+        };
+        if !cols.iter().any(|c| c == "short_id") {
+            conn.execute(
+                "ALTER TABLE worker_tasks ADD COLUMN short_id TEXT NOT NULL DEFAULT ''",
                 [],
             )?;
         }
@@ -677,6 +830,51 @@ fn ensure_schema_migrations(
             conn.execute(
                 "ALTER TABLE worker_tasks ADD COLUMN source_event_ids_json TEXT NOT NULL DEFAULT '[]'",
                 [],
+            )?;
+        }
+        // RFC-0004 Pillar 1: recurring cron & structured mention columns on `worker_tasks`
+        let v3_worker_cols: &[(&str, &str)] = &[
+            ("short_id", "TEXT NOT NULL DEFAULT ''"),
+            (
+                "schedule_kind",
+                "TEXT NOT NULL DEFAULT 'once' CHECK (schedule_kind IN ('once','cron'))",
+            ),
+            ("cron_expr", "TEXT"),
+            ("tz_spec", "TEXT NOT NULL DEFAULT 'UTC+00:00'"),
+            ("mention_targets_json", "TEXT NOT NULL DEFAULT '[]'"),
+            ("fire_count", "INTEGER NOT NULL DEFAULT 0"),
+            ("max_fires", "INTEGER NOT NULL DEFAULT 1"),
+            ("expires_at", "INTEGER"),
+            ("last_fired_at", "INTEGER"),
+            ("consecutive_failures", "INTEGER NOT NULL DEFAULT 0"),
+        ];
+        for (col_name, col_def) in v3_worker_cols {
+            if !cols.iter().any(|c| c == col_name) {
+                conn.execute(
+                    &format!("ALTER TABLE worker_tasks ADD COLUMN {col_name} {col_def}"),
+                    [],
+                )?;
+            }
+        }
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_worker_scope_short_id
+             ON worker_tasks(scope, short_id) WHERE status = 'SCHEDULED'",
+            [],
+        )?;
+        // Backfill `short_id` on pre-V3 migrated reminder rows so `cancel_reminder`/`update_reminder`
+        // can locate them by their listed short ID immediately after upgrade.
+        let legacy_short_ids: Vec<String> = {
+            let mut s = conn.prepare(
+                "SELECT task_id FROM worker_tasks WHERE run_at IS NOT NULL AND short_id = ''",
+            )?;
+            s.query_map([], |r| r.get(0))?
+                .collect::<Result<Vec<_>, _>>()?
+        };
+        for tid in legacy_short_ids {
+            let sid = crate::skills::cron::derive_reminder_short_id(&tid);
+            conn.execute(
+                "UPDATE worker_tasks SET short_id = ?1 WHERE task_id = ?2 AND short_id = ''",
+                params![sid, tid],
             )?;
         }
     }
@@ -4757,78 +4955,629 @@ impl ScopedMemoryStore {
         max_per_scope: usize,
         max_per_actor: usize,
     ) -> Result<(), MemoryError> {
+        let short_id = crate::skills::cron::derive_reminder_short_id(task_id);
+        self.schedule_reminder_v3_atomic(&ReminderScheduleSpec {
+            task_id: task_id.to_string(),
+            short_id,
+            scope: scope.clone(),
+            channel_id: channel_id.to_string(),
+            trigger_event_id: trigger_event_id.to_string(),
+            source_event_ids: source_event_ids.to_vec(),
+            requester_id: requester_id.to_string(),
+            effective_tier,
+            goal: goal.to_string(),
+            schedule_kind: "once".to_string(),
+            cron_expr: None,
+            tz_spec: "UTC+00:00".to_string(),
+            run_at,
+            max_fires: 1,
+            expires_at: None,
+            mention_targets: Vec::new(),
+            created_at,
+            max_per_scope,
+            max_per_actor,
+            max_cron_per_scope: usize::MAX,
+            max_cron_per_actor: usize::MAX,
+        })
+    }
+
+    /// RFC-0004 Pillar 1 atomic reminder scheduler supporting both one-shot (`once`) and recurring
+    /// (`cron`) reminders with burst recall checks, per-scope/actor total & cron caps, and structured mentions.
+    pub fn schedule_reminder_v3_atomic(
+        &self,
+        spec: &ReminderScheduleSpec,
+    ) -> Result<(), MemoryError> {
         let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let tx = conn.transaction()?;
-        let scope_key = scope.to_key();
-        let mut all_sources: Vec<String> = source_event_ids.to_vec();
-        if !all_sources.iter().any(|s| s == trigger_event_id) {
-            all_sources.push(trigger_event_id.to_string());
+        let scope_key = spec.scope.to_key();
+        let mut all_sources: Vec<String> = spec.source_event_ids.clone();
+        if !all_sources.iter().any(|s| s == &spec.trigger_event_id) {
+            all_sources.push(spec.trigger_event_id.clone());
         }
-        for eid in &all_sources {
-            let is_recalled: Option<Option<i64>> = tx
-                .query_row(
-                    "SELECT recalled_at FROM events WHERE scope = ?1 AND event_id = ?2",
-                    params![scope_key, eid],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            if is_recalled.flatten().is_some() {
-                return Err(MemoryError::PolicyViolation(
-                    "source event was recalled".to_string(),
-                ));
-            }
-            let has_tombstone: Option<i64> = tx
-                .query_row(
-                    "SELECT recalled_at FROM recall_tombstones WHERE scope = ?1 AND event_id = ?2 LIMIT 1",
-                    params![scope_key, eid],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            if has_tombstone.is_some() {
-                return Err(MemoryError::PolicyViolation(
-                    "source event has pre-recall tombstone".to_string(),
-                ));
-            }
-        }
+        verify_sources_not_recalled_in_tx(&tx, &scope_key, &all_sources)?;
+
         let scope_cnt: i64 = tx.query_row(
             "SELECT COUNT(*) FROM worker_tasks WHERE scope = ?1 AND status = 'SCHEDULED'",
             params![scope_key],
             |r| r.get(0),
         )?;
-        if scope_cnt.max(0) as usize >= max_per_scope {
+        if scope_cnt.max(0) as usize >= spec.max_per_scope {
             return Err(MemoryError::PolicyViolation(
                 "per-scope scheduled reminder cap reached".to_string(),
             ));
         }
         let actor_cnt: i64 = tx.query_row(
             "SELECT COUNT(*) FROM worker_tasks WHERE scope = ?1 AND requester_id = ?2 AND status = 'SCHEDULED'",
-            params![scope_key, requester_id],
+            params![scope_key, spec.requester_id],
             |r| r.get(0),
         )?;
-        if actor_cnt.max(0) as usize >= max_per_actor {
+        if actor_cnt.max(0) as usize >= spec.max_per_actor {
             return Err(MemoryError::PolicyViolation(
                 "per-actor scheduled reminder cap reached".to_string(),
             ));
         }
-        let sources_json = serde_json::to_string(&all_sources).unwrap_or_else(|_| "[]".to_string());
+        if spec.schedule_kind == "cron" {
+            let cron_scope_cnt: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM worker_tasks
+                 WHERE scope = ?1 AND status = 'SCHEDULED' AND schedule_kind = 'cron'",
+                params![scope_key],
+                |r| r.get(0),
+            )?;
+            if cron_scope_cnt.max(0) as usize >= spec.max_cron_per_scope {
+                return Err(MemoryError::PolicyViolation(
+                    "per-scope recurring cron reminder cap reached".to_string(),
+                ));
+            }
+            let cron_actor_cnt: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM worker_tasks
+                 WHERE scope = ?1 AND requester_id = ?2 AND status = 'SCHEDULED' AND schedule_kind = 'cron'",
+                params![scope_key, spec.requester_id],
+                |r| r.get(0),
+            )?;
+            if cron_actor_cnt.max(0) as usize >= spec.max_cron_per_actor {
+                return Err(MemoryError::PolicyViolation(
+                    "per-actor recurring cron reminder cap reached".to_string(),
+                ));
+            }
+        }
+
+        let sources_json =
+            serde_json::to_string(&all_sources).unwrap_or_else(|_| "[]".to_string());
+        let mentions_json =
+            serde_json::to_string(&spec.mention_targets).unwrap_or_else(|_| "[]".to_string());
         tx.execute(
-            "INSERT INTO worker_tasks (task_id, scope, channel_id, trigger_event_id, source_event_ids_json, requester_id, effective_tier, goal, skills_loaded, status, run_at, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, '[\"schedule_reminder\"]', 'SCHEDULED', ?9, ?10)",
+            "INSERT INTO worker_tasks (
+                task_id, short_id, scope, channel_id, trigger_event_id, source_event_ids_json,
+                requester_id, effective_tier, goal, skills_loaded, status, run_at,
+                schedule_kind, cron_expr, tz_spec, mention_targets_json,
+                fire_count, max_fires, expires_at, created_at
+             ) VALUES (
+                ?1, ?2, ?3, ?4, ?5, ?6,
+                ?7, ?8, ?9, '[\"schedule_reminder\"]', 'SCHEDULED', ?10,
+                ?11, ?12, ?13, ?14,
+                0, ?15, ?16, ?17
+             )",
             params![
-                task_id,
+                spec.task_id,
+                spec.short_id,
                 scope_key,
-                channel_id,
-                trigger_event_id,
+                spec.channel_id,
+                spec.trigger_event_id,
                 sources_json,
-                requester_id,
-                effective_tier.as_str(),
-                goal,
-                run_at,
-                created_at,
+                spec.requester_id,
+                spec.effective_tier.as_str(),
+                spec.goal,
+                spec.run_at,
+                spec.schedule_kind,
+                spec.cron_expr,
+                spec.tz_spec,
+                mentions_json,
+                i64::from(spec.max_fires.max(1)),
+                spec.expires_at,
+                spec.created_at,
             ],
         )?;
         tx.commit()?;
         Ok(())
+    }
+
+    /// Lists active `SCHEDULED` reminders in `scope` (excluding recalled rows), ordered by `run_at ASC`.
+    pub fn list_scheduled_reminders(
+        &self,
+        scope: &ActiveScope,
+    ) -> Result<Vec<ScheduledReminderRow>, MemoryError> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt = conn.prepare(
+            "SELECT task_id, short_id, requester_id, effective_tier, goal, schedule_kind,
+                    cron_expr, tz_spec, COALESCE(run_at, 0), fire_count, max_fires, expires_at,
+                    mention_targets_json
+             FROM worker_tasks
+             WHERE scope = ?1 AND status = 'SCHEDULED' AND goal != '[REDACTED_BY_RECALL]'
+             ORDER BY run_at ASC LIMIT 100",
+        )?;
+        let rows = stmt
+            .query_map(params![scope.to_key()], |r| {
+                let task_id: String = r.get(0)?;
+                let raw_short: String = r.get(1)?;
+                let short_id = if raw_short.trim().is_empty() {
+                    crate::skills::cron::derive_reminder_short_id(&task_id)
+                } else {
+                    raw_short
+                };
+                let tier_str: String = r.get(3)?;
+                let mentions_raw: String = r.get(12)?;
+                let mention_targets: Vec<MentionTarget> =
+                    serde_json::from_str(&mentions_raw).unwrap_or_default();
+                Ok(ScheduledReminderRow {
+                    task_id,
+                    short_id,
+                    requester_id: r.get(2)?,
+                    effective_tier: parse_trust_tier_db(&tier_str),
+                    goal: r.get(4)?,
+                    schedule_kind: r.get(5)?,
+                    cron_expr: r.get(6)?,
+                    tz_spec: r.get(7)?,
+                    run_at: r.get(8)?,
+                    fire_count: r.get::<_, i64>(9)?.max(0) as u32,
+                    max_fires: r.get::<_, i64>(10)?.max(1) as u32,
+                    expires_at: r.get(11)?,
+                    mention_targets,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Authorizes and cancels a `SCHEDULED` or in-flight `RUNNING` reminder in `scope` by full `task_id`
+    /// or unique `short_id`. Returns the cancelled reminder's `(task_id, short_id, goal)`.
+    pub fn cancel_reminder_authorized(
+        &self,
+        scope: &ActiveScope,
+        reminder_id: &str,
+        requester_id: &str,
+        requester_tier: TrustTier,
+        now_ts: i64,
+    ) -> Result<(String, String, String), MemoryError> {
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = conn.transaction()?;
+        let scope_key = scope.to_key();
+        let needle = reminder_id.trim();
+        let matches: Vec<(String, String, String, String, String)> = {
+            let mut stmt = tx.prepare(
+                "SELECT task_id, short_id, requester_id, effective_tier, goal
+                 FROM worker_tasks
+                 WHERE scope = ?1 AND status IN ('SCHEDULED', 'RUNNING') AND run_at IS NOT NULL
+                   AND (task_id = ?2 OR short_id = ?2)",
+            )?;
+            stmt.query_map(params![scope_key, needle], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?
+        };
+        if matches.is_empty() {
+            return Err(MemoryError::PolicyViolation(format!(
+                "no active reminder found matching `{needle}` in this chat"
+            )));
+        }
+        if matches.len() > 1 {
+            return Err(MemoryError::PolicyViolation(format!(
+                "ambiguous reminder id `{needle}`; please specify the full task_id"
+            )));
+        }
+        let (task_id, raw_short, owner_id, owner_tier_str, goal) = &matches[0];
+        let owner_tier = parse_trust_tier_db(owner_tier_str);
+        if !can_manage_reminder(requester_id, requester_tier, owner_id, owner_tier) {
+            return Err(MemoryError::PolicyViolation(
+                "permission denied: you may only cancel your own reminders (Trusted+ may manage lower/equal tier)".to_string(),
+            ));
+        }
+        tx.execute(
+            "UPDATE worker_tasks SET status = 'CANCELLED', finished_at = ?1
+             WHERE task_id = ?2 AND scope = ?3",
+            params![now_ts, task_id, scope_key],
+        )?;
+        tx.commit()?;
+        let short_id = if raw_short.trim().is_empty() {
+            crate::skills::cron::derive_reminder_short_id(task_id)
+        } else {
+            raw_short.clone()
+        };
+        Ok((task_id.clone(), short_id, goal.clone()))
+    }
+
+    /// Authorizes and updates an active `SCHEDULED` reminder in `scope`, resolving schedule/TZ
+    /// transitions atomically inside one transaction and preserving the deduplicated union of prior
+    /// and updating `source_event_ids` so recalling either the original creation OR the update cancels cleanly.
+    pub fn update_reminder_authorized(
+        &self,
+        spec: &ReminderUpdateSpec,
+    ) -> Result<ScheduledReminderRow, MemoryError> {
+        if spec.new_delay_secs.is_some() && spec.new_cron_expr.is_some() {
+            return Err(MemoryError::PolicyViolation(
+                "provide at most one of `delay_seconds` or `cron_expr` when updating".to_string(),
+            ));
+        }
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = conn.transaction()?;
+        let scope_key = spec.scope.to_key();
+
+        let needle = spec.reminder_id.trim();
+        struct LoadedReminder {
+            row: ScheduledReminderRow,
+            prior_trigger_id: String,
+            prior_sources_json: String,
+        }
+        let matches: Vec<LoadedReminder> = {
+            let mut stmt = tx.prepare(
+                "SELECT task_id, short_id, requester_id, effective_tier, goal, schedule_kind,
+                        cron_expr, tz_spec, COALESCE(run_at, 0), fire_count, max_fires, expires_at,
+                        mention_targets_json, trigger_event_id, source_event_ids_json
+                 FROM worker_tasks
+                 WHERE scope = ?1 AND status = 'SCHEDULED' AND run_at IS NOT NULL
+                   AND (task_id = ?2 OR short_id = ?2)",
+            )?;
+            stmt.query_map(params![scope_key, needle], |r| {
+                let task_id: String = r.get(0)?;
+                let raw_short: String = r.get(1)?;
+                let short_id = if raw_short.trim().is_empty() {
+                    crate::skills::cron::derive_reminder_short_id(&task_id)
+                } else {
+                    raw_short
+                };
+                let tier_str: String = r.get(3)?;
+                let mentions_raw: String = r.get(12)?;
+                Ok(LoadedReminder {
+                    row: ScheduledReminderRow {
+                        task_id,
+                        short_id,
+                        requester_id: r.get(2)?,
+                        effective_tier: parse_trust_tier_db(&tier_str),
+                        goal: r.get(4)?,
+                        schedule_kind: r.get(5)?,
+                        cron_expr: r.get(6)?,
+                        tz_spec: r.get(7)?,
+                        run_at: r.get(8)?,
+                        fire_count: r.get::<_, i64>(9)?.max(0) as u32,
+                        max_fires: r.get::<_, i64>(10)?.max(1) as u32,
+                        expires_at: r.get(11)?,
+                        mention_targets: serde_json::from_str(&mentions_raw).unwrap_or_default(),
+                    },
+                    prior_trigger_id: r.get::<_, String>(13).unwrap_or_default(),
+                    prior_sources_json: r.get::<_, String>(14).unwrap_or_else(|_| "[]".to_string()),
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?
+        };
+        if matches.is_empty() {
+            return Err(MemoryError::PolicyViolation(format!(
+                "no active scheduled reminder found matching `{needle}`"
+            )));
+        }
+        if matches.len() > 1 {
+            return Err(MemoryError::PolicyViolation(format!(
+                "ambiguous reminder id `{needle}`; please specify the full task_id"
+            )));
+        }
+        let LoadedReminder {
+            mut row,
+            prior_trigger_id,
+            prior_sources_json,
+        } = matches.into_iter().next().unwrap();
+        if !can_manage_reminder(
+            &spec.requester_id,
+            spec.requester_tier,
+            &row.requester_id,
+            row.effective_tier,
+        ) {
+            return Err(MemoryError::PolicyViolation(
+                "permission denied: you may only update your own reminders (Trusted+ may manage lower/equal tier)".to_string(),
+            ));
+        }
+
+        // Union prior provenance with updating burst so recalling the original creation message
+        // (even after a schedule-only update) STILL cancels and redacts this reminder atomically!
+        let mut merged_sources: Vec<String> = Vec::new();
+        let mut push_unique = |id: &str| {
+            let trimmed = id.trim();
+            if !trimmed.is_empty() && !merged_sources.iter().any(|s| s == trimmed) {
+                merged_sources.push(trimmed.to_string());
+            }
+        };
+        push_unique(&prior_trigger_id);
+        if let Ok(prior_vec) = serde_json::from_str::<Vec<String>>(&prior_sources_json) {
+            for s in &prior_vec {
+                push_unique(s);
+            }
+        }
+        push_unique(&spec.trigger_event_id);
+        for s in &spec.source_event_ids {
+            push_unique(s);
+        }
+        verify_sources_not_recalled_in_tx(&tx, &scope_key, &merged_sources)?;
+
+        let eff_tz = match spec.new_tz_spec.as_deref() {
+            Some(tz) => {
+                crate::skills::cron::resolve_timezone(tz)
+                    .map_err(MemoryError::PolicyViolation)?;
+                tz.to_string()
+            }
+            None => row.tz_spec.clone(),
+        };
+        let max_horizon_secs = i64::from(spec.max_horizon_days.max(1)) * 86_400;
+        let max_horizon_ms = max_horizon_secs.saturating_mul(1_000);
+        let default_cron_max = spec.default_cron_max_fires.max(1);
+
+        if let Some(delay) = spec.new_delay_secs {
+            if !(10..=max_horizon_secs).contains(&delay) {
+                return Err(MemoryError::PolicyViolation(format!(
+                    "delay_seconds must be within 10..={max_horizon_secs}"
+                )));
+            }
+            if spec.new_max_fires.is_some_and(|mf| mf > 1) {
+                return Err(MemoryError::PolicyViolation(
+                    "max_fires > 1 is only valid for recurring cron reminders".to_string(),
+                ));
+            }
+            row.schedule_kind = "once".to_string();
+            row.cron_expr = None;
+            row.tz_spec = eff_tz;
+            row.run_at = spec.now_ts.saturating_add(delay.saturating_mul(1_000));
+            row.fire_count = 0;
+            row.max_fires = 1;
+            row.expires_at = None;
+        } else if let Some(ref expr) = spec.new_cron_expr {
+            let was_cron = row.schedule_kind == "cron";
+            if !was_cron {
+                let cron_scope_cnt: i64 = tx.query_row(
+                    "SELECT COUNT(*) FROM worker_tasks
+                     WHERE scope = ?1 AND status = 'SCHEDULED' AND schedule_kind = 'cron'",
+                    params![scope_key],
+                    |r| r.get(0),
+                )?;
+                if cron_scope_cnt.max(0) as usize >= spec.max_cron_per_scope {
+                    return Err(MemoryError::PolicyViolation(
+                        "per-scope recurring cron reminder cap reached".to_string(),
+                    ));
+                }
+                let cron_actor_cnt: i64 = tx.query_row(
+                    "SELECT COUNT(*) FROM worker_tasks
+                     WHERE scope = ?1 AND requester_id = ?2 AND status = 'SCHEDULED' AND schedule_kind = 'cron'",
+                    params![scope_key, row.requester_id],
+                    |r| r.get(0),
+                )?;
+                if cron_actor_cnt.max(0) as usize >= spec.max_cron_per_actor {
+                    return Err(MemoryError::PolicyViolation(
+                        "per-actor recurring cron reminder cap reached".to_string(),
+                    ));
+                }
+            }
+            let first_run = crate::skills::cron::validate_cron_and_first_run(
+                expr,
+                &eff_tz,
+                spec.now_ts,
+                spec.min_cron_interval_secs,
+            )
+            .map_err(MemoryError::PolicyViolation)?;
+            let exp_ms = spec.now_ts.saturating_add(max_horizon_ms);
+            if first_run > exp_ms {
+                return Err(MemoryError::PolicyViolation(format!(
+                    "first cron occurrence exceeds max horizon ({} days)",
+                    spec.max_horizon_days
+                )));
+            }
+            if !was_cron {
+                row.fire_count = 0;
+                row.max_fires = spec
+                    .new_max_fires
+                    .unwrap_or(default_cron_max)
+                    .clamp(1, default_cron_max);
+            } else if let Some(mf) = spec.new_max_fires {
+                let clamped = mf.clamp(1, default_cron_max);
+                if clamped <= row.fire_count {
+                    return Err(MemoryError::PolicyViolation(format!(
+                        "max_fires ({clamped}) must exceed already-completed fire_count ({})",
+                        row.fire_count
+                    )));
+                }
+                row.max_fires = clamped;
+            }
+            row.schedule_kind = "cron".to_string();
+            row.cron_expr = Some(expr.clone());
+            row.tz_spec = eff_tz;
+            row.run_at = first_run;
+            row.expires_at = Some(exp_ms);
+        } else {
+            // Schedule kind & expression unchanged; handle timezone and/or max_fires updates cleanly.
+            let tz_changed = spec.new_tz_spec.is_some();
+            row.tz_spec = eff_tz;
+            if tz_changed
+                && row.schedule_kind == "cron"
+                && let Some(ref expr) = row.cron_expr
+            {
+                let recomputed = crate::skills::cron::validate_cron_and_first_run(
+                    expr,
+                    &row.tz_spec,
+                    spec.now_ts,
+                    spec.min_cron_interval_secs,
+                )
+                .map_err(MemoryError::PolicyViolation)?;
+                if row.expires_at.is_some_and(|exp| recomputed > exp) {
+                    return Err(MemoryError::PolicyViolation(
+                        "next cron occurrence in updated timezone exceeds reminder expiration"
+                            .to_string(),
+                    ));
+                }
+                row.run_at = recomputed;
+            }
+            if let Some(mf) = spec.new_max_fires {
+                if row.schedule_kind != "cron" {
+                    if mf > 1 {
+                        return Err(MemoryError::PolicyViolation(
+                            "max_fires > 1 is only valid for recurring cron reminders".to_string(),
+                        ));
+                    }
+                    row.max_fires = 1;
+                } else {
+                    let clamped = mf.clamp(1, default_cron_max);
+                    if clamped <= row.fire_count {
+                        return Err(MemoryError::PolicyViolation(format!(
+                            "max_fires ({clamped}) must exceed already-completed fire_count ({})",
+                            row.fire_count
+                        )));
+                    }
+                    row.max_fires = clamped;
+                }
+            }
+        }
+
+        if let Some(ref g) = spec.new_goal {
+            row.goal = g.clone();
+        }
+        let sources_json =
+            serde_json::to_string(&merged_sources).unwrap_or_else(|_| "[]".to_string());
+        let keep_trigger = if prior_trigger_id.trim().is_empty() {
+            spec.trigger_event_id.as_str()
+        } else {
+            prior_trigger_id.as_str()
+        };
+        tx.execute(
+            "UPDATE worker_tasks
+             SET trigger_event_id = ?1, source_event_ids_json = ?2, goal = ?3,
+                 schedule_kind = ?4, cron_expr = ?5, tz_spec = ?6,
+                 run_at = ?7, fire_count = ?8, max_fires = ?9, expires_at = ?10
+             WHERE task_id = ?11 AND scope = ?12 AND status = 'SCHEDULED'",
+            params![
+                keep_trigger,
+                sources_json,
+                row.goal,
+                row.schedule_kind,
+                row.cron_expr,
+                row.tz_spec,
+                row.run_at,
+                i64::from(row.fire_count),
+                i64::from(row.max_fires),
+                row.expires_at,
+                row.task_id,
+                scope_key,
+            ],
+        )?;
+        tx.commit()?;
+        Ok(row)
+    }
+
+    /// CAS advancement for claimed (`status = 'RUNNING'`) reminders after delivery or staleness skip.
+    /// Strict `WHERE task_id = ?1 AND status = 'RUNNING'` guarantees concurrent `Recall` or
+    /// `cancel_reminder` (`status = 'CANCELLED'`) is NEVER overwritten or resurrected!
+    pub fn advance_or_finish_reminder_cas(
+        &self,
+        task_id: &str,
+        next_run_at: Option<i64>,
+        increment_fire_count: bool,
+        delivered_ok: bool,
+        folded_result: Option<&str>,
+        now_ts: i64,
+    ) -> Result<bool, MemoryError> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let rows = if let Some(next_ms) = next_run_at {
+            if delivered_ok {
+                let fire_inc = if increment_fire_count { 1_i64 } else { 0_i64 };
+                let last_fired = if increment_fire_count {
+                    Some(now_ts)
+                } else {
+                    None
+                };
+                conn.execute(
+                    "UPDATE worker_tasks
+                     SET status = 'SCHEDULED',
+                         run_at = ?1,
+                         fire_count = fire_count + ?2,
+                         last_fired_at = COALESCE(?3, last_fired_at),
+                         consecutive_failures = 0,
+                         folded_result = COALESCE(?4, folded_result)
+                     WHERE task_id = ?5 AND status = 'RUNNING'",
+                    params![next_ms, fire_inc, last_fired, folded_result, task_id],
+                )?
+            } else {
+                // Transient delivery error on a recurring cron: backoff to next slot, fail permanently after 5 consecutive errors.
+                conn.execute(
+                    "UPDATE worker_tasks
+                     SET status = CASE WHEN consecutive_failures + 1 >= 5 THEN 'FAILED' ELSE 'SCHEDULED' END,
+                         run_at = CASE WHEN consecutive_failures + 1 >= 5 THEN run_at ELSE ?1 END,
+                         consecutive_failures = consecutive_failures + 1,
+                         finished_at = CASE WHEN consecutive_failures + 1 >= 5 THEN ?2 ELSE finished_at END,
+                         folded_result = COALESCE(?3, folded_result)
+                     WHERE task_id = ?4 AND status = 'RUNNING'",
+                    params![next_ms, now_ts, folded_result, task_id],
+                )?
+            }
+        } else {
+            let final_status = if delivered_ok { "FOLDED" } else { "FAILED" };
+            let fire_inc = if delivered_ok && increment_fire_count {
+                1_i64
+            } else {
+                0_i64
+            };
+            conn.execute(
+                "UPDATE worker_tasks
+                 SET status = ?1,
+                     fire_count = fire_count + ?2,
+                     last_fired_at = CASE WHEN ?2 > 0 THEN ?3 ELSE last_fired_at END,
+                     folded_result = ?4,
+                     finished_at = ?3
+                 WHERE task_id = ?5 AND status = 'RUNNING'",
+                params![final_status, fire_inc, now_ts, folded_result, task_id],
+            )?
+        };
+        Ok(rows > 0)
+    }
+
+    /// Returns `true` if `actor_id` has previously been seen in `scope` (either via `events` or `actor_aliases`).
+    pub fn actor_exists_in_scope(
+        &self,
+        scope: &ActiveScope,
+        actor_id: &str,
+    ) -> Result<bool, MemoryError> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let scope_key = scope.to_key();
+        let exists: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM events WHERE scope = ?1 AND actor_id = ?2 LIMIT 1)
+                 OR EXISTS(SELECT 1 FROM actor_aliases WHERE scope = ?1 AND actor_id = ?2 LIMIT 1)",
+            params![scope_key, actor_id],
+            |r| r.get(0),
+        )?;
+        Ok(exists)
+    }
+
+    /// Resolves the best known display name for `actor_id` within `scope` (latest `actor_aliases` or `events.actor_name`).
+    pub fn resolve_actor_display_name(
+        &self,
+        scope: &ActiveScope,
+        actor_id: &str,
+    ) -> Result<Option<String>, MemoryError> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let scope_key = scope.to_key();
+        let alias: Option<String> = conn
+            .query_row(
+                "SELECT alias FROM actor_aliases
+                 WHERE scope = ?1 AND actor_id = ?2
+                 ORDER BY last_seen_at DESC LIMIT 1",
+                params![scope_key, actor_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if alias.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+            return Ok(alias);
+        }
+        let ev_name: Option<String> = conn
+            .query_row(
+                "SELECT actor_name FROM events
+                 WHERE scope = ?1 AND actor_id = ?2 AND actor_name IS NOT NULL AND actor_name != ''
+                 ORDER BY seq DESC LIMIT 1",
+                params![scope_key, actor_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(ev_name)
     }
 
     pub fn finish_worker_task(
@@ -4856,15 +5605,47 @@ impl ScopedMemoryStore {
         now_ts: i64,
         platform: Option<&str>,
     ) -> Result<Vec<DueReminder>, MemoryError> {
+        self.claim_due_reminders_for_platform_filtered(now_ts, platform, None)
+    }
+
+    /// Claims up to 10 due `SCHEDULED` reminders for `platform`, skipping (WITHOUT claiming) any
+    /// scope excluded by `live_allow_scopes` so shadow-excluded scopes never get stranded in `'RUNNING'`.
+    pub fn claim_due_reminders_for_platform_filtered(
+        &self,
+        now_ts: i64,
+        platform: Option<&str>,
+        live_allow_scopes: Option<&HashSet<String>>,
+    ) -> Result<Vec<DueReminder>, MemoryError> {
         let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let tx = conn.transaction()?;
-        let rows: Vec<(String, String, String, String, String, String)> = {
+        type RawDueRow = (
+            String,
+            String,
+            String,
+            String,
+            String,
+            String,
+            String,
+            String,
+            Option<String>,
+            String,
+            i64,
+            String,
+            i64,
+            i64,
+            Option<i64>,
+            i64,
+        );
+        let rows: Vec<RawDueRow> = {
             let mut stmt = tx.prepare(
-                "SELECT task_id, scope, channel_id, requester_id, effective_tier, goal FROM worker_tasks
+                "SELECT task_id, short_id, scope, channel_id, requester_id, effective_tier, goal,
+                        schedule_kind, cron_expr, tz_spec, COALESCE(run_at, 0),
+                        mention_targets_json, fire_count, max_fires, expires_at, consecutive_failures
+                 FROM worker_tasks
                  WHERE status = 'SCHEDULED' AND run_at IS NOT NULL AND run_at <= ?1
                    AND goal != '[REDACTED_BY_RECALL]'
                    AND (?2 IS NULL OR scope LIKE 'group/' || ?2 || '/%' OR scope LIKE 'private/' || ?2 || '/%')
-                 ORDER BY run_at ASC LIMIT 10",
+                 ORDER BY run_at ASC LIMIT 50",
             )?;
             stmt.query_map(params![now_ts, platform], |r| {
                 Ok((
@@ -4874,12 +5655,40 @@ impl ScopedMemoryStore {
                     r.get(3)?,
                     r.get(4)?,
                     r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
+                    r.get(8)?,
+                    r.get(9)?,
+                    r.get(10)?,
+                    r.get(11)?,
+                    r.get(12)?,
+                    r.get(13)?,
+                    r.get(14)?,
+                    r.get(15)?,
                 ))
             })?
             .collect::<Result<Vec<_>, _>>()?
         };
         let mut out = Vec::new();
-        for (task_id, scope_str, channel_id, requester_id, tier_str, goal) in rows {
+        for (
+            task_id,
+            raw_short,
+            scope_str,
+            channel_id,
+            requester_id,
+            tier_str,
+            goal,
+            schedule_kind,
+            cron_expr,
+            tz_spec,
+            run_at,
+            mentions_raw,
+            fire_count,
+            max_fires,
+            expires_at,
+            consecutive_failures,
+        ) in rows
+        {
             if out.len() >= 10 {
                 break;
             }
@@ -4889,24 +5698,38 @@ impl ScopedMemoryStore {
                 {
                     continue;
                 }
-                let effective_tier = match tier_str.as_str() {
-                    "OWNER" => crate::core::types::TrustTier::Owner,
-                    "TRUSTED" => crate::core::types::TrustTier::Trusted,
-                    "MEMBER" => crate::core::types::TrustTier::Member,
-                    "BOT" => crate::core::types::TrustTier::Bot,
-                    _ => crate::core::types::TrustTier::Unknown,
-                };
+                if live_allow_scopes.is_some_and(|allow| !allow.contains(&scope.to_key())) {
+                    continue;
+                }
+                let effective_tier = parse_trust_tier_db(&tier_str);
                 tx.execute(
                     "UPDATE worker_tasks SET status = 'RUNNING' WHERE task_id = ?1",
                     params![task_id],
                 )?;
+                let short_id = if raw_short.trim().is_empty() {
+                    crate::skills::cron::derive_reminder_short_id(&task_id)
+                } else {
+                    raw_short
+                };
+                let mention_targets: Vec<MentionTarget> =
+                    serde_json::from_str(&mentions_raw).unwrap_or_default();
                 out.push(DueReminder {
                     task_id,
+                    short_id,
                     scope,
                     channel_id,
                     requester_id,
                     effective_tier,
                     goal,
+                    schedule_kind,
+                    cron_expr,
+                    tz_spec,
+                    run_at,
+                    mention_targets,
+                    fire_count: fire_count.max(0) as u32,
+                    max_fires: max_fires.max(1) as u32,
+                    expires_at,
+                    consecutive_failures: consecutive_failures.max(0) as u32,
                 });
             } else {
                 tx.execute(
@@ -4920,22 +5743,80 @@ impl ScopedMemoryStore {
     }
 
     /// Startup crash recovery:
-    /// - Re-queues interrupted scheduled reminders (`status = 'RUNNING' AND run_at IS NOT NULL`) back to `'SCHEDULED'`
-    ///   so graceful/ungraceful restarts never lose claimed reminders.
+    /// - For interrupted recurring `cron` reminders (`status = 'RUNNING' AND schedule_kind = 'cron'`),
+    ///   recomputes `next_cron_after(now_ts)` and restores `'SCHEDULED'` (or folds if expired).
+    /// - Re-queues interrupted one-shot reminders (`status = 'RUNNING' AND run_at IS NOT NULL`) back to `'SCHEDULED'`.
     /// - Marks interrupted non-reminder slow tasks (`run_at IS NULL`) as `'FAILED'`.
     pub fn recover_stuck_worker_tasks(&self, now_ts: i64) -> Result<usize, MemoryError> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        let requeued = conn.execute(
+        struct StuckCronRow {
+            task_id: String,
+            cron_expr: Option<String>,
+            tz_spec: String,
+            expires_at: Option<i64>,
+            fire_count: i64,
+            max_fires: i64,
+        }
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = conn.transaction()?;
+        let stuck_crons: Vec<StuckCronRow> = {
+            let mut stmt = tx.prepare(
+                "SELECT task_id, cron_expr, tz_spec, expires_at, fire_count, max_fires
+                 FROM worker_tasks
+                 WHERE status = 'RUNNING' AND schedule_kind = 'cron'",
+            )?;
+            stmt.query_map([], |r| {
+                Ok(StuckCronRow {
+                    task_id: r.get(0)?,
+                    cron_expr: r.get(1)?,
+                    tz_spec: r.get(2)?,
+                    expires_at: r.get(3)?,
+                    fire_count: r.get(4)?,
+                    max_fires: r.get(5)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?
+        };
+        let mut cron_recovered = 0usize;
+        for StuckCronRow {
+            task_id: tid,
+            cron_expr: expr_opt,
+            tz_spec,
+            expires_at,
+            fire_count,
+            max_fires,
+        } in stuck_crons
+        {
+            let next_opt = expr_opt
+                .as_deref()
+                .and_then(|expr| crate::skills::cron::next_cron_after(expr, &tz_spec, now_ts).ok())
+                .filter(|&next_ms| {
+                    fire_count < max_fires && expires_at.is_none_or(|exp| next_ms <= exp)
+                });
+            if let Some(next_ms) = next_opt {
+                tx.execute(
+                    "UPDATE worker_tasks SET status = 'SCHEDULED', run_at = ?1 WHERE task_id = ?2",
+                    params![next_ms, tid],
+                )?;
+            } else {
+                tx.execute(
+                    "UPDATE worker_tasks SET status = 'FOLDED', finished_at = ?1 WHERE task_id = ?2",
+                    params![now_ts, tid],
+                )?;
+            }
+            cron_recovered += 1;
+        }
+        let requeued = tx.execute(
             "UPDATE worker_tasks SET status = 'SCHEDULED'
-             WHERE status = 'RUNNING' AND run_at IS NOT NULL",
+             WHERE status = 'RUNNING' AND schedule_kind != 'cron' AND run_at IS NOT NULL",
             [],
         )?;
-        let failed = conn.execute(
+        let failed = tx.execute(
             "UPDATE worker_tasks SET status = 'FAILED', finished_at = ?1
              WHERE status = 'RUNNING' AND run_at IS NULL",
             params![now_ts],
         )?;
-        Ok(requeued + failed)
+        tx.commit()?;
+        Ok(cron_recovered + requeued + failed)
     }
 
     /// Counts currently scheduled reminders in `scope` to enforce anti-spam caps.

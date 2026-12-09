@@ -666,6 +666,7 @@ impl AgentRuntime {
                         OutboundAction::Text { .. } => "text",
                         OutboundAction::Reaction { .. } => "reaction",
                         OutboundAction::Sticker { .. } => "sticker",
+                        OutboundAction::Poke { .. } => "poke",
                     };
                     if let Some(receipt) =
                         deliver_outbound(&adapter, action, retries, &child_cancel).await
@@ -1133,6 +1134,7 @@ async fn deliver_extra_text_bubbles(
             text: txt.clone(),
             reply_to_event_id: None,
             typing_delay_ms: None,
+            mentions: Vec::new(),
         };
         if let Some(receipt) = deliver_outbound(adapter, send_action, max_retries, cancel).await
             && let Err(e) = engine
@@ -1327,14 +1329,55 @@ async fn dispatch_due_reminders(
     let now = now_ms();
     let mem = Arc::clone(&engine.memory);
     let platform = adapter.platform().to_string();
+    let allow_owned = live_allow_scopes.cloned();
     let due = tokio::task::spawn_blocking(move || {
-        mem.claim_due_reminders_for_platform(now, Some(&platform))
+        mem.claim_due_reminders_for_platform_filtered(now, Some(&platform), allow_owned.as_ref())
     })
     .await??;
     for rem in due {
-        if live_allow_scopes.is_some_and(|allow| !allow.contains(&rem.scope.to_key())) {
+        let limits = engine.effective_content_limits(&rem.scope);
+        let next_cron_after_now = |base_ms: i64, next_fire_count: u32| -> Option<i64> {
+            if rem.schedule_kind != "cron" || next_fire_count >= rem.max_fires {
+                return None;
+            }
+            let expr = rem.cron_expr.as_deref()?;
+            let next_ms = crate::skills::cron::next_cron_after(expr, &rem.tz_spec, base_ms).ok()?;
+            if rem.expires_at.is_some_and(|exp| next_ms > exp) {
+                return None;
+            }
+            Some(next_ms)
+        };
+
+        // Downtime staleness guard: if a recurring cron reminder missed its slot by more than
+        // `reminder_max_staleness_secs`, skip catch-up spam and advance to the next future slot.
+        let staleness_ms =
+            i64::try_from(limits.reminder_max_staleness_secs.saturating_mul(1_000))
+                .unwrap_or(1_800_000);
+        if rem.schedule_kind == "cron" && now.saturating_sub(rem.run_at) > staleness_ms {
+            tracing::warn!(
+                task_id = %rem.task_id,
+                short_id = %rem.short_id,
+                missed_by_secs = now.saturating_sub(rem.run_at) / 1_000,
+                "skipping stale overdue cron reminder firing and advancing to next future slot"
+            );
+            let next_opt = next_cron_after_now(now, rem.fire_count);
+            let mem_skip = Arc::clone(&engine.memory);
+            let tid = rem.task_id.clone();
+            let ts = now_ms();
+            let _ = tokio::task::spawn_blocking(move || {
+                mem_skip.advance_or_finish_reminder_cas(
+                    &tid,
+                    next_opt,
+                    false,
+                    true,
+                    Some("[SKIPPED_STALE]"),
+                    ts,
+                )
+            })
+            .await;
             continue;
         }
+
         let channel_id = if !rem.channel_id.is_empty() {
             rem.channel_id.clone()
         } else {
@@ -1359,11 +1402,27 @@ async fn dispatch_due_reminders(
             let tid = rem.task_id.clone();
             let ts = now_ms();
             let _ = tokio::task::spawn_blocking(move || {
-                mem_fail.finish_worker_task(&tid, "FAILED", Some("[BLOCKED_BY_AUDIT]"), ts)
+                mem_fail.advance_or_finish_reminder_cas(
+                    &tid,
+                    None,
+                    false,
+                    false,
+                    Some("[BLOCKED_BY_AUDIT]"),
+                    ts,
+                )
             })
             .await;
             continue;
         };
+
+        let platform = rem.scope.platform();
+        let validated_mentions: Vec<crate::core::types::MentionTarget> = rem
+            .mention_targets
+            .iter()
+            .filter(|m| crate::skills::cron::is_valid_mention_actor_id(platform, &m.actor_id))
+            .take(limits.outbound_max_mentions)
+            .cloned()
+            .collect();
 
         let action = OutboundAction::Text {
             scope: rem.scope.clone(),
@@ -1371,29 +1430,42 @@ async fn dispatch_due_reminders(
             text: safe_text.clone(),
             reply_to_event_id: None,
             typing_delay_ms: None,
+            mentions: validated_mentions,
         };
         let sent_res = deliver_outbound(adapter, action, max_retries, cancel).await;
 
         let mem_done = Arc::clone(&engine.memory);
-        let status = if sent_res.is_some() {
-            "FOLDED"
-        } else {
-            "FAILED"
-        };
+        let delivered_ok = sent_res.is_some();
         let sent_id = sent_res.and_then(|r| r.message_id);
         let ts = now_ms();
+        let next_opt = if delivered_ok {
+            let base = rem.run_at.max(ts);
+            next_cron_after_now(base, rem.fire_count.saturating_add(1))
+        } else {
+            next_cron_after_now(ts, rem.fire_count)
+        };
         let tid = rem.task_id.clone();
         let sc = rem.scope.clone();
         let ch = channel_id.clone();
         let tier = rem.effective_tier;
         let txt = safe_text.clone();
         tokio::task::spawn_blocking(move || -> Result<(), crate::memory::store::MemoryError> {
-            if status == "FOLDED" {
+            // Execute CAS FIRST (`WHERE status = 'RUNNING'`): if `tombstone_recall` or
+            // `cancel_reminder` fired concurrently during `deliver_outbound`, `cas_ok` is `false`
+            // and we MUST NOT re-insert recalled reminder text into Zone 3 / FTS5!
+            let cas_ok = mem_done.advance_or_finish_reminder_cas(
+                &tid,
+                next_opt,
+                delivered_ok,
+                delivered_ok,
+                Some(&txt),
+                ts,
+            )?;
+            if delivered_ok && cas_ok {
                 // Persist with capped requester tier (NEVER 'OWNER') + real platform message_id
                 let _ =
                     mem_done.append_reminder_reply(&sc, &ch, tier, sent_id.as_deref(), &txt, ts)?;
             }
-            mem_done.finish_worker_task(&tid, status, Some(&txt), ts)?;
             Ok(())
         })
         .await??;
@@ -2389,6 +2461,7 @@ mod tests {
             text: "在".into(),
             reply_to_event_id: Some("ev-q1".into()),
             typing_delay_ms: None,
+            mentions: Vec::new(),
         };
         apply_dynamic_quote_policy(&engine, &scheduler, &mut quiet_action).await;
         match quiet_action {
@@ -2414,6 +2487,7 @@ mod tests {
             text: "在".into(),
             reply_to_event_id: Some("ev-q1".into()),
             typing_delay_ms: None,
+            mentions: Vec::new(),
         };
         apply_dynamic_quote_policy(&engine, &scheduler, &mut buffered_action).await;
         match buffered_action {
@@ -2443,6 +2517,7 @@ mod tests {
             text: "在".into(),
             reply_to_event_id: Some("ev-q1".into()),
             typing_delay_ms: None,
+            mentions: Vec::new(),
         };
         apply_dynamic_quote_policy(&engine, &clean_sched, &mut interrupted_action).await;
         match interrupted_action {
@@ -2476,6 +2551,7 @@ mod tests {
             text: "吃面".into(),
             reply_to_event_id: Some("ev-q2".into()),
             typing_delay_ms: None,
+            mentions: Vec::new(),
         };
         apply_dynamic_quote_policy(&engine_off, &clean_sched, &mut off_action).await;
         match off_action {

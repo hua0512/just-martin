@@ -1,6 +1,8 @@
 //! Scoped knowledge packs, Lorebook frontmatter & sticky matching, and actor alias anti-spoofing.
 
-use crate::core::types::{ActiveScope, WikiChunkHit, WikiFilename};
+use crate::core::types::{
+    ActiveScope, GroupAnnouncement, GroupRosterMember, WikiChunkHit, WikiFilename,
+};
 use crate::memory::store::{
     MemoryError, ScopedMemoryStore, format_wiki_embed_text, sha256_hex,
     split_markdown_chunks_for_file,
@@ -1440,5 +1442,143 @@ impl ScopedMemoryStore {
         }
         tx.commit()?;
         Ok(written)
+    }
+
+    /// Cold-start roster sync (RFC-0004 Pillar 1): records sanitized group member nicknames and cards
+    /// into `actor_aliases` with baseline `last_seen_at = 1` (never overriding active speaker timestamps
+    /// and NEVER mutating or overwriting `people.md` or `<!-- pin -->` cards).
+    pub fn sync_cold_start_roster_aliases(
+        &self,
+        scope: &ActiveScope,
+        members: &[GroupRosterMember],
+    ) -> Result<usize, MemoryError> {
+        if !scope.is_group() || members.is_empty() {
+            return Ok(0);
+        }
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = conn.transaction()?;
+        let scope_key = scope.to_key();
+        let mut inserted = 0usize;
+        for m in members {
+            let aid = m.actor_id.trim();
+            if aid.is_empty() {
+                continue;
+            }
+            let candidates = [m.card.as_deref(), Some(m.nickname.as_str())];
+            for raw in candidates.into_iter().flatten() {
+                let Some(alias) = sanitize_actor_alias(raw, aid) else {
+                    continue;
+                };
+                let norm = normalize_alias(&alias);
+                if norm.is_empty() {
+                    continue;
+                }
+                // `INSERT OR IGNORE` preserves existing active `last_seen_at`!
+                let changed = tx.execute(
+                    "INSERT OR IGNORE INTO actor_aliases
+                       (scope, actor_id, alias, alias_norm, last_seen_at)
+                     VALUES (?1, ?2, ?3, ?4, 1)",
+                    params![scope_key, aid, alias, norm],
+                )?;
+                if changed > 0 {
+                    tx.execute(
+                        "DELETE FROM actor_aliases
+                         WHERE scope = ?1 AND actor_id = ?2
+                           AND alias_norm NOT IN (
+                             SELECT alias_norm FROM actor_aliases
+                             WHERE scope = ?1 AND actor_id = ?2
+                             ORDER BY last_seen_at DESC
+                             LIMIT ?3
+                           )",
+                        params![scope_key, aid, MAX_ALIASES_PER_ACTOR],
+                    )?;
+                    inserted += changed;
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(inserted)
+    }
+
+    /// Writes sanitized group announcements into read-only scope knowledge
+    /// (`data/knowledge/groups/<platform>/<id>/group_announcements.md`) with trigger-gated Lorebook
+    /// frontmatter (`always: false`) so announcements cause 0 Zone 2 token bloat and are recalled on demand.
+    /// Rejects any announcement containing persona-override directives.
+    pub fn write_group_announcements_knowledge(
+        &self,
+        scope: &ActiveScope,
+        announcements: &[GroupAnnouncement],
+    ) -> Result<(PathBuf, usize), MemoryError> {
+        let ActiveScope::Group { platform, id } = scope else {
+            return Err(MemoryError::PolicyViolation(
+                "group announcements sync is only valid for group scopes".to_string(),
+            ));
+        };
+        let mut clean_items: Vec<String> = Vec::new();
+        for ann in announcements.iter().take(12) {
+            let cleaned: String = ann
+                .text
+                .chars()
+                .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
+                .collect();
+            let trimmed = cleaned.trim();
+            if trimmed.is_empty() || crate::persona::is_persona_override_directive(trimmed) {
+                continue;
+            }
+            let clipped: String = trimmed.chars().take(600).collect();
+            let clean_id: String = ann
+                .id
+                .chars()
+                .filter(|c| !c.is_control() && *c != '#' && *c != '\r' && *c != '\n')
+                .take(48)
+                .collect();
+            let safe_id = if clean_id.trim().is_empty() {
+                "notice"
+            } else {
+                clean_id.trim()
+            };
+            let header = match ann.publish_ts {
+                Some(ts) if ts > 0 => format!("## 公告 {safe_id} ({ts})"),
+                _ => format!("## 公告 {safe_id}"),
+            };
+            clean_items.push(format!("{header}\n{clipped}"));
+        }
+        fs::create_dir_all(self.knowledge_root())?;
+        let canon_root = fs::canonicalize(self.knowledge_root())?;
+        let dir = self.knowledge_root().join("groups").join(platform).join(id);
+        fs::create_dir_all(&dir)?;
+        let canon_dir = fs::canonicalize(&dir)?;
+        if !canon_dir.starts_with(&canon_root) || !canon_dir.is_dir() {
+            return Err(MemoryError::PolicyViolation(format!(
+                "group announcements directory escaped knowledge_root confinement: {}",
+                dir.display()
+            )));
+        }
+        let out_path = canon_dir.join("group_announcements.md");
+        let mut content = String::from(
+            "---\n\
+             always: false\n\
+             triggers:\n\
+               - 群公告\n\
+               - 群规\n\
+               - 置顶\n\
+               - 公告\n\
+               - notice\n\
+               - announcement\n\
+               - rule\n\
+             ---\n\n\
+             # 群公告（同步自平台，只读参考）\n\n",
+        );
+        if clean_items.is_empty() {
+            content.push_str("（当前暂无有效群公告）\n");
+        } else {
+            content.push_str(&clean_items.join("\n\n"));
+            content.push('\n');
+        }
+        let tmp_path = canon_dir.join(".group_announcements.md.tmp");
+        fs::write(&tmp_path, &content)?;
+        fs::rename(&tmp_path, &out_path)?;
+        self.sync_knowledge_for_scope(scope, &[])?;
+        Ok((out_path, clean_items.len()))
     }
 }

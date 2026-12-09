@@ -463,6 +463,36 @@ pub struct EventFrame {
     pub closed_at: i64,
 }
 
+/// Structured wire mention target resolved and validated by System 0 before adapter dispatch.
+/// Prevents platform-specific syntax (`[CQ:at,...]`, `<@id>`) from polluting Zone 3 transcripts
+/// and blocks `@everyone` / `@here` / `@all` mass-ping abuse at the wire boundary.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MentionTarget {
+    /// Immutable platform user ID (never `"all"`, `"everyone"`, `"here"`, or `"0"`).
+    pub actor_id: String,
+    /// Optional sanitized display name (used for Telegram UTF-16 `text_mention` spans and readable fallbacks).
+    #[serde(default)]
+    pub display_name: Option<String>,
+}
+
+/// Cold-start group member record returned by `AdapterSeam::fetch_group_roster`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupRosterMember {
+    pub actor_id: String,
+    pub nickname: String,
+    #[serde(default)]
+    pub card: Option<String>,
+}
+
+/// Cold-start group announcement/notice record returned by `AdapterSeam::fetch_group_announcements`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupAnnouncement {
+    pub id: String,
+    pub text: String,
+    #[serde(default)]
+    pub publish_ts: Option<i64>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum OutboundAction {
@@ -472,6 +502,8 @@ pub enum OutboundAction {
         text: String,
         reply_to_event_id: Option<String>,
         typing_delay_ms: Option<u64>,
+        #[serde(default)]
+        mentions: Vec<MentionTarget>,
     },
     Reaction {
         scope: ActiveScope,
@@ -498,6 +530,12 @@ pub enum OutboundAction {
         /// even when `reply_to_event_id` is `None` for natural paired follow-up stickers.
         topic_anchor_event_id: Option<String>,
         delay_before_ms: Option<u64>,
+    },
+    /// Platform-native reciprocal poke nudge (e.g. QQ NapCat `group_poke` / `friend_poke`).
+    Poke {
+        scope: ActiveScope,
+        channel_id: String,
+        target_actor_id: String,
     },
 }
 

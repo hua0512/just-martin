@@ -4,14 +4,16 @@
 use crate::config::ContentLimits;
 use crate::core::seams::{AdapterSeam, AsrInput, AsrSeam, SeamError, SendReceipt};
 use crate::core::types::{
-    ActiveScope, AttachmentKind, AttachmentRef, ForwardContext, InboundEvent, InboundEventKind,
-    OutboundAction, ReplyContext, TrustTier,
+    ActiveScope, AttachmentKind, AttachmentRef, ForwardContext, GroupAnnouncement,
+    GroupRosterMember, InboundEvent, InboundEventKind, MentionTarget, OutboundAction, ReplyContext,
+    TrustTier,
 };
 use crate::harness::firewall::{ScopeFirewall, compact_snippet};
 use crate::memory::store::ReplyLookup;
 use crate::persona::PersonaRegistry;
 use crate::runtime::RuntimeHandle;
 use crate::skills::asr::OpenAiAudioTranscribeAsr;
+use crate::skills::cron::is_valid_mention_actor_id;
 use crate::skills::web_read::{
     MAX_AUDIO_BYTES, MAX_AUDIO_DURATION_SECS, MAX_IMAGE_BYTES, SttConfig, encode_base64,
     sniff_image_mime,
@@ -676,12 +678,17 @@ impl AdapterSeam for TelegramAdapter {
                 channel_id,
                 text,
                 reply_to_event_id,
+                mentions,
                 ..
             } => {
+                let (rendered_text, entities) = build_telegram_text_and_entities(&text, &mentions);
                 let mut payload = serde_json::json!({
                     "chat_id": parse_tg_id(&channel_id),
-                    "text": text,
+                    "text": rendered_text,
                 });
+                if !entities.is_empty() {
+                    payload["entities"] = serde_json::Value::Array(entities);
+                }
                 if let Some(rid) = reply_to_event_id
                     .as_deref()
                     .and_then(|s| s.parse::<i64>().ok())
@@ -920,7 +927,127 @@ impl AdapterSeam for TelegramAdapter {
                     new_media_kind,
                 })
             }
+            OutboundAction::Poke { .. } => Ok(SendReceipt::default()),
         }
+    }
+
+    async fn fetch_group_roster(
+        &self,
+        channel_id: &str,
+    ) -> Result<Vec<GroupRosterMember>, SeamError> {
+        let resp = self
+            .client
+            .post(self.endpoint("getChatAdministrators"))
+            .json(&serde_json::json!({ "chat_id": parse_tg_id(channel_id) }))
+            .send()
+            .await
+            .map_err(|e| SeamError::Adapter(format!("Telegram getChatAdministrators failed: {e}")))?;
+        let status = resp.status();
+        let body: serde_json::Value = resp
+            .json()
+            .await
+            .map_err(|e| SeamError::Adapter(format!("Telegram getChatAdministrators parse failed: {e}")))?;
+        if !status.is_success() || body["ok"].as_bool() != Some(true) {
+            return Err(SeamError::Adapter(format!(
+                "Telegram getChatAdministrators error (HTTP {}): {}",
+                status.as_u16(),
+                body["description"].as_str().unwrap_or("unknown error")
+            )));
+        }
+        let Some(arr) = body["result"].as_array() else {
+            return Ok(Vec::new());
+        };
+        let mut out = Vec::with_capacity(arr.len());
+        for member in arr {
+            let user = &member["user"];
+            if user["is_bot"].as_bool() == Some(true) {
+                continue;
+            }
+            let Some(uid) = user["id"]
+                .as_i64()
+                .map(|i| i.to_string())
+                .or_else(|| user["id"].as_u64().map(|u| u.to_string()))
+            else {
+                continue;
+            };
+            let nickname = format_tg_user_name(user);
+            let card = member["custom_title"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or_else(|| {
+                    user["username"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|u| format!("@{u}"))
+                });
+            out.push(GroupRosterMember {
+                actor_id: uid,
+                nickname,
+                card,
+            });
+        }
+        Ok(out)
+    }
+
+    async fn fetch_group_announcements(
+        &self,
+        channel_id: &str,
+    ) -> Result<Vec<GroupAnnouncement>, SeamError> {
+        let resp = self
+            .client
+            .post(self.endpoint("getChat"))
+            .json(&serde_json::json!({ "chat_id": parse_tg_id(channel_id) }))
+            .send()
+            .await
+            .map_err(|e| SeamError::Adapter(format!("Telegram getChat failed: {e}")))?;
+        let status = resp.status();
+        let body: serde_json::Value = resp
+            .json()
+            .await
+            .map_err(|e| SeamError::Adapter(format!("Telegram getChat parse failed: {e}")))?;
+        if !status.is_success() || body["ok"].as_bool() != Some(true) {
+            return Err(SeamError::Adapter(format!(
+                "Telegram getChat error (HTTP {}): {}",
+                status.as_u16(),
+                body["description"].as_str().unwrap_or("unknown error")
+            )));
+        }
+        let res = &body["result"];
+        let mut out = Vec::new();
+        if let Some(desc) = res["description"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            out.push(GroupAnnouncement {
+                id: "chat_description".to_string(),
+                text: desc.to_string(),
+                publish_ts: None,
+            });
+        }
+        if let Some(pinned) = res.get("pinned_message").filter(|v| v.is_object()) {
+            let text = pinned["text"]
+                .as_str()
+                .or_else(|| pinned["caption"].as_str())
+                .map(str::trim)
+                .unwrap_or("");
+            if !text.is_empty() {
+                let id = pinned["message_id"]
+                    .as_i64()
+                    .map(|mid| format!("pinned_{mid}"))
+                    .unwrap_or_else(|| "pinned_message".to_string());
+                let publish_ts = pinned["date"].as_i64().map(|d| d.saturating_mul(1_000));
+                out.push(GroupAnnouncement {
+                    id,
+                    text: text.to_string(),
+                    publish_ts,
+                });
+            }
+        }
+        Ok(out)
     }
 
     async fn set_typing(&self, channel_id: &str, _duration: Duration) -> Result<(), SeamError> {
@@ -1516,6 +1643,66 @@ fn parse_telegram_origin_label(origin: &serde_json::Value) -> (String, String) {
             (label, "channel".to_string())
         }
         _ => ("未知来源".to_string(), "unknown".to_string()),
+    }
+}
+
+/// Builds Telegram `sendMessage` text + UTF-16 `text_mention` entities from validated
+/// `MentionTarget`s. Uses `str::encode_utf16().count()` so supplementary plane emojis (e.g. `🔥`)
+/// never misalign Telegram entity offsets.
+pub(crate) fn build_telegram_text_and_entities(
+    text: &str,
+    mentions: &[MentionTarget],
+) -> (String, Vec<serde_json::Value>) {
+    let mut entities: Vec<serde_json::Value> = Vec::new();
+    let mut seen_uids: Vec<i64> = Vec::new();
+    let mut prefix = String::new();
+    let mut utf16_offset: usize = 0;
+
+    for m in mentions {
+        let uid_str = m.actor_id.trim();
+        if !is_valid_mention_actor_id("telegram", uid_str) {
+            continue;
+        }
+        let Ok(uid) = uid_str.parse::<i64>() else {
+            continue;
+        };
+        if uid <= 0 || seen_uids.contains(&uid) {
+            continue;
+        }
+        seen_uids.push(uid);
+
+        let clean_name: String = m
+            .display_name
+            .as_deref()
+            .unwrap_or("")
+            .trim()
+            .trim_start_matches('@')
+            .chars()
+            .filter(|c| !c.is_control() && !c.is_whitespace())
+            .take(48)
+            .collect();
+        let label = if clean_name.is_empty() {
+            format!("@{uid}")
+        } else {
+            format!("@{clean_name}")
+        };
+        let label_utf16_len = label.encode_utf16().count();
+        entities.push(serde_json::json!({
+            "type": "text_mention",
+            "offset": utf16_offset,
+            "length": label_utf16_len,
+            "user": { "id": uid }
+        }));
+        prefix.push_str(&label);
+        prefix.push(' ');
+        // ASCII space is exactly 1 UTF-16 code unit.
+        utf16_offset += label_utf16_len + 1;
+    }
+
+    if entities.is_empty() {
+        (text.to_string(), Vec::new())
+    } else {
+        (format!("{prefix}{text}"), entities)
     }
 }
 
@@ -2138,5 +2325,109 @@ mod tests {
             "message": { "from": { "id": 777, "first_name": "老王" } }
         });
         assert!(extract_telegram_secondary_alias(&without_username).is_none());
+    }
+
+    #[test]
+    fn telegram_text_mention_entities_use_exact_utf16_offsets() {
+        let mentions = vec![
+            MentionTarget {
+                actor_id: "1001".into(),
+                // Includes a 4-byte supplementary emoji (2 UTF-16 code units!) + CJK chars.
+                display_name: Some("🔥小王".into()),
+            },
+            MentionTarget {
+                actor_id: "not-a-number".into(),
+                display_name: Some("Bad".into()),
+            },
+            MentionTarget {
+                actor_id: "1002".into(),
+                display_name: Some("@Alice".into()),
+            },
+        ];
+        let (text, entities) = build_telegram_text_and_entities("开会啦", &mentions);
+        assert_eq!(text, "@🔥小王 @Alice 开会啦");
+        assert_eq!(entities.len(), 2);
+        // `@` (1) + `🔥` (2 UTF-16 units) + `小` (1) + `王` (1) = 5 UTF-16 code units
+        assert_eq!(entities[0]["type"], "text_mention");
+        assert_eq!(entities[0]["offset"], 0);
+        assert_eq!(entities[0]["length"], 5);
+        assert_eq!(entities[0]["user"]["id"], 1001);
+        // Space (1) -> next entity starts at offset 6; `@Alice` = 6 UTF-16 code units
+        assert_eq!(entities[1]["offset"], 6);
+        assert_eq!(entities[1]["length"], 6);
+        assert_eq!(entities[1]["user"]["id"], 1002);
+    }
+
+    #[tokio::test]
+    async fn telegram_scope_sync_fetches_administrators_and_pinned_announcements() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let first_line = req.lines().next().unwrap_or("");
+                let body = if first_line.contains("getChatAdministrators") {
+                    serde_json::json!({
+                        "ok": true,
+                        "result": [
+                            {
+                                "status": "administrator",
+                                "custom_title": "群主老王",
+                                "user": { "id": 1001, "is_bot": false, "first_name": "老王", "username": "laowang" }
+                            },
+                            {
+                                "status": "administrator",
+                                "user": { "id": 9999, "is_bot": true, "first_name": "MartinBot" }
+                            }
+                        ]
+                    })
+                } else {
+                    serde_json::json!({
+                        "ok": true,
+                        "result": {
+                            "id": -1001234567890_i64,
+                            "description": "Rust 技术交流群",
+                            "pinned_message": {
+                                "message_id": 42,
+                                "date": 1_700_000_000,
+                                "text": "周五晚八点代码评审"
+                            }
+                        }
+                    })
+                }
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        let mut cfg = TelegramConfig::new("fake-token".into(), "MartinBot".into());
+        cfg.api_base = format!("http://{addr}");
+        let adapter = TelegramAdapter::new(cfg);
+
+        let roster = adapter.fetch_group_roster("-1001234567890").await.unwrap();
+        assert_eq!(roster.len(), 1);
+        assert_eq!(roster[0].actor_id, "1001");
+        assert_eq!(roster[0].card.as_deref(), Some("群主老王"));
+
+        let notices = adapter
+            .fetch_group_announcements("-1001234567890")
+            .await
+            .unwrap();
+        assert_eq!(notices.len(), 2);
+        assert_eq!(notices[0].id, "chat_description");
+        assert_eq!(notices[1].id, "pinned_42");
+        assert_eq!(notices[1].text, "周五晚八点代码评审");
+        srv.await.unwrap();
     }
 }

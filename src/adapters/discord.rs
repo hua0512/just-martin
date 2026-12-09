@@ -4,12 +4,13 @@
 use crate::config::ContentLimits;
 use crate::core::seams::{AdapterSeam, SeamError, SendReceipt};
 use crate::core::types::{
-    ActiveScope, AttachmentKind, AttachmentRef, BotIdentityStore, InboundEvent, InboundEventKind,
-    OutboundAction, ReplyContext, TrustTier,
+    ActiveScope, AttachmentKind, AttachmentRef, BotIdentityStore, GroupAnnouncement,
+    GroupRosterMember, InboundEvent, InboundEventKind, OutboundAction, ReplyContext, TrustTier,
 };
 use crate::harness::firewall::compact_snippet;
 use crate::persona::PersonaRegistry;
 use crate::runtime::RuntimeHandle;
+use crate::skills::cron::is_valid_mention_actor_id;
 use crate::skills::web_read::MAX_IMAGE_BYTES;
 use crate::stickers::hash::read_confined_sticker_bytes;
 use async_trait::async_trait;
@@ -462,10 +463,46 @@ impl AdapterSeam for DiscordAdapter {
                 channel_id,
                 text,
                 reply_to_event_id,
+                mentions,
                 ..
             } => {
                 let url = format!("{base}/channels/{channel_id}/messages");
-                let mut body = json!({ "content": text });
+                let mut valid_user_ids: Vec<String> = Vec::new();
+                for m in &mentions {
+                    let uid = m.actor_id.trim();
+                    if is_valid_mention_actor_id("discord", uid)
+                        && !valid_user_ids.iter().any(|existing| existing == uid)
+                    {
+                        valid_user_ids.push(uid.to_string());
+                    }
+                }
+                let mut prefix = String::new();
+                for uid in &valid_user_ids {
+                    let tag = format!("<@{uid}>");
+                    let bang_tag = format!("<@!{uid}>");
+                    if !text.contains(&tag) && !text.contains(&bang_tag) {
+                        prefix.push_str(&tag);
+                        prefix.push(' ');
+                    }
+                }
+                let content = if prefix.is_empty() {
+                    text
+                } else {
+                    format!("{prefix}{text}")
+                };
+                let has_reply = reply_to_event_id
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty());
+                let mut body = json!({
+                    "content": content,
+                    // System-0 wire seal: ALWAYS force `parse: []` so `@everyone`, `@here`, and
+                    // `<@&role_id>` can NEVER trigger mass-pings even if injected into body text.
+                    "allowed_mentions": {
+                        "parse": [],
+                        "users": valid_user_ids,
+                        "replied_user": has_reply,
+                    }
+                });
                 if let Some(rid) = reply_to_event_id
                     .as_deref()
                     .filter(|s| !s.trim().is_empty())
@@ -612,7 +649,178 @@ impl AdapterSeam for DiscordAdapter {
                     new_media_kind: None,
                 })
             }
+            OutboundAction::Poke { .. } => Ok(SendReceipt::default()),
         }
+    }
+
+    async fn fetch_group_roster(
+        &self,
+        channel_id: &str,
+    ) -> Result<Vec<GroupRosterMember>, SeamError> {
+        let base = self.cfg.api_base.trim_end_matches('/');
+        let auth_header = format!("Bot {}", self.cfg.bot_token);
+        let ch_resp = self
+            .client
+            .get(format!("{base}/channels/{channel_id}"))
+            .header("Authorization", &auth_header)
+            .send()
+            .await
+            .map_err(|e| SeamError::Adapter(format!("discord GET channel failed: {e}")))?;
+        let ch_status = ch_resp.status();
+        let ch_val: Value = ch_resp.json().await.unwrap_or_else(|_| json!({}));
+        if !ch_status.is_success() {
+            return Err(SeamError::Adapter(format!(
+                "discord HTTP {} fetching channel `{channel_id}`: {ch_val}",
+                ch_status.as_u16()
+            )));
+        }
+        let Some(guild_id) = ch_val["guild_id"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return Err(SeamError::Adapter(format!(
+                "discord channel `{channel_id}` has no guild_id"
+            )));
+        };
+
+        let members_resp = self
+            .client
+            .get(format!("{base}/guilds/{guild_id}/members?limit=1000"))
+            .header("Authorization", &auth_header)
+            .send()
+            .await
+            .map_err(|e| SeamError::Adapter(format!("discord GET guild members failed: {e}")))?;
+        let m_status = members_resp.status();
+        if m_status == reqwest::StatusCode::FORBIDDEN {
+            tracing::warn!(
+                guild_id,
+                channel_id,
+                "discord guild members endpoint returned 403 (GUILD_MEMBERS intent missing); returning empty roster gracefully"
+            );
+            return Ok(Vec::new());
+        }
+        let m_val: Value = members_resp.json().await.unwrap_or_else(|_| json!([]));
+        if !m_status.is_success() {
+            return Err(SeamError::Adapter(format!(
+                "discord HTTP {} fetching guild `{guild_id}` members: {m_val}",
+                m_status.as_u16()
+            )));
+        }
+        let Some(arr) = m_val.as_array() else {
+            return Ok(Vec::new());
+        };
+        let mut out = Vec::with_capacity(arr.len());
+        for item in arr {
+            let user = &item["user"];
+            if user["bot"].as_bool() == Some(true) {
+                continue;
+            }
+            let Some(uid) = user["id"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let nickname = user["global_name"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    user["username"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                })
+                .unwrap_or(uid)
+                .to_string();
+            let card = item["nick"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            out.push(GroupRosterMember {
+                actor_id: uid.to_string(),
+                nickname,
+                card,
+            });
+        }
+        Ok(out)
+    }
+
+    async fn fetch_group_announcements(
+        &self,
+        channel_id: &str,
+    ) -> Result<Vec<GroupAnnouncement>, SeamError> {
+        let base = self.cfg.api_base.trim_end_matches('/');
+        let auth_header = format!("Bot {}", self.cfg.bot_token);
+        let ch_resp = self
+            .client
+            .get(format!("{base}/channels/{channel_id}"))
+            .header("Authorization", &auth_header)
+            .send()
+            .await
+            .map_err(|e| SeamError::Adapter(format!("discord GET channel failed: {e}")))?;
+        let ch_status = ch_resp.status();
+        let ch_val: Value = ch_resp.json().await.unwrap_or_else(|_| json!({}));
+        if !ch_status.is_success() {
+            return Err(SeamError::Adapter(format!(
+                "discord HTTP {} fetching channel `{channel_id}`: {ch_val}",
+                ch_status.as_u16()
+            )));
+        }
+
+        let mut out = Vec::new();
+        if let Some(topic) = ch_val["topic"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            out.push(GroupAnnouncement {
+                id: "channel_topic".to_string(),
+                text: topic.to_string(),
+                publish_ts: None,
+            });
+        }
+
+        let pins_resp = self
+            .client
+            .get(format!("{base}/channels/{channel_id}/pins"))
+            .header("Authorization", &auth_header)
+            .send()
+            .await
+            .map_err(|e| SeamError::Adapter(format!("discord GET pins failed: {e}")))?;
+        let p_status = pins_resp.status();
+        let p_val: Value = pins_resp.json().await.unwrap_or_else(|_| json!([]));
+        if !p_status.is_success() {
+            return Err(SeamError::Adapter(format!(
+                "discord HTTP {} fetching channel `{channel_id}` pins: {p_val}",
+                p_status.as_u16()
+            )));
+        }
+        if let Some(arr) = p_val.as_array() {
+            for pin in arr.iter().take(12) {
+                let text = pin["content"].as_str().map(str::trim).unwrap_or("");
+                if text.is_empty() {
+                    continue;
+                }
+                let id = pin["id"]
+                    .as_str()
+                    .map(|s| format!("pin_{s}"))
+                    .unwrap_or_else(|| "pin".to_string());
+                let publish_ts = pin["timestamp"]
+                    .as_str()
+                    .and_then(|s| s.parse::<jiff::Timestamp>().ok())
+                    .map(|t| t.as_millisecond());
+                out.push(GroupAnnouncement {
+                    id,
+                    text: text.to_string(),
+                    publish_ts,
+                });
+            }
+        }
+        Ok(out)
     }
 
     async fn set_typing(&self, channel_id: &str, _duration: Duration) -> Result<(), SeamError> {
@@ -1252,7 +1460,9 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let captured = Arc::new(Mutex::new(Vec::<String>::new()));
+        let captured_bodies = Arc::new(Mutex::new(Vec::<String>::new()));
         let cap_srv = Arc::clone(&captured);
+        let cap_body_srv = Arc::clone(&captured_bodies);
 
         let srv = tokio::spawn(async move {
             for _ in 0..3 {
@@ -1261,7 +1471,9 @@ mod tests {
                 let n = sock.read(&mut buf).await.unwrap();
                 let req = String::from_utf8_lossy(&buf[..n]).to_string();
                 let first_line = req.lines().next().unwrap_or("").to_string();
+                let body_part = req.split("\r\n\r\n").nth(1).unwrap_or("").to_string();
                 cap_srv.lock().unwrap().push(first_line.clone());
+                cap_body_srv.lock().unwrap().push(body_part);
                 let resp = if first_line.starts_with("PUT ") {
                     "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n".to_string()
                 } else {
@@ -1296,14 +1508,24 @@ mod tests {
         let adapter = DiscordAdapter::new(cfg);
         let scope = ActiveScope::group("discord", "ch-1").unwrap();
 
-        // 1. Text send
+        // 1. Text send with structured MentionTarget + mass-ping sealing
         let r1 = adapter
             .send_with_receipt(OutboundAction::Text {
                 scope: scope.clone(),
                 channel_id: "ch-1".into(),
-                text: "hello discord".into(),
+                text: "@everyone hello discord".into(),
                 reply_to_event_id: Some("m-1".into()),
                 typing_delay_ms: None,
+                mentions: vec![
+                    crate::core::types::MentionTarget {
+                        actor_id: "123456789012345678".into(),
+                        display_name: Some("Alice".into()),
+                    },
+                    crate::core::types::MentionTarget {
+                        actor_id: "everyone".into(),
+                        display_name: None,
+                    },
+                ],
             })
             .await
             .unwrap();
@@ -1412,11 +1634,95 @@ mod tests {
         let reqs = captured.lock().unwrap();
         assert_eq!(reqs.len(), 3);
         assert!(reqs[0].starts_with("POST /api/v10/channels/ch-1/messages"));
+        let body0: Value = serde_json::from_str(&captured_bodies.lock().unwrap()[0]).unwrap();
+        assert_eq!(
+            body0["content"].as_str(),
+            Some("<@123456789012345678> @everyone hello discord")
+        );
+        assert_eq!(body0["allowed_mentions"]["parse"], json!([]));
+        assert_eq!(
+            body0["allowed_mentions"]["users"],
+            json!(["123456789012345678"])
+        );
+        assert_eq!(body0["allowed_mentions"]["replied_user"], json!(true));
         assert!(
             reqs[1]
                 .starts_with("PUT /api/v10/channels/ch-1/messages/m-1/reactions/%F0%9F%91%8D/@me")
         );
         assert!(reqs[2].starts_with("POST /api/v10/channels/ch-1/messages"));
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn discord_scope_sync_fetches_roster_pins_and_handles_403_gracefully() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let srv = tokio::spawn(async move {
+            for idx in 0..6 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let first_line = req.lines().next().unwrap_or("");
+                let (status, body) = if first_line.contains("/guilds/g-1/members") {
+                    if idx >= 4 {
+                        ("403 Forbidden", json!({"message": "Missing Access"}).to_string())
+                    } else {
+                        (
+                            "200 OK",
+                            json!([
+                                { "nick": "开发小王", "user": { "id": "111", "username": "wang", "global_name": "老王", "bot": false } },
+                                { "nick": null, "user": { "id": "999", "username": "bot", "bot": true } }
+                            ])
+                            .to_string(),
+                        )
+                    }
+                } else if first_line.contains("/channels/ch-1/pins") {
+                    (
+                        "200 OK",
+                        json!([
+                            { "id": "p-9", "content": "周末维护公告", "timestamp": "2026-01-01T12:00:00Z" }
+                        ])
+                        .to_string(),
+                    )
+                } else {
+                    (
+                        "200 OK",
+                        json!({ "id": "ch-1", "guild_id": "g-1", "topic": "Rust 频道规则" })
+                            .to_string(),
+                    )
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        let mut cfg = DiscordConfig::new("secret-bot-token".into());
+        cfg.api_base = format!("http://{addr}/api/v10");
+        let adapter = DiscordAdapter::new(cfg);
+
+        // 1. Roster fetch (2 calls: channel + guild members)
+        let roster = adapter.fetch_group_roster("ch-1").await.unwrap();
+        assert_eq!(roster.len(), 1);
+        assert_eq!(roster[0].actor_id, "111");
+        assert_eq!(roster[0].card.as_deref(), Some("开发小王"));
+
+        // 2. Announcements fetch (2 calls: channel topic + pins)
+        let notices = adapter.fetch_group_announcements("ch-1").await.unwrap();
+        assert_eq!(notices.len(), 2);
+        assert_eq!(notices[0].id, "channel_topic");
+        assert_eq!(notices[1].id, "pin_p-9");
+        assert_eq!(notices[1].publish_ts, Some(1_767_268_800_000));
+
+        // 3. 403 Missing GUILD_MEMBERS intent degrades gracefully to empty roster (2 calls)
+        let empty_403 = adapter.fetch_group_roster("ch-1").await.unwrap();
+        assert!(empty_403.is_empty());
+
+        srv.await.unwrap();
     }
 }

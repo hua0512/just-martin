@@ -27,6 +27,16 @@ pub const DEFAULT_MEDIA_CAPTION_ENABLED: bool = true;
 pub const DEFAULT_MEDIA_CAPTION_AMBIENT: bool = false;
 pub const DEFAULT_MEDIA_CAPTION_MAX_CHARS: usize = 60;
 pub const DEFAULT_ZONE3_STEP_CAP: usize = 60;
+pub const DEFAULT_REMINDER_MAX_PER_SCOPE: usize = 16;
+pub const DEFAULT_REMINDER_MAX_PER_ACTOR: usize = 3;
+pub const DEFAULT_REMINDER_MAX_CRON_PER_SCOPE: usize = 6;
+pub const DEFAULT_REMINDER_MAX_CRON_PER_ACTOR: usize = 2;
+pub const DEFAULT_REMINDER_MIN_CRON_INTERVAL_SECS: u64 = 900;
+pub const DEFAULT_REMINDER_MAX_CRON_FIRES: u32 = 90;
+pub const DEFAULT_REMINDER_MAX_HORIZON_DAYS: u32 = 180;
+pub const DEFAULT_REMINDER_MAX_STALENESS_SECS: u64 = 1_800;
+pub const DEFAULT_OUTBOUND_MAX_MENTIONS: usize = 2;
+pub const DEFAULT_POKE_COOLDOWN_SECS: u64 = 60;
 
 pub const HARD_CAP_FORWARD_MAX_DEPTH: usize = 6;
 pub const HARD_CAP_FORWARD_MAX_ITEMS: usize = 200;
@@ -45,6 +55,17 @@ pub const HARD_CAP_SLOW_BUDGET_MAX_PER_ACTOR: usize = 50;
 pub const HARD_CAP_TIME_GAP_DIVIDER_SECS: u64 = 86_400;
 pub const HARD_CAP_MEDIA_CAPTION_MAX_CHARS: usize = 200;
 pub const HARD_CAP_ZONE3_STEP_CAP: usize = 240;
+pub const HARD_CAP_REMINDER_MAX_PER_SCOPE: usize = 100;
+pub const HARD_CAP_REMINDER_MAX_PER_ACTOR: usize = 20;
+pub const HARD_CAP_REMINDER_MAX_CRON_PER_SCOPE: usize = 50;
+pub const HARD_CAP_REMINDER_MAX_CRON_PER_ACTOR: usize = 10;
+pub const HARD_MIN_REMINDER_CRON_INTERVAL_SECS: u64 = 300;
+pub const HARD_CAP_REMINDER_MIN_CRON_INTERVAL_SECS: u64 = 86_400;
+pub const HARD_CAP_REMINDER_MAX_CRON_FIRES: u32 = 365;
+pub const HARD_CAP_REMINDER_MAX_HORIZON_DAYS: u32 = 365;
+pub const HARD_CAP_REMINDER_MAX_STALENESS_SECS: u64 = 86_400;
+pub const HARD_CAP_OUTBOUND_MAX_MENTIONS: usize = 5;
+pub const HARD_CAP_POKE_COOLDOWN_SECS: u64 = 3_600;
 
 fn default_forward_max_depth() -> usize {
     DEFAULT_FORWARD_MAX_DEPTH
@@ -114,6 +135,65 @@ fn default_media_caption_max_chars() -> usize {
 }
 fn default_zone3_step_cap() -> usize {
     DEFAULT_ZONE3_STEP_CAP
+}
+fn default_reminder_max_per_scope() -> usize {
+    DEFAULT_REMINDER_MAX_PER_SCOPE
+}
+fn default_reminder_max_per_actor() -> usize {
+    DEFAULT_REMINDER_MAX_PER_ACTOR
+}
+fn default_reminder_max_cron_per_scope() -> usize {
+    DEFAULT_REMINDER_MAX_CRON_PER_SCOPE
+}
+fn default_reminder_max_cron_per_actor() -> usize {
+    DEFAULT_REMINDER_MAX_CRON_PER_ACTOR
+}
+fn default_reminder_min_cron_interval_secs() -> u64 {
+    DEFAULT_REMINDER_MIN_CRON_INTERVAL_SECS
+}
+fn default_reminder_max_cron_fires() -> u32 {
+    DEFAULT_REMINDER_MAX_CRON_FIRES
+}
+fn default_reminder_max_horizon_days() -> u32 {
+    DEFAULT_REMINDER_MAX_HORIZON_DAYS
+}
+fn default_reminder_max_staleness_secs() -> u64 {
+    DEFAULT_REMINDER_MAX_STALENESS_SECS
+}
+fn default_outbound_max_mentions() -> usize {
+    DEFAULT_OUTBOUND_MAX_MENTIONS
+}
+fn default_poke_cooldown_secs() -> u64 {
+    DEFAULT_POKE_COOLDOWN_SECS
+}
+
+/// How System 0 / Stage 1 handles inbound platform `Poke` nudges directed at the bot.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PokeReplyMode {
+    Off,
+    #[default]
+    ReciprocalOnly,
+    ReciprocalOrVoice,
+}
+
+impl PokeReplyMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::ReciprocalOnly => "reciprocal_only",
+            Self::ReciprocalOrVoice => "reciprocal_or_voice",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "off" | "none" | "disabled" => Some(Self::Off),
+            "reciprocal_only" | "reciprocal" | "poke" => Some(Self::ReciprocalOnly),
+            "reciprocal_or_voice" | "voice" | "both" => Some(Self::ReciprocalOrVoice),
+            _ => None,
+        }
+    }
 }
 
 /// Rendering format for Zone 3 conversation transcript history:
@@ -237,6 +317,40 @@ pub struct ContentLimits {
     /// Rendering format for Zone 3 transcript messages (`"compact"` default | `"xml"` legacy per-message XML).
     #[serde(default)]
     pub zone3_format: Zone3Format,
+    /// Max active scheduled reminders (once + cron) per scope (`0..=100`, default `16`).
+    #[serde(default = "default_reminder_max_per_scope")]
+    pub reminder_max_per_scope: usize,
+    /// Max active scheduled reminders (once + cron) per actor per scope (`0..=20`, default `3`).
+    #[serde(default = "default_reminder_max_per_actor")]
+    pub reminder_max_per_actor: usize,
+    /// Max active recurring cron reminders per scope (`0..=50`, default `6`).
+    #[serde(default = "default_reminder_max_cron_per_scope")]
+    pub reminder_max_cron_per_scope: usize,
+    /// Max active recurring cron reminders per actor per scope (`0..=10`, default `2`).
+    #[serde(default = "default_reminder_max_cron_per_actor")]
+    pub reminder_max_cron_per_actor: usize,
+    /// Minimum allowed interval between consecutive cron firings (`300..=86400`, default `900`s = 15m).
+    #[serde(default = "default_reminder_min_cron_interval_secs")]
+    pub reminder_min_cron_interval_secs: u64,
+    /// Max total firings for a single recurring cron reminder (`1..=365`, default `90`).
+    #[serde(default = "default_reminder_max_cron_fires")]
+    pub reminder_max_cron_fires: u32,
+    /// Max days into the future a reminder or cron expiry may extend (`1..=365`, default `180`).
+    #[serde(default = "default_reminder_max_horizon_days")]
+    pub reminder_max_horizon_days: u32,
+    /// Downtime staleness threshold (`60..=86400`, default `1800`s = 30m): overdue cron reminders older
+    /// than this skip catch-up spam and advance to the next future slot.
+    #[serde(default = "default_reminder_max_staleness_secs")]
+    pub reminder_max_staleness_secs: u64,
+    /// Max structured wire `@` mentions allowed per outbound message (`0..=5`, default `2`).
+    #[serde(default = "default_outbound_max_mentions")]
+    pub outbound_max_mentions: usize,
+    /// Reciprocal behavior for inbound `Poke` nudges (`off` | `reciprocal_only` | `reciprocal_or_voice`).
+    #[serde(default)]
+    pub poke_reply_mode: PokeReplyMode,
+    /// Per-actor cooldown in seconds between reciprocal pokes (`5..=3600`, default `60`).
+    #[serde(default = "default_poke_cooldown_secs")]
+    pub poke_cooldown_secs: u64,
 }
 
 impl Default for ContentLimits {
@@ -267,6 +381,17 @@ impl Default for ContentLimits {
             media_caption_max_chars: DEFAULT_MEDIA_CAPTION_MAX_CHARS,
             zone3_step_cap: DEFAULT_ZONE3_STEP_CAP,
             zone3_format: Zone3Format::Compact,
+            reminder_max_per_scope: DEFAULT_REMINDER_MAX_PER_SCOPE,
+            reminder_max_per_actor: DEFAULT_REMINDER_MAX_PER_ACTOR,
+            reminder_max_cron_per_scope: DEFAULT_REMINDER_MAX_CRON_PER_SCOPE,
+            reminder_max_cron_per_actor: DEFAULT_REMINDER_MAX_CRON_PER_ACTOR,
+            reminder_min_cron_interval_secs: DEFAULT_REMINDER_MIN_CRON_INTERVAL_SECS,
+            reminder_max_cron_fires: DEFAULT_REMINDER_MAX_CRON_FIRES,
+            reminder_max_horizon_days: DEFAULT_REMINDER_MAX_HORIZON_DAYS,
+            reminder_max_staleness_secs: DEFAULT_REMINDER_MAX_STALENESS_SECS,
+            outbound_max_mentions: DEFAULT_OUTBOUND_MAX_MENTIONS,
+            poke_reply_mode: PokeReplyMode::ReciprocalOnly,
+            poke_cooldown_secs: DEFAULT_POKE_COOLDOWN_SECS,
         }
     }
 }
@@ -326,6 +451,28 @@ pub struct ContentLimitsOverride {
     pub zone3_step_cap: Option<usize>,
     #[serde(default)]
     pub zone3_format: Option<Zone3Format>,
+    #[serde(default)]
+    pub reminder_max_per_scope: Option<usize>,
+    #[serde(default)]
+    pub reminder_max_per_actor: Option<usize>,
+    #[serde(default)]
+    pub reminder_max_cron_per_scope: Option<usize>,
+    #[serde(default)]
+    pub reminder_max_cron_per_actor: Option<usize>,
+    #[serde(default)]
+    pub reminder_min_cron_interval_secs: Option<u64>,
+    #[serde(default)]
+    pub reminder_max_cron_fires: Option<u32>,
+    #[serde(default)]
+    pub reminder_max_horizon_days: Option<u32>,
+    #[serde(default)]
+    pub reminder_max_staleness_secs: Option<u64>,
+    #[serde(default)]
+    pub outbound_max_mentions: Option<usize>,
+    #[serde(default)]
+    pub poke_reply_mode: Option<PokeReplyMode>,
+    #[serde(default)]
+    pub poke_cooldown_secs: Option<u64>,
 }
 
 impl ContentLimitsOverride {
@@ -406,6 +553,39 @@ impl ContentLimitsOverride {
         if child.zone3_format.is_some() {
             self.zone3_format = child.zone3_format;
         }
+        if child.reminder_max_per_scope.is_some() {
+            self.reminder_max_per_scope = child.reminder_max_per_scope;
+        }
+        if child.reminder_max_per_actor.is_some() {
+            self.reminder_max_per_actor = child.reminder_max_per_actor;
+        }
+        if child.reminder_max_cron_per_scope.is_some() {
+            self.reminder_max_cron_per_scope = child.reminder_max_cron_per_scope;
+        }
+        if child.reminder_max_cron_per_actor.is_some() {
+            self.reminder_max_cron_per_actor = child.reminder_max_cron_per_actor;
+        }
+        if child.reminder_min_cron_interval_secs.is_some() {
+            self.reminder_min_cron_interval_secs = child.reminder_min_cron_interval_secs;
+        }
+        if child.reminder_max_cron_fires.is_some() {
+            self.reminder_max_cron_fires = child.reminder_max_cron_fires;
+        }
+        if child.reminder_max_horizon_days.is_some() {
+            self.reminder_max_horizon_days = child.reminder_max_horizon_days;
+        }
+        if child.reminder_max_staleness_secs.is_some() {
+            self.reminder_max_staleness_secs = child.reminder_max_staleness_secs;
+        }
+        if child.outbound_max_mentions.is_some() {
+            self.outbound_max_mentions = child.outbound_max_mentions;
+        }
+        if child.poke_reply_mode.is_some() {
+            self.poke_reply_mode = child.poke_reply_mode;
+        }
+        if child.poke_cooldown_secs.is_some() {
+            self.poke_cooldown_secs = child.poke_cooldown_secs;
+        }
     }
 }
 
@@ -470,6 +650,38 @@ impl ContentLimits {
                 .clamp(20, HARD_CAP_MEDIA_CAPTION_MAX_CHARS),
             zone3_step_cap: self.zone3_step_cap.clamp(12, HARD_CAP_ZONE3_STEP_CAP),
             zone3_format: self.zone3_format,
+            reminder_max_per_scope: self
+                .reminder_max_per_scope
+                .min(HARD_CAP_REMINDER_MAX_PER_SCOPE),
+            reminder_max_per_actor: self
+                .reminder_max_per_actor
+                .min(HARD_CAP_REMINDER_MAX_PER_ACTOR),
+            reminder_max_cron_per_scope: self
+                .reminder_max_cron_per_scope
+                .min(HARD_CAP_REMINDER_MAX_CRON_PER_SCOPE),
+            reminder_max_cron_per_actor: self
+                .reminder_max_cron_per_actor
+                .min(HARD_CAP_REMINDER_MAX_CRON_PER_ACTOR),
+            reminder_min_cron_interval_secs: self.reminder_min_cron_interval_secs.clamp(
+                HARD_MIN_REMINDER_CRON_INTERVAL_SECS,
+                HARD_CAP_REMINDER_MIN_CRON_INTERVAL_SECS,
+            ),
+            reminder_max_cron_fires: self
+                .reminder_max_cron_fires
+                .clamp(1, HARD_CAP_REMINDER_MAX_CRON_FIRES),
+            reminder_max_horizon_days: self
+                .reminder_max_horizon_days
+                .clamp(1, HARD_CAP_REMINDER_MAX_HORIZON_DAYS),
+            reminder_max_staleness_secs: self
+                .reminder_max_staleness_secs
+                .clamp(60, HARD_CAP_REMINDER_MAX_STALENESS_SECS),
+            outbound_max_mentions: self
+                .outbound_max_mentions
+                .min(HARD_CAP_OUTBOUND_MAX_MENTIONS),
+            poke_reply_mode: self.poke_reply_mode,
+            poke_cooldown_secs: self
+                .poke_cooldown_secs
+                .clamp(5, HARD_CAP_POKE_COOLDOWN_SECS),
         }
     }
 
@@ -550,6 +762,39 @@ impl ContentLimits {
         if let Some(v) = ov.zone3_format {
             next.zone3_format = v;
         }
+        if let Some(v) = ov.reminder_max_per_scope {
+            next.reminder_max_per_scope = v;
+        }
+        if let Some(v) = ov.reminder_max_per_actor {
+            next.reminder_max_per_actor = v;
+        }
+        if let Some(v) = ov.reminder_max_cron_per_scope {
+            next.reminder_max_cron_per_scope = v;
+        }
+        if let Some(v) = ov.reminder_max_cron_per_actor {
+            next.reminder_max_cron_per_actor = v;
+        }
+        if let Some(v) = ov.reminder_min_cron_interval_secs {
+            next.reminder_min_cron_interval_secs = v;
+        }
+        if let Some(v) = ov.reminder_max_cron_fires {
+            next.reminder_max_cron_fires = v;
+        }
+        if let Some(v) = ov.reminder_max_horizon_days {
+            next.reminder_max_horizon_days = v;
+        }
+        if let Some(v) = ov.reminder_max_staleness_secs {
+            next.reminder_max_staleness_secs = v;
+        }
+        if let Some(v) = ov.outbound_max_mentions {
+            next.outbound_max_mentions = v;
+        }
+        if let Some(v) = ov.poke_reply_mode {
+            next.poke_reply_mode = v;
+        }
+        if let Some(v) = ov.poke_cooldown_secs {
+            next.poke_cooldown_secs = v;
+        }
         next.sanitized()
     }
 
@@ -625,6 +870,21 @@ impl ContentLimits {
             zone3_format: get_env("JUST_MARTIN_ZONE3_FORMAT")
                 .as_deref()
                 .and_then(Zone3Format::parse),
+            reminder_max_per_scope: parse_usize("JUST_MARTIN_REMINDER_MAX_PER_SCOPE"),
+            reminder_max_per_actor: parse_usize("JUST_MARTIN_REMINDER_MAX_PER_ACTOR"),
+            reminder_max_cron_per_scope: parse_usize("JUST_MARTIN_REMINDER_MAX_CRON_PER_SCOPE"),
+            reminder_max_cron_per_actor: parse_usize("JUST_MARTIN_REMINDER_MAX_CRON_PER_ACTOR"),
+            reminder_min_cron_interval_secs: parse_u64(
+                "JUST_MARTIN_REMINDER_MIN_CRON_INTERVAL_SECS",
+            ),
+            reminder_max_cron_fires: parse_u32("JUST_MARTIN_REMINDER_MAX_CRON_FIRES"),
+            reminder_max_horizon_days: parse_u32("JUST_MARTIN_REMINDER_MAX_HORIZON_DAYS"),
+            reminder_max_staleness_secs: parse_u64("JUST_MARTIN_REMINDER_MAX_STALENESS_SECS"),
+            outbound_max_mentions: parse_usize("JUST_MARTIN_OUTBOUND_MAX_MENTIONS"),
+            poke_reply_mode: get_env("JUST_MARTIN_POKE_REPLY_MODE")
+                .as_deref()
+                .and_then(PokeReplyMode::parse),
+            poke_cooldown_secs: parse_u64("JUST_MARTIN_POKE_COOLDOWN_SECS"),
         };
         self.apply_override(&ov)
     }
@@ -1482,6 +1742,12 @@ mod tests {
             "JUST_MARTIN_MEDIA_CAPTION_MAX_CHARS" => Some("999".to_string()),
             "JUST_MARTIN_ZONE3_STEP_CAP" => Some("500".to_string()),
             "JUST_MARTIN_ZONE3_FORMAT" => Some("xml".to_string()),
+            "JUST_MARTIN_REMINDER_MAX_PER_SCOPE" => Some("999".to_string()),
+            "JUST_MARTIN_REMINDER_MAX_PER_ACTOR" => Some("99".to_string()),
+            "JUST_MARTIN_REMINDER_MIN_CRON_INTERVAL_SECS" => Some("10".to_string()),
+            "JUST_MARTIN_OUTBOUND_MAX_MENTIONS" => Some("50".to_string()),
+            "JUST_MARTIN_POKE_REPLY_MODE" => Some("reciprocal_or_voice".to_string()),
+            "JUST_MARTIN_POKE_COOLDOWN_SECS" => Some("1".to_string()),
             _ => None,
         });
         assert_eq!(overridden.vision_max_images, HARD_CAP_VISION_MAX_IMAGES);
@@ -1498,6 +1764,27 @@ mod tests {
         );
         assert_eq!(overridden.zone3_step_cap, HARD_CAP_ZONE3_STEP_CAP);
         assert_eq!(overridden.zone3_format, Zone3Format::Xml);
+        assert_eq!(
+            overridden.reminder_max_per_scope,
+            HARD_CAP_REMINDER_MAX_PER_SCOPE
+        );
+        assert_eq!(
+            overridden.reminder_max_per_actor,
+            HARD_CAP_REMINDER_MAX_PER_ACTOR
+        );
+        assert_eq!(
+            overridden.reminder_min_cron_interval_secs,
+            HARD_MIN_REMINDER_CRON_INTERVAL_SECS
+        );
+        assert_eq!(
+            overridden.outbound_max_mentions,
+            HARD_CAP_OUTBOUND_MAX_MENTIONS
+        );
+        assert_eq!(
+            overridden.poke_reply_mode,
+            PokeReplyMode::ReciprocalOrVoice
+        );
+        assert_eq!(overridden.poke_cooldown_secs, 5);
 
         // When decisionMaxImages exceeds visionMaxImages, effective_decision_max_images clamps to visionMaxImages
         let scope_ov = ContentLimitsOverride {
@@ -1507,6 +1794,8 @@ mod tests {
             media_caption_max_chars: Some(10),
             zone3_step_cap: Some(4),
             zone3_format: Some(Zone3Format::Compact),
+            outbound_max_mentions: Some(0),
+            poke_reply_mode: Some(PokeReplyMode::Off),
             ..Default::default()
         };
         let applied = overridden.apply_override(&scope_ov);
@@ -1517,5 +1806,7 @@ mod tests {
         assert_eq!(applied.media_caption_max_chars, 20);
         assert_eq!(applied.zone3_step_cap, 12);
         assert_eq!(applied.zone3_format, Zone3Format::Compact);
+        assert_eq!(applied.outbound_max_mentions, 0);
+        assert_eq!(applied.poke_reply_mode, PokeReplyMode::Off);
     }
 }

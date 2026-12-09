@@ -1,18 +1,23 @@
 //! System-0-sandboxed skills & `ToolExecutor` for Slow-Brain multi-step `run_tool_loop`.
 
 pub mod asr;
+pub mod cron;
 pub mod mcp;
 pub mod search;
 pub mod web_read;
 
+use crate::config::ContentLimits;
 use crate::core::seams::{
     EmbeddingPurpose, EmbeddingSeam, SearchDepth, SearchInput, SearchSeam, SearchTimeRange,
     SearchTopic, ToolCallContext, ToolExecutor, ToolSpec,
 };
-use crate::core::types::{ActiveScope, MemoryScope, TaskComplexity, TrustTier, WikiFilename};
+use crate::core::types::{
+    ActiveScope, MemoryScope, MentionTarget, TaskComplexity, TrustTier, WikiFilename,
+};
 use crate::harness::firewall::{ScopeFirewall, escape_xml_text};
 use crate::memory::store::{
-    CasExpectation, DenseQueryVector, RecallFilter, RecallQuery, ScopedMemoryStore,
+    CasExpectation, DenseQueryVector, RecallFilter, RecallQuery, ReminderScheduleSpec,
+    ReminderUpdateSpec, ScopedMemoryStore,
 };
 use crate::skills::mcp::McpGateway;
 use crate::skills::search::TavilySearchProvider;
@@ -25,12 +30,9 @@ use tokio_util::sync::CancellationToken;
 
 const MAX_WEB_DOC_PLAIN_CHARS: usize = 3_600;
 const MAX_RECALL_LINE_CHARS: usize = 360;
-const MAX_SCHEDULED_REMINDERS_PER_SCOPE: usize = 16;
-const MAX_SCHEDULED_REMINDERS_PER_ACTOR: usize = 3;
 const MAX_REMINDERS_PER_TASK_RUN: usize = 1;
 const MAX_MUTATING_MCP_CALLS_PER_TASK: usize = 2;
 const MIN_REMINDER_DELAY_SECS: i64 = 10;
-const MAX_REMINDER_DELAY_SECS: i64 = 30 * 24 * 3_600;
 
 #[derive(Debug, Clone)]
 pub struct SkillDescriptor {
@@ -179,17 +181,32 @@ pub fn apply_owner_self_status_update(
     Ok(next_body)
 }
 
-/// Checks whether a user goal explicitly asks to schedule a timed reminder.
+/// Checks whether a user goal explicitly asks to schedule, list, modify, or cancel a timed/recurring reminder.
 pub fn goal_has_reminder_intent(goal: &str) -> bool {
     let lower = goal.to_ascii_lowercase();
     goal.contains("提醒")
         || goal.contains("闹钟")
+        || goal.contains("闹铃")
         || goal.contains("分钟后")
         || goal.contains("小时后")
         || goal.contains("叫我")
+        || goal.contains("喊我")
+        || goal.contains("叫醒")
+        || goal.contains("每天")
+        || goal.contains("每周")
+        || goal.contains("每月")
+        || goal.contains("工作日")
+        || goal.contains("定时")
+        || goal.contains("周期")
+        || lower.contains("rem-")
         || lower.contains("remind")
         || lower.contains("alarm")
         || lower.contains("timer")
+        || lower.contains("cron")
+        || lower.contains("every day")
+        || lower.contains("every week")
+        || lower.contains("schedule")
+        || lower.contains("wake me")
 }
 
 fn truncate_plain_chars(s: &str, max_chars: usize) -> (String, bool) {
@@ -319,12 +336,33 @@ impl SandboxedToolExecutor {
         complexity: TaskComplexity,
         mounted_knowledge_packs: Vec<String>,
     ) -> Arc<dyn ToolExecutor> {
+        self.scoped_for_task_ctx_full(
+            allow_reminder_for_member,
+            active_scope,
+            complexity,
+            mounted_knowledge_packs,
+            ContentLimits::default(),
+            "UTC+00:00".to_string(),
+        )
+    }
+
+    pub fn scoped_for_task_ctx_full(
+        self: &Arc<Self>,
+        allow_reminder_for_member: bool,
+        active_scope: ActiveScope,
+        complexity: TaskComplexity,
+        mounted_knowledge_packs: Vec<String>,
+        limits: ContentLimits,
+        tz_spec: String,
+    ) -> Arc<dyn ToolExecutor> {
         Arc::new(TaskScopedToolExecutor {
             inner: Arc::clone(self),
             allow_reminder_for_member,
             active_scope,
             complexity,
             mounted_knowledge_packs,
+            limits,
+            tz_spec,
             reminders_used: AtomicUsize::new(0),
             mutating_mcp_calls: AtomicUsize::new(0),
             committed_side_effects: AtomicBool::new(false),
@@ -436,17 +474,63 @@ impl SandboxedToolExecutor {
         if include_reminder {
             specs.push(ToolSpec {
                 name: "schedule_reminder".to_string(),
-                description: "Schedule a one-shot reminder to be sent back to this exact chat scope after delay_seconds.".to_string(),
+                description: "Schedule a one-shot (`delay_seconds`) OR recurring 5-field cron (`cron_expr`, e.g. \"0 20 * * 5\" for Fridays at 20:00 local time) reminder in this exact chat scope. Provide exactly ONE of `delay_seconds` or `cron_expr`.".to_string(),
                 parameters_schema: serde_json::json!({
                     "type": "object",
                     "properties": {
-                        "delay_seconds": { "type": "integer", "minimum": 10, "maximum": 2592000 },
-                        "message": { "type": "string", "description": "Concise reminder text" }
+                        "message": { "type": "string", "description": "Concise reminder text (<=240 chars)" },
+                        "delay_seconds": { "type": "integer", "minimum": 10, "description": "One-shot delay in seconds from now (mutually exclusive with cron_expr)" },
+                        "cron_expr": { "type": "string", "description": "Recurring 5-field cron expression `min hour dom month dow` in scope local timezone (mutually exclusive with delay_seconds)" },
+                        "timezone": { "type": "string", "description": "Optional IANA timezone (e.g. \"Asia/Shanghai\", \"America/New_York\") or \"UTC+08:00\"; defaults to this scope's timezone" },
+                        "max_fires": { "type": "integer", "minimum": 1, "maximum": 365, "description": "Optional max total firings for recurring cron reminder" },
+                        "expires_in_days": { "type": "integer", "minimum": 1, "maximum": 365, "description": "Optional days until recurring reminder expires" },
+                        "mention_actor_ids": {
+                            "type": "array",
+                            "items": { "type": "string" },
+                            "description": "Optional platform actor IDs to wire-mention when firing (Member may only mention self; Trusted+ may mention up to 2 group members)"
+                        }
                     },
-                    "required": ["delay_seconds", "message"]
+                    "required": ["message"]
                 }),
             });
         }
+        // Always expose self-management reminder tools (`list`/`cancel`/`update`) to `>= Member`:
+        // ownership (`requester_id == owner_id`) and per-turn mutation caps are enforced in SQLite/System 0.
+        specs.push(ToolSpec {
+            name: "list_reminders".to_string(),
+            description: "List active scheduled one-shot and recurring cron reminders in this exact chat scope with their short IDs and local next fire times.".to_string(),
+            parameters_schema: serde_json::json!({
+                "type": "object",
+                "properties": {}
+            }),
+        });
+        specs.push(ToolSpec {
+            name: "cancel_reminder".to_string(),
+            description: "Cancel an active scheduled reminder in this chat scope by its `reminder_id` (short_id like `rem-7f3a9c` or full task_id). Members may cancel only their own reminders.".to_string(),
+            parameters_schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "reminder_id": { "type": "string", "description": "Short ID (e.g. rem-7f3a9c) or full task_id from list_reminders" }
+                },
+                "required": ["reminder_id"]
+            }),
+        });
+        specs.push(ToolSpec {
+            name: "update_reminder".to_string(),
+            description: "Update an active scheduled reminder's message, delay_seconds, cron_expr, timezone, or max_fires by its `reminder_id`. Members may update only their own reminders.".to_string(),
+            parameters_schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "reminder_id": { "type": "string", "description": "Short ID (e.g. rem-7f3a9c) or full task_id" },
+                    "message": { "type": "string", "description": "Optional updated reminder text" },
+                    "delay_seconds": { "type": "integer", "minimum": 10, "description": "Optional new one-shot delay in seconds (switches to one-shot)" },
+                    "cron_expr": { "type": "string", "description": "Optional new 5-field cron expression (switches to/updates recurring cron)" },
+                    "timezone": { "type": "string", "description": "Optional updated IANA or UTC offset timezone" },
+                    "max_fires": { "type": "integer", "minimum": 1, "maximum": 365 }
+                },
+                "required": ["reminder_id"]
+            }),
+        });
         if self.search.is_some() {
             specs.push(ToolSpec {
                 name: "web_search".to_string(),
@@ -482,8 +566,16 @@ impl SandboxedToolExecutor {
         ctx: &ToolCallContext,
         cancel: CancellationToken,
     ) -> Result<String, String> {
-        self.execute_inner_with_packs(tool_name, arguments, ctx, &[], cancel)
-            .await
+        self.execute_inner_with_opts(
+            tool_name,
+            arguments,
+            ctx,
+            &[],
+            &ContentLimits::default(),
+            "UTC+00:00",
+            cancel,
+        )
+        .await
     }
 
     async fn execute_inner_with_packs(
@@ -492,6 +584,29 @@ impl SandboxedToolExecutor {
         arguments: serde_json::Value,
         ctx: &ToolCallContext,
         mounted_knowledge_packs: &[String],
+        cancel: CancellationToken,
+    ) -> Result<String, String> {
+        self.execute_inner_with_opts(
+            tool_name,
+            arguments,
+            ctx,
+            mounted_knowledge_packs,
+            &ContentLimits::default(),
+            "UTC+00:00",
+            cancel,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_inner_with_opts(
+        &self,
+        tool_name: &str,
+        arguments: serde_json::Value,
+        ctx: &ToolCallContext,
+        mounted_knowledge_packs: &[String],
+        limits: &ContentLimits,
+        default_tz_spec: &str,
         cancel: CancellationToken,
     ) -> Result<String, String> {
         if ctx.effective_tier < TrustTier::Member {
@@ -659,14 +774,6 @@ impl SandboxedToolExecutor {
                 }
             }
             "schedule_reminder" => {
-                let delay = arguments["delay_seconds"]
-                    .as_i64()
-                    .ok_or_else(|| "missing integer parameter `delay_seconds`".to_string())?;
-                if !(MIN_REMINDER_DELAY_SECS..=MAX_REMINDER_DELAY_SECS).contains(&delay) {
-                    return Err(format!(
-                        "delay_seconds must be within {MIN_REMINDER_DELAY_SECS}..={MAX_REMINDER_DELAY_SECS}"
-                    ));
-                }
                 let msg = arguments["message"]
                     .as_str()
                     .map(str::trim)
@@ -675,9 +782,128 @@ impl SandboxedToolExecutor {
                     .chars()
                     .take(240)
                     .collect::<String>();
+                let delay_opt = arguments["delay_seconds"].as_i64();
+                let cron_opt = arguments["cron_expr"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                if delay_opt.is_some() && cron_opt.is_some() {
+                    return Err(
+                        "provide either `delay_seconds` (one-shot) OR `cron_expr` (recurring), not both"
+                            .to_string(),
+                    );
+                }
+                if delay_opt.is_none() && cron_opt.is_none() {
+                    return Err(
+                        "missing scheduling parameter: provide either `delay_seconds` or `cron_expr`"
+                            .to_string(),
+                    );
+                }
+                let tz_spec = match arguments["timezone"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    Some(raw_tz) => {
+                        cron::resolve_timezone(raw_tz)?;
+                        raw_tz.to_string()
+                    }
+                    None => default_tz_spec.to_string(),
+                };
                 let now = now_ms();
-                let run_at = now.saturating_add(delay.saturating_mul(1_000));
+                let max_horizon_secs =
+                    i64::from(limits.reminder_max_horizon_days) * 86_400;
+                let (schedule_kind, run_at, max_fires, expires_at) = if let Some(delay) = delay_opt
+                {
+                    if !(MIN_REMINDER_DELAY_SECS..=max_horizon_secs).contains(&delay) {
+                        return Err(format!(
+                            "delay_seconds must be within {MIN_REMINDER_DELAY_SECS}..={max_horizon_secs}"
+                        ));
+                    }
+                    (
+                        "once".to_string(),
+                        now.saturating_add(delay.saturating_mul(1_000)),
+                        1_u32,
+                        None,
+                    )
+                } else {
+                    let expr = cron_opt.as_deref().unwrap();
+                    let first_run = cron::validate_cron_and_first_run(
+                        expr,
+                        &tz_spec,
+                        now,
+                        limits.reminder_min_cron_interval_secs,
+                    )?;
+                    let max_fires = arguments["max_fires"]
+                        .as_u64()
+                        .map(|v| (v as u32).clamp(1, limits.reminder_max_cron_fires))
+                        .unwrap_or(limits.reminder_max_cron_fires);
+                    let exp_days = arguments["expires_in_days"]
+                        .as_u64()
+                        .map(|v| (v as u32).clamp(1, limits.reminder_max_horizon_days))
+                        .unwrap_or(limits.reminder_max_horizon_days);
+                    let exp_ms = now.saturating_add(i64::from(exp_days) * 86_400_000);
+                    if first_run > exp_ms {
+                        return Err(format!(
+                            "first cron occurrence exceeds maximum horizon ({exp_days} days)"
+                        ));
+                    }
+                    ("cron".to_string(), first_run, max_fires, Some(exp_ms))
+                };
+
+                // Resolve & authorize wire `@` mention targets:
+                // - In group chats, default to mentioning the requester so due reminders ping them cleanly.
+                // - `Member` may only mention self; `Trusted+` may mention up to `outbound_max_mentions`
+                //   validated actors known to belong to this scope.
+                let requested_mentions: Option<Vec<String>> = arguments["mention_actor_ids"]
+                    .as_array()
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()))
+                            .map(str::to_string)
+                            .collect()
+                    });
+                let platform = ctx.active_scope.platform().to_string();
+                let raw_mention_ids: Vec<String> = match requested_mentions {
+                    Some(ids) => ids,
+                    None if ctx.active_scope.is_group()
+                        && limits.outbound_max_mentions > 0
+                        && cron::is_valid_mention_actor_id(&platform, &ctx.requester_id) =>
+                    {
+                        vec![ctx.requester_id.clone()]
+                    }
+                    None => Vec::new(),
+                };
+                if raw_mention_ids.len() > limits.outbound_max_mentions {
+                    return Err(format!(
+                        "too many mention_actor_ids (max {})",
+                        limits.outbound_max_mentions
+                    ));
+                }
+                let mut validated_ids = Vec::new();
+                for raw_aid in raw_mention_ids {
+                    // Normalize optional leading `@` copied from transcript headers while still
+                    // rejecting `@all`, `@everyone`, `@here`, `@0`, and non-numeric IDs.
+                    let aid = raw_aid.trim().trim_start_matches('@').trim().to_string();
+                    if !cron::is_valid_mention_actor_id(&platform, &aid) {
+                        return Err(format!(
+                            "invalid or forbidden mention target `{raw_aid}` (mass-ping/@all blocked)"
+                        ));
+                    }
+                    if aid != ctx.requester_id && ctx.effective_tier < TrustTier::Trusted {
+                        return Err(
+                            "permission denied: regular members may only mention themselves in reminders"
+                                .to_string(),
+                        );
+                    }
+                    if !validated_ids.iter().any(|x| x == &aid) {
+                        validated_ids.push(aid);
+                    }
+                }
+
                 let task_id = format!("rem-{}", uuid::Uuid::new_v4());
+                let short_id = cron::derive_reminder_short_id(&task_id);
                 let mem = Arc::clone(&self.memory);
                 let scope = ctx.active_scope.clone();
                 let channel_id = ctx.channel_id.clone();
@@ -687,26 +913,218 @@ impl SandboxedToolExecutor {
                 let tier = ctx.effective_tier;
                 let msg_c = msg.clone();
                 let tid_c = task_id.clone();
-                tokio::task::spawn_blocking(move || {
-                    mem.schedule_reminder_atomic_with_sources(
-                        &tid_c,
-                        &scope,
-                        &channel_id,
-                        &trig,
-                        &sources,
-                        &req_id,
-                        tier,
-                        &msg_c,
+                let sid_c = short_id.clone();
+                let sk_c = schedule_kind.clone();
+                let cron_c = cron_opt.clone();
+                let tz_c = tz_spec.clone();
+                let max_per_scope = limits.reminder_max_per_scope;
+                let max_per_actor = limits.reminder_max_per_actor;
+                let max_cron_per_scope = limits.reminder_max_cron_per_scope;
+                let max_cron_per_actor = limits.reminder_max_cron_per_actor;
+                tokio::task::spawn_blocking(move || -> Result<(), String> {
+                    let mut mention_targets = Vec::new();
+                    for aid in validated_ids {
+                        if aid != req_id {
+                            let exists = mem
+                                .actor_exists_in_scope(&scope, &aid)
+                                .map_err(|e| e.to_string())?;
+                            if !exists {
+                                return Err(format!(
+                                    "mention target `{aid}` is not a known member of this chat"
+                                ));
+                            }
+                        }
+                        let display_name = mem
+                            .resolve_actor_display_name(&scope, &aid)
+                            .unwrap_or(None);
+                        mention_targets.push(MentionTarget {
+                            actor_id: aid,
+                            display_name,
+                        });
+                    }
+                    mem.schedule_reminder_v3_atomic(&ReminderScheduleSpec {
+                        task_id: tid_c,
+                        short_id: sid_c,
+                        scope,
+                        channel_id,
+                        trigger_event_id: trig,
+                        source_event_ids: sources,
+                        requester_id: req_id,
+                        effective_tier: tier,
+                        goal: msg_c,
+                        schedule_kind: sk_c,
+                        cron_expr: cron_c,
+                        tz_spec: tz_c,
                         run_at,
-                        now,
-                        MAX_SCHEDULED_REMINDERS_PER_SCOPE,
-                        MAX_SCHEDULED_REMINDERS_PER_ACTOR,
-                    )
+                        max_fires,
+                        expires_at,
+                        mention_targets,
+                        created_at: now,
+                        max_per_scope,
+                        max_per_actor,
+                        max_cron_per_scope,
+                        max_cron_per_actor,
+                    })
                     .map_err(|e| e.to_string())
                 })
                 .await
                 .map_err(|e| format!("join error: {e}"))??;
-                Ok(format!("Scheduled reminder `{task_id}` in {delay}s: {msg}"))
+                let next_local = cron::format_local_datetime(run_at, &tz_spec);
+                if let Some(expr) = cron_opt {
+                    Ok(format!(
+                        "Scheduled recurring reminder `{short_id}` (`{task_id}`, cron `{expr}`, max_fires={max_fires}, next={next_local}): {msg}"
+                    ))
+                } else {
+                    Ok(format!(
+                        "Scheduled reminder `{short_id}` (`{task_id}`, next={next_local}): {msg}"
+                    ))
+                }
+            }
+            "list_reminders" => {
+                let mem = Arc::clone(&self.memory);
+                let scope = ctx.active_scope.clone();
+                let req_id = ctx.requester_id.clone();
+                let rows = tokio::task::spawn_blocking(move || {
+                    mem.list_scheduled_reminders(&scope)
+                        .map_err(|e| e.to_string())
+                })
+                .await
+                .map_err(|e| format!("join error: {e}"))??;
+                if rows.is_empty() {
+                    return Ok("当前会话暂无生效中的定时提醒。".to_string());
+                }
+                let lines: Vec<String> = rows
+                    .iter()
+                    .map(|r| {
+                        let owner_tag = if r.requester_id == req_id {
+                            "[本人创建]".to_string()
+                        } else {
+                            format!("[创建者:@{}]", r.requester_id)
+                        };
+                        let sched = if r.schedule_kind == "cron" {
+                            format!(
+                                "cron `{}` ({}/{})",
+                                r.cron_expr.as_deref().unwrap_or("?"),
+                                r.fire_count,
+                                r.max_fires
+                            )
+                        } else {
+                            "一次性".to_string()
+                        };
+                        let next_str = cron::format_local_datetime(r.run_at, &r.tz_spec);
+                        format!(
+                            "- `{}` {} {} | 下次: {} | 内容: {}",
+                            r.short_id,
+                            owner_tag,
+                            sched,
+                            next_str,
+                            escape_xml_text(&r.goal)
+                        )
+                    })
+                    .collect();
+                Ok(lines.join("\n"))
+            }
+            "cancel_reminder" => {
+                let rem_id = arguments["reminder_id"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| "missing non-empty parameter `reminder_id`".to_string())?
+                    .to_string();
+                let mem = Arc::clone(&self.memory);
+                let scope = ctx.active_scope.clone();
+                let req_id = ctx.requester_id.clone();
+                let tier = ctx.effective_tier;
+                let now = now_ms();
+                let (tid, sid, goal) = tokio::task::spawn_blocking(move || {
+                    mem.cancel_reminder_authorized(&scope, &rem_id, &req_id, tier, now)
+                        .map_err(|e| e.to_string())
+                })
+                .await
+                .map_err(|e| format!("join error: {e}"))??;
+                Ok(format!("Cancelled reminder `{sid}` (`{tid}`): {goal}"))
+            }
+            "update_reminder" => {
+                let rem_id = arguments["reminder_id"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| "missing non-empty parameter `reminder_id`".to_string())?
+                    .to_string();
+                let new_goal = arguments["message"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.chars().take(240).collect::<String>());
+                let delay_opt = arguments["delay_seconds"].as_i64();
+                let cron_opt = arguments["cron_expr"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                if delay_opt.is_some() && cron_opt.is_some() {
+                    return Err(
+                        "provide at most one of `delay_seconds` or `cron_expr` when updating"
+                            .to_string(),
+                    );
+                }
+                let tz_override = match arguments["timezone"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    Some(raw_tz) => {
+                        cron::resolve_timezone(raw_tz)?;
+                        Some(raw_tz.to_string())
+                    }
+                    None => None,
+                };
+                let new_max_fires = arguments["max_fires"]
+                    .as_u64()
+                    .map(|v| (v as u32).clamp(1, limits.reminder_max_cron_fires));
+                if new_goal.is_none()
+                    && delay_opt.is_none()
+                    && cron_opt.is_none()
+                    && tz_override.is_none()
+                    && new_max_fires.is_none()
+                {
+                    return Err(
+                        "nothing to update: specify at least one of message, delay_seconds, cron_expr, timezone, or max_fires"
+                            .to_string(),
+                    );
+                }
+                let now = now_ms();
+                let mem = Arc::clone(&self.memory);
+                let spec = ReminderUpdateSpec {
+                    scope: ctx.active_scope.clone(),
+                    reminder_id: rem_id,
+                    requester_id: ctx.requester_id.clone(),
+                    requester_tier: ctx.effective_tier,
+                    trigger_event_id: ctx.trigger_event_id.clone(),
+                    source_event_ids: ctx.source_event_ids.clone(),
+                    new_goal,
+                    new_delay_secs: delay_opt,
+                    new_cron_expr: cron_opt,
+                    new_tz_spec: tz_override,
+                    new_max_fires,
+                    now_ts: now,
+                    min_cron_interval_secs: limits.reminder_min_cron_interval_secs,
+                    default_cron_max_fires: limits.reminder_max_cron_fires,
+                    max_horizon_days: limits.reminder_max_horizon_days,
+                    max_cron_per_scope: limits.reminder_max_cron_per_scope,
+                    max_cron_per_actor: limits.reminder_max_cron_per_actor,
+                };
+                let updated = tokio::task::spawn_blocking(move || {
+                    mem.update_reminder_authorized(&spec)
+                        .map_err(|e| e.to_string())
+                })
+                .await
+                .map_err(|e| format!("join error: {e}"))??;
+                let next_local = cron::format_local_datetime(updated.run_at, &updated.tz_spec);
+                Ok(format!(
+                    "Updated reminder `{}` (kind={}, max_fires={}, next={}): {}",
+                    updated.short_id, updated.schedule_kind, updated.max_fires, next_local, updated.goal
+                ))
             }
             other => Err(format!("unknown tool `{other}`")),
         }
@@ -741,6 +1159,8 @@ struct TaskScopedToolExecutor {
     active_scope: ActiveScope,
     complexity: TaskComplexity,
     mounted_knowledge_packs: Vec<String>,
+    limits: ContentLimits,
+    tz_spec: String,
     reminders_used: AtomicUsize,
     mutating_mcp_calls: AtomicUsize,
     committed_side_effects: AtomicBool,
@@ -870,34 +1290,55 @@ impl ToolExecutor for TaskScopedToolExecutor {
             return Ok(receipt);
         }
 
-        if tool_name == "schedule_reminder" {
-            let allowed =
-                self.allow_reminder_for_member || ctx.effective_tier >= TrustTier::Trusted;
-            if !allowed {
-                return Err(
-                    "schedule_reminder denied: explicit reminder intent or Trusted+ tier required"
-                        .to_string(),
-                );
+        if matches!(
+            tool_name,
+            "schedule_reminder" | "list_reminders" | "cancel_reminder" | "update_reminder"
+        ) {
+            // Only `schedule_reminder` requires explicit reminder intent (or Trusted+);
+            // `list`/`cancel`/`update` are always available to `>= Member` and enforce strict
+            // ownership (`requester_id == owner_id`) and per-turn mutation caps in SQLite/System 0.
+            if tool_name == "schedule_reminder" {
+                let allowed =
+                    self.allow_reminder_for_member || ctx.effective_tier >= TrustTier::Trusted;
+                if !allowed {
+                    return Err(
+                        "schedule_reminder denied: explicit reminder intent or Trusted+ tier required"
+                            .to_string(),
+                    );
+                }
             }
-            let prev = self.reminders_used.fetch_add(1, Ordering::SeqCst);
-            if prev >= MAX_REMINDERS_PER_TASK_RUN {
-                self.reminders_used.fetch_sub(1, Ordering::SeqCst);
-                return Err("per-turn schedule_reminder limit (1) exceeded".to_string());
+            let is_mutating = tool_name != "list_reminders";
+            if is_mutating {
+                let prev = self.reminders_used.fetch_add(1, Ordering::SeqCst);
+                if prev >= MAX_REMINDERS_PER_TASK_RUN {
+                    self.reminders_used.fetch_sub(1, Ordering::SeqCst);
+                    return Err(format!("per-turn {tool_name} mutation limit (1) exceeded"));
+                }
             }
             let res = self
                 .inner
-                .execute_inner(tool_name, arguments, ctx, cancel)
+                .execute_inner_with_opts(
+                    tool_name,
+                    arguments,
+                    ctx,
+                    &self.mounted_knowledge_packs,
+                    &self.limits,
+                    &self.tz_spec,
+                    cancel,
+                )
                 .await;
-            match &res {
-                Ok(receipt) => {
-                    self.committed_side_effects.store(true, Ordering::SeqCst);
-                    self.committed_receipts
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .push(receipt.clone());
-                }
-                Err(_) => {
-                    self.reminders_used.fetch_sub(1, Ordering::SeqCst);
+            if is_mutating {
+                match &res {
+                    Ok(receipt) => {
+                        self.committed_side_effects.store(true, Ordering::SeqCst);
+                        self.committed_receipts
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push(receipt.clone());
+                    }
+                    Err(_) => {
+                        self.reminders_used.fetch_sub(1, Ordering::SeqCst);
+                    }
                 }
             }
             return res;

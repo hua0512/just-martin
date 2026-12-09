@@ -15,7 +15,7 @@ pub use openai::{LlmTierConfig, MockFastLlm, OpenAiCompatibleLlm};
 pub use router::{RoleBackend, RoleLlmRouter};
 
 use crate::cognition::worker::{SlowTaskInput, SlowTaskOutput, SlowWorker};
-use crate::config::{ContentLimits, HARD_CAP_SLOW_BUDGET_WINDOW_SECS, Zone3Format};
+use crate::config::{ContentLimits, HARD_CAP_SLOW_BUDGET_WINDOW_SECS, PokeReplyMode, Zone3Format};
 use crate::core::seams::{
     DecisionEvalInput, DegradedReason, EmbeddingPurpose, EmbeddingSeam, GenerateTextInput,
     GenerateTextOutput, LlmSeam, LogitBias, SeamError, SearchSeam,
@@ -291,6 +291,8 @@ pub struct SocialEngine {
     /// Bounded per-scope Lorebook sticky activation state storing ONLY `(kb_scope, filename)` keys
     /// and remaining turns so edits, deletions, or pack unmounts take effect immediately.
     lorebook_sticky_state: Mutex<LorebookStickyMap>,
+    /// Bounded per-scope & per-actor reciprocal `Poke` cooldown timestamps (ms) preventing QQ poke-pong storms.
+    poke_cooldowns: Mutex<HashMap<String, i64>>,
     /// Shared platform-level bot identity (`self_id`, `username`, global `nickname`, per-group `card`).
     bot_identity: Arc<BotIdentityStore>,
     /// Reactive lifecycle event bus (`martin-agent`) for live telemetry, streaming UIs, and evals.
@@ -353,6 +355,7 @@ impl SocialEngine {
             persona_drift_state: Mutex::new(HashMap::new()),
             recent_media_cache: Arc::new(Mutex::new(VecDeque::new())),
             lorebook_sticky_state: Mutex::new(HashMap::new()),
+            poke_cooldowns: Mutex::new(HashMap::new()),
             bot_identity: Arc::new(BotIdentityStore::new()),
             events: martin_agent::EventBus::default(),
             plugin_host: None,
@@ -457,7 +460,9 @@ impl SocialEngine {
     }
 
     pub fn with_content_limits(mut self, limits: ContentLimits) -> Self {
-        self.content_limits = limits.sanitized();
+        let sanitized = limits.sanitized();
+        self.slow_worker = self.slow_worker.with_content_limits(sanitized.clone());
+        self.content_limits = sanitized;
         self
     }
 
@@ -896,6 +901,92 @@ impl SocialEngine {
                 "frame dropped by SingleActorLoopGuard cooldown"
             );
             return Ok(TurnOutcome::system0_ignored("system0-loop-guard"));
+        }
+
+        // RFC-0004 Pillar 1: System 0 reciprocal Poke micro-interaction & poke-pong storm guard.
+        // Never poke back `TrustTier::Bot`, never poke during `Somber` / annoyed / guarded states,
+        // and enforce BOTH per-actor (`pokeCooldownSecs`, default 60s) and scope-wide (20s) cooldowns.
+        let is_poke_frame = msg_events.iter().all(|e| e.kind == InboundEventKind::Poke);
+        if is_poke_frame {
+            let primary_stance_tag = active_stances
+                .iter()
+                .find(|(aid, _, _)| aid == &primary_ev.actor_id)
+                .map(|(_, _, st)| st.tag)
+                .unwrap_or(ActorStanceTag::Neutral);
+            let poke_blocked = limits.poke_reply_mode == PokeReplyMode::Off
+                || primary_tier == TrustTier::Bot
+                || primary_tier < TrustTier::Member
+                || !primary_ev.mentions_bot
+                || tempo.tag == RoomTempoTag::Somber
+                || matches!(
+                    primary_stance_tag,
+                    ActorStanceTag::Somber | ActorStanceTag::Annoyed | ActorStanceTag::Guarded
+                );
+            if poke_blocked {
+                return Ok(TurnOutcome::system0_ignored("system0-poke-guard"));
+            }
+            let scope_key = frame.scope.to_key();
+            let actor_key = format!("{scope_key}::{}", primary_ev.actor_id);
+            let scope_cd_key = format!("{scope_key}::__scope__");
+            let actor_cd_ms = i64::try_from(limits.poke_cooldown_secs.saturating_mul(1_000))
+                .unwrap_or(60_000);
+            let scope_cd_ms = 20_000_i64.min(actor_cd_ms);
+            let on_cooldown = {
+                let mut map = self.poke_cooldowns.lock().unwrap_or_else(|e| e.into_inner());
+                let actor_busy = map
+                    .get(&actor_key)
+                    .is_some_and(|&until| rate_now_ts < until);
+                let scope_busy = map
+                    .get(&scope_cd_key)
+                    .is_some_and(|&until| rate_now_ts < until);
+                if actor_busy || scope_busy {
+                    true
+                } else {
+                    if map.len() >= 1024 {
+                        map.retain(|_, &mut until| until > rate_now_ts);
+                    }
+                    if !shadow && persist_events {
+                        map.insert(actor_key, rate_now_ts.saturating_add(actor_cd_ms));
+                        map.insert(scope_cd_key, rate_now_ts.saturating_add(scope_cd_ms));
+                    }
+                    false
+                }
+            };
+            if on_cooldown {
+                return Ok(TurnOutcome::system0_ignored("system0-poke-cooldown"));
+            }
+            if limits.poke_reply_mode == PokeReplyMode::ReciprocalOnly {
+                if shadow {
+                    return Ok(TurnOutcome::system0_ignored("system0-poke-shadow"));
+                }
+                if persist_events {
+                    let mut guard = self.loop_guard.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.record_bot_reply_to_with_limits(
+                        &frame.scope,
+                        &primary_ev.actor_id,
+                        primary_tier,
+                        rate_now_ts,
+                        &limits,
+                    );
+                }
+                return Ok(TurnOutcome {
+                    gate_action: GateAction::ReactEmoji,
+                    decision_provider: "system0-poke-reciprocal".to_string(),
+                    decision_latency_ms: 0,
+                    degraded_reason: None,
+                    outbound: Some(OutboundAction::Poke {
+                        scope: frame.scope.clone(),
+                        channel_id: frame.channel_id.clone(),
+                        target_actor_id: primary_ev.actor_id.clone(),
+                    }),
+                    extra_outbounds: Vec::new(),
+                    followup_outbound: None,
+                    persistence_plan: None,
+                    salience: 0.1,
+                    token_usage: None,
+                    pending_slow_task: None,
+                });
+            }
         }
 
         let trusted_inputs = self
@@ -1526,6 +1617,46 @@ impl SocialEngine {
                 })
             }
             GateAction::ReactEmoji => {
+                if is_poke_frame {
+                    // Under `PokeReplyMode::ReciprocalOrVoice`, Stage 1 choosing `ReactEmoji`
+                    // maps to a native reciprocal `OutboundAction::Poke` (never an invalid
+                    // `set_msg_emoji_like` against a synthetic `poke-...` event ID!).
+                    if persist_events {
+                        let mut guard = self.loop_guard.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.record_bot_reply_to_with_limits(
+                            &frame.scope,
+                            &primary_ev.actor_id,
+                            primary_tier,
+                            rate_now_ts,
+                            &limits,
+                        );
+                    }
+                    log_turn_telemetry(
+                        &frame.scope,
+                        gate_action,
+                        &dec_out.provider_used,
+                        dec_out.latency_ms,
+                        dec_out.degraded_reason,
+                        None,
+                    );
+                    return Ok(TurnOutcome {
+                        gate_action,
+                        decision_provider: dec_out.provider_used,
+                        decision_latency_ms: dec_out.latency_ms,
+                        degraded_reason: dec_out.degraded_reason,
+                        outbound: Some(OutboundAction::Poke {
+                            scope: frame.scope.clone(),
+                            channel_id: frame.channel_id.clone(),
+                            target_actor_id: primary_ev.actor_id.clone(),
+                        }),
+                        extra_outbounds: Vec::new(),
+                        followup_outbound: None,
+                        persistence_plan: None,
+                        salience,
+                        token_usage: None,
+                        pending_slow_task: None,
+                    });
+                }
                 let primary_stance_tag = resolve_primary_stance_tag(
                     new_stance_opt.as_ref(),
                     &active_stances,
@@ -1549,11 +1680,13 @@ impl SocialEngine {
                     decision_provider: dec_out.provider_used,
                     decision_latency_ms: dec_out.latency_ms,
                     degraded_reason: dec_out.degraded_reason,
-                    outbound: Some(OutboundAction::Reaction {
-                        scope: frame.scope.clone(),
-                        channel_id: frame.channel_id.clone(),
-                        target_event_id: primary_ev.event_id.clone(),
-                        emoji: emoji.to_string(),
+                    outbound: (primary_ev.kind == InboundEventKind::Message).then(|| {
+                        OutboundAction::Reaction {
+                            scope: frame.scope.clone(),
+                            channel_id: frame.channel_id.clone(),
+                            target_event_id: primary_ev.event_id.clone(),
+                            emoji: emoji.to_string(),
+                        }
                     }),
                     extra_outbounds: Vec::new(),
                     followup_outbound: None,
@@ -1932,7 +2065,7 @@ impl SocialEngine {
                         .count()
                         >= 2;
 
-                let prepared = self
+                let mut prepared = self
                     .prepare_outbound(
                         &frame.scope,
                         &frame.channel_id,
@@ -1954,6 +2087,23 @@ impl SocialEngine {
                         &cancel,
                     )
                     .await?;
+                // Synthetic non-message events (e.g. QQ `Poke`, `MemberJoin`) have no real platform
+                // message ID — never attach them as wire `reply_to_event_id` quote boxes.
+                if primary_ev.kind != InboundEventKind::Message {
+                    for slot in [&mut prepared.outbound, &mut prepared.followup_outbound] {
+                        match slot {
+                            Some(OutboundAction::Text {
+                                reply_to_event_id, ..
+                            })
+                            | Some(OutboundAction::Sticker {
+                                reply_to_event_id, ..
+                            }) => {
+                                *reply_to_event_id = None;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
 
                 // L2 Scoped Media Cache write-through AFTER System 0 outbound audit succeeds:
                 // - When `media_caption_enabled`, spawns non-blocking VLM short visual captioning
@@ -2564,14 +2714,13 @@ impl SocialEngine {
         use_memory: bool,
         persist_events: bool,
     ) -> Vec<String> {
-        let tz_offset = self
-            .persona
-            .load_scope_config(scope)
+        let scope_cfg_tz = self.persona.load_scope_config(scope);
+        let tz_offset = scope_cfg_tz
             .timezone_offset_hours
             .or_else(env_tz_offset_hours);
         let mut tail_parts = vec![format!(
             "[粗粒度时间: {}]",
-            coarse_15m_timestamp_with_tz(now_ts, tz_offset)
+            coarse_15m_timestamp_with_scope_tz(now_ts, scope_cfg_tz.timezone.as_deref(), tz_offset)
         )];
         if let Some(bot_id) = self.bot_identity.snapshot_for_scope(scope)
             && let Some(line) = format_bot_self_identity_tail(&bot_id)

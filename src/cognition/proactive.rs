@@ -27,7 +27,13 @@ impl SocialEngine {
             .timezone_offset_hours
             .or_else(env_tz_offset_hours)
             .unwrap_or(0);
-        if is_in_quiet_hours(now_ts, tz_offset, quiet_start_hour, quiet_end_hour) {
+        if is_in_quiet_hours_with_scope_tz(
+            now_ts,
+            scope_cfg.timezone.as_deref(),
+            tz_offset,
+            quiet_start_hour,
+            quiet_end_hour,
+        ) {
             return Ok(None);
         }
 
@@ -235,6 +241,7 @@ impl SocialEngine {
                 text,
                 reply_to_event_id: None,
                 typing_delay_ms: Some(400),
+                mentions: Vec::new(),
             }),
             _ => None,
         };

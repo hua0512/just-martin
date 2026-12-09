@@ -219,14 +219,25 @@ CREATE TABLE IF NOT EXISTS worker_tasks (
   skills_loaded         TEXT NOT NULL DEFAULT '[]',
   status                TEXT NOT NULL CHECK (status IN ('QUEUED','SCHEDULED','RUNNING','FOLDED','FAILED','CANCELLED')),
   run_at                INTEGER,
+  short_id              TEXT NOT NULL DEFAULT '',
+  schedule_kind         TEXT NOT NULL DEFAULT 'once' CHECK (schedule_kind IN ('once','cron')),
+  cron_expr             TEXT,
+  tz_spec               TEXT NOT NULL DEFAULT 'UTC+00:00',
+  mention_targets_json  TEXT NOT NULL DEFAULT '[]',
+  fire_count            INTEGER NOT NULL DEFAULT 0,
+  max_fires             INTEGER NOT NULL DEFAULT 1,
+  expires_at            INTEGER,
+  last_fired_at         INTEGER,
+  consecutive_failures  INTEGER NOT NULL DEFAULT 0,
   folded_result         TEXT,
   raw_trace_path        TEXT,
   created_at            INTEGER NOT NULL,
   finished_at           INTEGER
 );
 
-CREATE INDEX IF NOT EXISTS idx_worker_scope_status ON worker_tasks(scope, status);
-CREATE INDEX IF NOT EXISTS idx_worker_scheduled    ON worker_tasks(status, run_at) WHERE status = 'SCHEDULED';
+CREATE INDEX IF NOT EXISTS idx_worker_scope_status   ON worker_tasks(scope, status);
+CREATE INDEX IF NOT EXISTS idx_worker_scheduled      ON worker_tasks(status, run_at) WHERE status = 'SCHEDULED';
+CREATE INDEX IF NOT EXISTS idx_worker_scope_short_id ON worker_tasks(scope, short_id) WHERE status = 'SCHEDULED';
 
 -- ============================================================================
 -- 5. Dreaming Cursors & Single-Turn Golden Snapshot Eval Audit

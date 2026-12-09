@@ -6,13 +6,15 @@ use crate::config::{ContentLimits, HARD_CAP_FORWARD_MAX_ITEMS};
 use crate::core::seams::{AdapterSeam, AsrInput, AsrSeam, SeamError};
 use crate::core::types::{
     ActiveScope, AttachmentKind, AttachmentRef, BotIdentityStore, ForwardContext, ForwardedItem,
-    InboundEvent, InboundEventKind, OutboundAction, ReplyContext, TrustTier,
+    GroupAnnouncement, GroupRosterMember, InboundEvent, InboundEventKind, OutboundAction,
+    ReplyContext, TrustTier,
 };
 use crate::harness::firewall::compact_snippet;
 use crate::memory::store::ReplyLookup;
 use crate::persona::PersonaRegistry;
 use crate::runtime::RuntimeHandle;
 use crate::skills::asr::OpenAiAudioTranscribeAsr;
+use crate::skills::cron::is_valid_mention_actor_id;
 use crate::skills::web_read::{
     MAX_AUDIO_BYTES, MAX_IMAGE_BYTES, SttConfig, decode_base64, encode_base64, sniff_image_mime,
 };
@@ -1505,20 +1507,48 @@ impl AdapterSeam for OneBotV11Adapter {
                 channel_id,
                 text,
                 reply_to_event_id,
+                mentions,
                 ..
             } => {
                 let mut segments = Vec::new();
-                if let Some(rid) = reply_to_event_id.as_deref()
-                    && !rid.is_empty()
+                if let Some(rid) = reply_to_event_id.as_deref().map(str::trim)
+                    && is_valid_onebot_reply_id(rid)
                 {
                     segments.push(serde_json::json!({
                         "type": "reply",
                         "data": { "id": rid }
                     }));
                 }
+                let mut emitted_at = false;
+                if scope.is_group() {
+                    let mut seen_uids = HashSet::new();
+                    for m in &mentions {
+                        let uid = m.actor_id.trim();
+                        // Strictly allow pure ASCII digits — NEVER emit `"all"` or non-numeric strings!
+                        if is_valid_mention_actor_id("qq", uid) && seen_uids.insert(uid.to_string())
+                        {
+                            if emitted_at {
+                                segments.push(serde_json::json!({
+                                    "type": "text",
+                                    "data": { "text": " " }
+                                }));
+                            }
+                            segments.push(serde_json::json!({
+                                "type": "at",
+                                "data": { "qq": uid }
+                            }));
+                            emitted_at = true;
+                        }
+                    }
+                }
+                let body_text = if emitted_at && !text.starts_with(char::is_whitespace) {
+                    format!(" {text}")
+                } else {
+                    text
+                };
                 segments.push(serde_json::json!({
                     "type": "text",
-                    "data": { "text": text }
+                    "data": { "text": body_text }
                 }));
 
                 let (endpoint, body) = match scope {
@@ -1590,10 +1620,8 @@ impl AdapterSeam for OneBotV11Adapter {
                 .map_err(SeamError::Adapter)?;
                 let b64_uri = format!("base64://{}", encode_base64(&bytes));
                 let mut segments = Vec::with_capacity(2);
-                if let Some(rid) = reply_to_event_id
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
+                if let Some(rid) = reply_to_event_id.as_deref().map(str::trim)
+                    && is_valid_onebot_reply_id(rid)
                 {
                     segments.push(serde_json::json!({
                         "type": "reply",
@@ -1633,7 +1661,132 @@ impl AdapterSeam for OneBotV11Adapter {
                 self.remember_own_sent_msg_id(msg_id.as_deref());
                 Ok(msg_id)
             }
+            OutboundAction::Poke {
+                scope,
+                channel_id,
+                target_actor_id,
+            } => {
+                let uid = target_actor_id.trim();
+                if !is_valid_mention_actor_id("qq", uid) {
+                    return Err(SeamError::Adapter(format!(
+                        "refusing invalid QQ poke target `{target_actor_id}`"
+                    )));
+                }
+                match scope {
+                    ActiveScope::Group { .. } => {
+                        let params = serde_json::json!({
+                            "group_id": parse_qq_id(&channel_id),
+                            "user_id": parse_qq_id(uid),
+                        });
+                        if let Err(primary_err) =
+                            self.call_action("group_poke", params.clone()).await
+                        {
+                            tracing::debug!(
+                                error = %primary_err,
+                                "OneBot group_poke failed; falling back to send_poke"
+                            );
+                            let _ = self.call_action("send_poke", params).await?;
+                        }
+                    }
+                    ActiveScope::Private { .. } => {
+                        let params = serde_json::json!({
+                            "user_id": parse_qq_id(uid),
+                        });
+                        if let Err(primary_err) =
+                            self.call_action("friend_poke", params.clone()).await
+                        {
+                            tracing::debug!(
+                                error = %primary_err,
+                                "OneBot friend_poke failed; falling back to send_poke"
+                            );
+                            let _ = self.call_action("send_poke", params).await?;
+                        }
+                    }
+                }
+                Ok(None)
+            }
         }
+    }
+
+    async fn fetch_group_roster(&self, channel_id: &str) -> Result<Vec<GroupRosterMember>, SeamError> {
+        let resp = self
+            .call_action(
+                "get_group_member_list",
+                serde_json::json!({
+                    "group_id": parse_qq_id(channel_id),
+                    "no_cache": false,
+                }),
+            )
+            .await?;
+        let Some(arr) = resp["data"].as_array() else {
+            return Ok(Vec::new());
+        };
+        let mut out = Vec::with_capacity(arr.len());
+        for item in arr {
+            let Some(uid) = json_id_to_string(&item["user_id"]) else {
+                continue;
+            };
+            let nickname = item["nickname"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&uid)
+                .to_string();
+            let card = item["card"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            out.push(GroupRosterMember {
+                actor_id: uid,
+                nickname,
+                card,
+            });
+        }
+        Ok(out)
+    }
+
+    async fn fetch_group_announcements(
+        &self,
+        channel_id: &str,
+    ) -> Result<Vec<GroupAnnouncement>, SeamError> {
+        let resp = self
+            .call_action(
+                "_get_group_notice",
+                serde_json::json!({
+                    "group_id": parse_qq_id(channel_id),
+                }),
+            )
+            .await?;
+        let Some(arr) = resp["data"].as_array() else {
+            return Ok(Vec::new());
+        };
+        let mut out = Vec::with_capacity(arr.len());
+        for item in arr {
+            let text = item["message"]["text"]
+                .as_str()
+                .or_else(|| item["text"].as_str())
+                .map(str::trim)
+                .unwrap_or("")
+                .to_string();
+            if text.is_empty() {
+                continue;
+            }
+            let id = json_id_to_string(&item["notice_id"]).unwrap_or_else(|| "notice".to_string());
+            let publish_ts = item["publish_time"].as_i64().map(|t| {
+                if t > 0 && t < 1_000_000_000_000 {
+                    t.saturating_mul(1_000)
+                } else {
+                    t
+                }
+            });
+            out.push(GroupAnnouncement {
+                id,
+                text,
+                publish_ts,
+            });
+        }
+        Ok(out)
     }
 
     fn parse_inbound(&self, raw: serde_json::Value) -> Result<InboundEvent, SeamError> {
@@ -2583,6 +2736,14 @@ fn parse_qq_id(s: &str) -> serde_json::Value {
     }
 }
 
+/// Only real numeric OneBot `message_id`s may be emitted in a wire `reply` segment;
+/// synthetic non-message IDs such as `poke-<uid>-<ts>` are rejected cleanly.
+fn is_valid_onebot_reply_id(rid: &str) -> bool {
+    let trimmed = rid.trim();
+    let digits = trimmed.strip_prefix('-').unwrap_or(trimmed);
+    !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit())
+}
+
 fn validate_onebot_action_response(
     action: &str,
     json: &serde_json::Value,
@@ -3152,6 +3313,7 @@ mod tests {
                 text: "hello over ws".into(),
                 reply_to_event_id: None,
                 typing_delay_ms: None,
+                mentions: Vec::new(),
             })
             .await
             .unwrap();
@@ -3526,5 +3688,150 @@ mod tests {
         );
 
         srv.abort();
+    }
+
+    #[tokio::test]
+    async fn onebot_v3_mentions_poke_fallback_and_scope_sync_apis_work() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen_reqs = Arc::new(Mutex::new(Vec::<(String, serde_json::Value)>::new()));
+        let seen_srv = Arc::clone(&seen_reqs);
+
+        let srv = tokio::spawn(async move {
+            for _ in 0..5 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 8192];
+                let n = sock.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("")
+                    .to_string();
+                let body_str = req.split("\r\n\r\n").nth(1).unwrap_or("{}");
+                let body: serde_json::Value =
+                    serde_json::from_str(body_str).unwrap_or_else(|_| serde_json::json!({}));
+                seen_srv.lock().unwrap().push((path.clone(), body));
+
+                let resp_json = match path.as_str() {
+                    "/send_group_msg" => serde_json::json!({
+                        "status": "ok",
+                        "retcode": 0,
+                        "data": { "message_id": 777 }
+                    }),
+                    "/group_poke" => serde_json::json!({
+                        "status": "failed",
+                        "retcode": 100,
+                        "message": "unsupported on legacy backend"
+                    }),
+                    "/send_poke" => serde_json::json!({
+                        "status": "ok",
+                        "retcode": 0,
+                        "data": null
+                    }),
+                    "/get_group_member_list" => serde_json::json!({
+                        "status": "ok",
+                        "retcode": 0,
+                        "data": [
+                            { "user_id": 10001, "nickname": "老王", "card": "技术老王" },
+                            { "user_id": 10002, "nickname": "小李", "card": "" }
+                        ]
+                    }),
+                    "/_get_group_notice" => serde_json::json!({
+                        "status": "ok",
+                        "retcode": 0,
+                        "data": [
+                            { "notice_id": "n-1", "publish_time": 1_700_000_000, "message": { "text": "周五晚八点开黑" } }
+                        ]
+                    }),
+                    _ => serde_json::json!({ "status": "ok", "retcode": 0, "data": {} }),
+                };
+                let body_bytes = resp_json.to_string();
+                let http_resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                    body_bytes.len(),
+                    body_bytes
+                );
+                sock.write_all(http_resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        let cfg = OneBotV11Config::new(format!("http://{addr}"), "2107923973".into());
+        let adapter = OneBotV11Adapter::new(cfg);
+        let scope = ActiveScope::group("qq", "591789178").unwrap();
+
+        // 1. Mention serialization strips "all" / non-digits, emits pure numeric `at`,
+        //    and suppresses invalid synthetic `poke-...` wire reply segments.
+        let msg_id = adapter
+            .send(OutboundAction::Text {
+                scope: scope.clone(),
+                channel_id: "591789178".into(),
+                text: "开会啦".into(),
+                reply_to_event_id: Some("poke-10001-1700000000".into()),
+                typing_delay_ms: None,
+                mentions: vec![
+                    crate::core::types::MentionTarget {
+                        actor_id: "all".into(),
+                        display_name: None,
+                    },
+                    crate::core::types::MentionTarget {
+                        actor_id: "10001".into(),
+                        display_name: Some("老王".into()),
+                    },
+                ],
+            })
+            .await
+            .unwrap();
+        assert_eq!(msg_id.as_deref(), Some("777"));
+
+        // 2. Poke calls `group_poke` then falls back to `send_poke` on error; non-digit target fails closed
+        assert!(
+            adapter
+                .send(OutboundAction::Poke {
+                    scope: scope.clone(),
+                    channel_id: "591789178".into(),
+                    target_actor_id: "all".into(),
+                })
+                .await
+                .is_err()
+        );
+        adapter
+            .send(OutboundAction::Poke {
+                scope: scope.clone(),
+                channel_id: "591789178".into(),
+                target_actor_id: "10001".into(),
+            })
+            .await
+            .unwrap();
+
+        // 3. Roster & Announcements fetch
+        let roster = adapter.fetch_group_roster("591789178").await.unwrap();
+        assert_eq!(roster.len(), 2);
+        assert_eq!(roster[0].card.as_deref(), Some("技术老王"));
+        assert!(roster[1].card.is_none());
+
+        let notices = adapter
+            .fetch_group_announcements("591789178")
+            .await
+            .unwrap();
+        assert_eq!(notices.len(), 1);
+        assert_eq!(notices[0].id, "n-1");
+        assert_eq!(notices[0].text, "周五晚八点开黑");
+
+        srv.await.unwrap();
+        let reqs = seen_reqs.lock().unwrap();
+        assert_eq!(reqs.len(), 5);
+        assert_eq!(reqs[0].0, "/send_group_msg");
+        let segs = reqs[0].1["message"].as_array().unwrap();
+        assert_eq!(segs.len(), 2);
+        assert_eq!(segs[0]["type"], "at");
+        assert_eq!(segs[0]["data"]["qq"], "10001");
+        assert_eq!(segs[1]["data"]["text"], " 开会啦");
+        assert_eq!(reqs[1].0, "/group_poke");
+        assert_eq!(reqs[2].0, "/send_poke");
     }
 }

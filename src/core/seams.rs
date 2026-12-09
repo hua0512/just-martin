@@ -1,6 +1,7 @@
 use crate::core::types::{
     ActiveScope, DecisionAnswer, DecisionCapabilities, DecisionContext, DecisionMediaPart,
-    DecisionQuestion, FourZonePrompt, InboundEvent, LlmTier, OutboundAction, TokenUsage, TrustTier,
+    DecisionQuestion, FourZonePrompt, GroupAnnouncement, GroupRosterMember, InboundEvent, LlmTier,
+    OutboundAction, TokenUsage, TrustTier,
 };
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -87,6 +88,21 @@ pub trait AdapterSeam: Send + Sync {
     }
     async fn set_typing(&self, _channel_id: &str, _duration: Duration) -> Result<(), SeamError> {
         Ok(())
+    }
+    async fn fetch_group_roster(&self, _channel_id: &str) -> Result<Vec<GroupRosterMember>, SeamError> {
+        Err(SeamError::Adapter(format!(
+            "fetch_group_roster not supported on platform `{}`",
+            self.platform()
+        )))
+    }
+    async fn fetch_group_announcements(
+        &self,
+        _channel_id: &str,
+    ) -> Result<Vec<GroupAnnouncement>, SeamError> {
+        Err(SeamError::Adapter(format!(
+            "fetch_group_announcements not supported on platform `{}`",
+            self.platform()
+        )))
     }
     fn parse_inbound(&self, raw: serde_json::Value) -> Result<InboundEvent, SeamError>;
 }

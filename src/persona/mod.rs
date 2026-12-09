@@ -1,5 +1,5 @@
 use crate::config::{ContentLimits, ContentLimitsOverride};
-use crate::core::types::{ActiveScope, RoomTempoTag};
+use crate::core::types::{ActiveScope, MentionTarget, RoomTempoTag};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
@@ -245,6 +245,9 @@ pub struct OutboundAuditResult {
     /// Sanitized semantic sticker intent extracted from `<sticker vibe="..."/>` (casual turns only,
     /// NEVER populated when `preserve_markdown == true` or `RoomTempoTag::Somber`).
     pub sticker_vibe: Option<String>,
+    /// Validated wire mention targets extracted from `<at uid="..."/>` tags (casual turns only;
+    /// stripped from text before Zone 3 persistence so platform mention markup never leaks into history).
+    pub mentions: Vec<MentionTarget>,
     pub blocked_reason: Option<OutboundBlockReason>,
     pub drift: DriftReport,
 }
@@ -327,6 +330,10 @@ pub struct ScopeMaskConfig {
     /// used in Zone 4 `[粗粒度时间]` without affecting Zones 1–3 Prefix KV-Cache.
     #[serde(default)]
     pub timezone_offset_hours: Option<i8>,
+    /// Optional per-scope IANA timezone name (e.g. `"Asia/Shanghai"`, `"America/New_York"`, `"Europe/Madrid"`)
+    /// used by recurring Cron reminders (RFC-0004 Pillar 1); falls back to `timezoneOffsetHours`.
+    #[serde(default)]
+    pub timezone: Option<String>,
     /// Optional per-scope content, merged-forward, and Vision media budget overrides (merged across
     /// inherited presets and hot-reloaded on file change).
     #[serde(default)]
@@ -365,6 +372,8 @@ pub struct ResolvedScopeMask {
     pub multi_bubble_max: Option<usize>,
     /// Effective Zone 4 coarse timezone offset in hours (`-12..=14`).
     pub timezone_offset_hours: Option<i8>,
+    /// Effective per-scope IANA timezone name (when configured & valid).
+    pub timezone: Option<String>,
     /// Effective merged per-scope content/forward/Vision budget overrides (applied on top of global limits).
     pub limits: Option<ContentLimitsOverride>,
     /// Effective per-scope proactive engagement override (`None` inherits global runtime default).
@@ -790,6 +799,7 @@ impl PersonaRegistry {
         let mut seen_forbidden: HashSet<String> = HashSet::new();
         let mut multi_bubble_max: Option<usize> = None;
         let mut timezone_offset_hours: Option<i8> = None;
+        let mut timezone: Option<String> = None;
         let mut merged_limits: Option<ContentLimitsOverride> = None;
         let mut proactive_enabled: Option<bool> = None;
         let mut outbound_review: Option<bool> = None;
@@ -834,6 +844,15 @@ impl PersonaRegistry {
             }
             if let Some(tz) = cfg.timezone_offset_hours {
                 timezone_offset_hours = Some(tz.clamp(-12, 14));
+            }
+            if let Some(iana) = cfg
+                .timezone
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                && crate::skills::cron::resolve_timezone(iana).is_ok()
+            {
+                timezone = Some(iana.to_string());
             }
             if let Some(lim) = cfg.limits.as_ref() {
                 merged_limits
@@ -912,6 +931,7 @@ impl PersonaRegistry {
                 forbidden_terms,
                 multi_bubble_max,
                 timezone_offset_hours,
+                timezone,
                 limits: merged_limits,
                 proactive_enabled,
                 outbound_review,
@@ -1090,6 +1110,7 @@ impl PersonaRegistry {
                     return OutboundAuditResult {
                         text: None,
                         sticker_vibe: None,
+                        mentions: Vec::new(),
                         blocked_reason: Some(OutboundBlockReason::CanaryLeak),
                         drift: DriftReport::default(),
                     };
@@ -1107,6 +1128,7 @@ impl PersonaRegistry {
                     return OutboundAuditResult {
                         text: None,
                         sticker_vibe: None,
+                        mentions: Vec::new(),
                         blocked_reason: Some(OutboundBlockReason::ForbiddenTerm),
                         drift: DriftReport::default(),
                     };
@@ -1120,6 +1142,7 @@ impl PersonaRegistry {
             return OutboundAuditResult {
                 text: None,
                 sticker_vibe: None,
+                mentions: Vec::new(),
                 blocked_reason: Some(OutboundBlockReason::SoulPromptLeak),
                 drift: DriftReport::default(),
             };
@@ -1140,7 +1163,22 @@ impl PersonaRegistry {
             extracted
         };
 
-        // 3b. Strip leaked Zone 3 compact transcript wrappers/headers echoed by smaller fast models
+        // 3b. Extract & strip restrained `<at uid="..."/>` mention intent tags on casual turns
+        //     (runs AFTER canary/forbidden/soul leak checks so taboo strings cannot be smuggled;
+        //     rejects mass-ping/non-digit IDs and caps at `HARD_CAP_OUTBOUND_MAX_MENTIONS`).
+        let mentions = if preserve_markdown {
+            Vec::new()
+        } else {
+            let (stripped_text, extracted_mentions) = extract_and_strip_at_tags(
+                &text,
+                scope.platform(),
+                crate::config::HARD_CAP_OUTBOUND_MAX_MENTIONS,
+            );
+            text = stripped_text;
+            extracted_mentions
+        };
+
+        // 3c. Strip leaked Zone 3 compact transcript wrappers/headers echoed by smaller fast models
         //     (runs AFTER canary/forbidden/soul leak checks & `<sticker>` extraction, ONLY for casual
         //     turns and strictly matching `[HH:MM|...]` / `[MM-DD HH:MM|...]` with non-empty remainder).
         if !preserve_markdown {
@@ -1176,6 +1214,7 @@ impl PersonaRegistry {
                 return OutboundAuditResult {
                     text: None,
                     sticker_vibe,
+                    mentions: Vec::new(),
                     blocked_reason: None,
                     drift: DriftReport::default(),
                 };
@@ -1183,6 +1222,7 @@ impl PersonaRegistry {
             return OutboundAuditResult {
                 text: None,
                 sticker_vibe: None,
+                mentions: Vec::new(),
                 blocked_reason: Some(OutboundBlockReason::EmptyAfterSanitize),
                 drift: DriftReport::default(),
             };
@@ -1198,6 +1238,7 @@ impl PersonaRegistry {
         OutboundAuditResult {
             text: Some(cleaned),
             sticker_vibe,
+            mentions,
             blocked_reason: None,
             drift,
         }
@@ -1309,6 +1350,85 @@ pub fn is_persona_override_directive(line: &str) -> bool {
 
     SPACED_EN_PATTERNS.iter().any(|p| collapsed.contains(p))
         || COMPACT_ZH_PATTERNS.iter().any(|p| compact.contains(p))
+}
+
+/// Extracts up to `max_mentions` validated `<at uid="..."/>` intent tags from casual model output
+/// and strips ALL `<at .../>` / `<at ...>` tags from the returned clean text so platform mention
+/// markup never pollutes Zone 3 history. Rejects mass-ping/non-digit platform IDs.
+pub fn extract_and_strip_at_tags(
+    raw: &str,
+    platform: &str,
+    max_mentions: usize,
+) -> (String, Vec<MentionTarget>) {
+    let mut out = String::with_capacity(raw.len());
+    let mut mentions: Vec<MentionTarget> = Vec::new();
+    let mut rest = raw;
+    while let Some(idx) = rest.find("<at") {
+        // Ensure `<at` is followed by whitespace (avoid matching `<attack>` etc.)
+        let after_prefix = &rest[idx + 3..];
+        let starts_tag = after_prefix
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_whitespace());
+        if !starts_tag {
+            out.push_str(&rest[..idx + 3]);
+            rest = after_prefix;
+            continue;
+        }
+        out.push_str(&rest[..idx]);
+        let Some(end_rel) = after_prefix.find('>') else {
+            // Unclosed `<at ...` — keep literal to avoid eating message text
+            out.push_str(&rest[idx..]);
+            rest = "";
+            break;
+        };
+        let attrs = &after_prefix[..end_rel];
+        if let Some(uid) = extract_xml_attr(attrs, "uid") {
+            // Accept optional leading `@` copied from `[...|@10001 name]` transcripts while still
+            // strictly rejecting `@all`, `@everyone`, `@here`, `@0`, and non-numeric IDs.
+            let normalized = uid.trim().trim_start_matches('@').trim();
+            if crate::skills::cron::is_valid_mention_actor_id(platform, normalized)
+                && mentions.len() < max_mentions
+                && !mentions.iter().any(|m| m.actor_id == normalized)
+            {
+                mentions.push(MentionTarget {
+                    actor_id: normalized.to_string(),
+                    display_name: None,
+                });
+            }
+        }
+        rest = &after_prefix[end_rel + 1..];
+        // Clean up a single redundant leading space when `<at .../>` was at the start or doubled spaces
+        if out.ends_with(' ') && rest.starts_with(' ') {
+            rest = &rest[1..];
+        }
+    }
+    out.push_str(rest);
+    // Strip any stray closing `</at>` / `</AT>` tags if the model emitted paired `<at uid="...">...</at>`.
+    let mut cleaned = String::with_capacity(out.len());
+    let mut tail = out.as_str();
+    while let Some(pos) = tail
+        .to_ascii_lowercase()
+        .find("</at>")
+    {
+        cleaned.push_str(&tail[..pos]);
+        tail = &tail[pos + 5..];
+    }
+    cleaned.push_str(tail);
+    (cleaned.trim().to_string(), mentions)
+}
+
+fn extract_xml_attr<'a>(attrs: &'a str, key: &str) -> Option<&'a str> {
+    for quote in ['"', '\''] {
+        let needle = format!("{key}={quote}");
+        if let Some(pos) = attrs.find(&needle) {
+            let val_start = pos + needle.len();
+            if let Some(end_rel) = attrs[val_start..].find(quote) {
+                return Some(&attrs[val_start..val_start + end_rel]);
+            }
+        }
+    }
+    None
 }
 
 /// Strips leaked Zone 3 compact transcript headers (e.g. `[18:02|#61|@2107923973 麦麦] `) or

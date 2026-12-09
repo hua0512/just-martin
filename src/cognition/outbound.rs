@@ -571,12 +571,45 @@ impl SocialEngine {
             now_ts,
         };
 
+        let limits = self.effective_content_limits(scope);
+        let mut resolved_mentions = Vec::new();
+        if scope.is_group() && !preserve_markdown && limits.outbound_max_mentions > 0 {
+            let candidates: Vec<crate::core::types::MentionTarget> = audit
+                .mentions
+                .into_iter()
+                .take(limits.outbound_max_mentions)
+                .collect();
+            if !candidates.is_empty() {
+                let mem_m = Arc::clone(&self.memory);
+                let sc_m = scope.clone();
+                let verified = tokio::task::spawn_blocking(move || {
+                    let mut out = Vec::new();
+                    for mut m in candidates {
+                        if mem_m
+                            .actor_exists_in_scope(&sc_m, &m.actor_id)
+                            .unwrap_or(false)
+                        {
+                            m.display_name = mem_m
+                                .resolve_actor_display_name(&sc_m, &m.actor_id)
+                                .unwrap_or(None);
+                            out.push(m);
+                        }
+                    }
+                    out
+                })
+                .await
+                .unwrap_or_default();
+                resolved_mentions = verified;
+            }
+        }
+
         let outbound = OutboundAction::Text {
             scope: scope.clone(),
             channel_id: channel_id.to_string(),
             text: first_text,
             reply_to_event_id: Some(primary_event_id.to_string()),
             typing_delay_ms: Some(400),
+            mentions: resolved_mentions,
         };
         let extra_outbounds: Vec<OutboundAction> = bubbles
             .into_iter()
@@ -588,6 +621,7 @@ impl SocialEngine {
                     text: b,
                     reply_to_event_id: None,
                     typing_delay_ms: Some(pause),
+                    mentions: Vec::new(),
                 }
             })
             .collect();

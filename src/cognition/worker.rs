@@ -1,3 +1,4 @@
+use crate::config::ContentLimits;
 use crate::core::seams::{
     EmbeddingSeam, GenerateTextInput, LlmSeam, SeamError, SearchDepth, SearchSeam, ToolLoopInput,
 };
@@ -76,6 +77,7 @@ pub struct SlowWorker {
     embedding: Option<Arc<dyn EmbeddingSeam>>,
     mcp: Option<Arc<McpGateway>>,
     tool_executor: Arc<SandboxedToolExecutor>,
+    content_limits: ContentLimits,
     fast_tool_max_steps: usize,
     max_tool_steps: usize,
 }
@@ -101,9 +103,15 @@ impl SlowWorker {
             embedding: None,
             mcp: None,
             tool_executor,
+            content_limits: ContentLimits::default(),
             fast_tool_max_steps: 3,
             max_tool_steps: 8,
         }
+    }
+
+    pub fn with_content_limits(mut self, limits: ContentLimits) -> Self {
+        self.content_limits = limits.sanitized();
+        self
     }
 
     pub fn with_persona(mut self, persona: Arc<PersonaRegistry>) -> Self {
@@ -265,11 +273,12 @@ impl SlowWorker {
             .persona
             .as_ref()
             .map(|p| p.load_scope_config(&req.scope));
+        let tz_iana = scope_cfg.as_ref().and_then(|c| c.timezone.as_deref());
         let tz_offset = scope_cfg
             .as_ref()
             .and_then(|c| c.timezone_offset_hours)
             .or_else(super::env_tz_offset_hours);
-        let current_time_str = super::coarse_15m_timestamp_with_tz(now, tz_offset);
+        let current_time_str = super::coarse_15m_timestamp_with_scope_tz(now, tz_iana, tz_offset);
 
         let worker_context = if fetched_docs.is_empty() {
             format!(
@@ -317,12 +326,22 @@ impl SlowWorker {
 
         // 3. Prefer multi-step sandboxed `run_tool_loop` (with per-task scope/complexity/reminder gating);
         //    fall back gracefully to single-shot `generate_text` only when the provider does not implement tool calling.
+        let tz_spec = crate::skills::cron::format_tz_spec(
+            scope_cfg.as_ref().and_then(|c| c.timezone.as_deref()),
+            tz_offset,
+        );
+        let eff_limits = match scope_cfg.as_ref().and_then(|c| c.limits.as_ref()) {
+            Some(ov) => self.content_limits.apply_override(ov),
+            None => self.content_limits.sanitized(),
+        };
         let mounted_knowledge_packs = scope_cfg.map(|c| c.knowledge_packs).unwrap_or_default();
-        let scoped_executor = self.tool_executor.scoped_for_task_ctx_with_packs(
+        let scoped_executor = self.tool_executor.scoped_for_task_ctx_full(
             goal_has_reminder_intent(&req.goal),
             req.scope.clone(),
             effective_complexity,
             mounted_knowledge_packs,
+            eff_limits,
+            tz_spec,
         );
         let tool_loop_res = self
             .llm

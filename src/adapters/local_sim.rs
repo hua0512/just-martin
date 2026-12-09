@@ -22,9 +22,28 @@ impl AdapterSeam for LocalSimAdapter {
 
     async fn send(&self, action: OutboundAction) -> Result<Option<String>, SeamError> {
         match action {
-            OutboundAction::Text { text, .. } => println!("  Martin: {text}"),
+            OutboundAction::Text { text, mentions, .. } => {
+                if mentions.is_empty() {
+                    println!("  Martin: {text}");
+                } else {
+                    let tags = mentions
+                        .iter()
+                        .map(|m| {
+                            format!(
+                                "@{}",
+                                m.display_name.as_deref().unwrap_or(m.actor_id.as_str())
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    println!("  Martin: {tags} {text}");
+                }
+            }
             OutboundAction::Reaction { emoji, .. } => println!("  Martin reacted: {emoji}"),
             OutboundAction::Sticker { phash, .. } => println!("  Martin sent sticker: {phash}"),
+            OutboundAction::Poke {
+                target_actor_id, ..
+            } => println!("  Martin poked: {target_actor_id}"),
         }
         Ok(Some(format!(
             "sim-out-{}",
@@ -85,24 +104,46 @@ pub async fn run_local_sim(
                 let ts = now_ms();
                 if let Some(safe_text) = audit.text {
                     println!("  [REMINDER -> {}] Martin: {safe_text}", rem.scope);
-                    let _ = engine.memory.append_reminder_reply(
-                        &rem.scope,
-                        &rem.channel_id,
-                        rem.effective_tier,
-                        None,
-                        &safe_text,
-                        ts,
-                    );
-                    let _ = engine.memory.finish_worker_task(
+                    let next_run = if rem.schedule_kind == "cron"
+                        && rem.fire_count.saturating_add(1) < rem.max_fires
+                    {
+                        rem.cron_expr
+                            .as_deref()
+                            .and_then(|expr| {
+                                crate::skills::cron::next_cron_after(
+                                    expr,
+                                    &rem.tz_spec,
+                                    rem.run_at.max(ts),
+                                )
+                                .ok()
+                            })
+                            .filter(|&next_ms| rem.expires_at.is_none_or(|exp| next_ms <= exp))
+                    } else {
+                        None
+                    };
+                    if let Ok(true) = engine.memory.advance_or_finish_reminder_cas(
                         &rem.task_id,
-                        "FOLDED",
+                        next_run,
+                        true,
+                        true,
                         Some(&safe_text),
                         ts,
-                    );
+                    ) {
+                        let _ = engine.memory.append_reminder_reply(
+                            &rem.scope,
+                            &rem.channel_id,
+                            rem.effective_tier,
+                            None,
+                            &safe_text,
+                            ts,
+                        );
+                    }
                 } else {
-                    let _ = engine.memory.finish_worker_task(
+                    let _ = engine.memory.advance_or_finish_reminder_cas(
                         &rem.task_id,
-                        "FAILED",
+                        None,
+                        false,
+                        false,
                         Some("[BLOCKED_BY_AUDIT]"),
                         ts,
                     );
