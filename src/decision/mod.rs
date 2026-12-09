@@ -463,7 +463,162 @@ struct OpenAiDecisionRequest {
 
 #[derive(Deserialize)]
 struct OpenAiDecisionResponse {
-    decisions: Vec<serde_json::Value>,
+    #[serde(default)]
+    answers: Option<Vec<serde_json::Value>>,
+    #[serde(default)]
+    decisions: Option<Vec<serde_json::Value>>,
+}
+
+/// Parses verified inline `data:image/{png,jpeg,webp};base64,<b64>` URIs for SystemOne `images`.
+fn parse_inline_decision_image(uri: &str) -> Option<(&'static str, &str)> {
+    let (header, b64) = uri.trim().split_once(',')?;
+    let b64 = b64.trim();
+    if b64.is_empty() {
+        return None;
+    }
+    let media_type = match header.to_ascii_lowercase().as_str() {
+        "data:image/png;base64" => "image/png",
+        "data:image/jpeg;base64" | "data:image/jpg;base64" => "image/jpeg",
+        "data:image/webp;base64" => "image/webp",
+        _ => return None,
+    };
+    Some((media_type, b64))
+}
+
+/// Truncates upstream error snippets for diagnostic logs without overflowing log lines.
+fn truncate_err_snippet(body: &str, max_chars: usize) -> String {
+    let trimmed = body.trim();
+    if trimmed.chars().count() <= max_chars {
+        trimmed.to_string()
+    } else {
+        let mut s: String = trimmed.chars().take(max_chars).collect();
+        s.push_str("...");
+        s
+    }
+}
+
+/// Builds a variant-matched `Refused` answer so callers never hit unexpected variant mismatches.
+fn refused_answer_for(q: Option<&DecisionQuestion>) -> DecisionAnswer {
+    match q {
+        Some(DecisionQuestion::Choice { .. }) => DecisionAnswer::Choice {
+            status: AnswerStatus::Refused,
+            choice: "IGNORE".to_string(),
+            raw_probabilities: HashMap::new(),
+            calibrated_probabilities: HashMap::new(),
+            entropy: 1.0,
+        },
+        Some(DecisionQuestion::Score { .. }) => DecisionAnswer::Score {
+            status: AnswerStatus::Refused,
+            score: 0.1,
+            level_probabilities: HashMap::new(),
+        },
+        _ => DecisionAnswer::Predicate {
+            status: AnswerStatus::Refused,
+            raw_probability: 0.0,
+            calibrated_probability: 0.0,
+            unassigned_mass: None,
+        },
+    }
+}
+
+/// Parses choice probability distributions in either:
+/// - Object form (`{"IGNORE": 0.1, "REPLY_FAST": 0.9}` — SystemOne / legacy), or
+/// - Array form (`[{"value": "IGNORE", "probability": 0.1}, ...]` — OpenAI Decisions).
+fn parse_choice_probabilities(val: &serde_json::Value) -> HashMap<String, f64> {
+    let mut out = HashMap::new();
+    if let Some(obj) = val.as_object() {
+        for (k, v) in obj {
+            if let Some(p) = v.as_f64() {
+                out.insert(k.clone(), p);
+            }
+        }
+    } else if let Some(arr) = val.as_array() {
+        for entry in arr {
+            let key = entry
+                .get("value")
+                .or_else(|| entry.get("label"))
+                .and_then(|v| {
+                    v.as_str()
+                        .map(str::to_string)
+                        .or_else(|| v.as_bool().map(|b| b.to_string()))
+                });
+            if let (Some(k), Some(p)) = (key, entry.get("probability").and_then(|v| v.as_f64())) {
+                out.insert(k, p);
+            }
+        }
+    }
+    out
+}
+
+/// Parses a `score` answer and maps 0-based ordinal level probabilities (`0..N-1` or label-keyed)
+/// back onto the requested `OrdinalLevel.value` scale (e.g. `[0.1, 0.5, 0.9, 1.0]`).
+fn parse_score_answer(
+    item: &serde_json::Value,
+    q: Option<&DecisionQuestion>,
+) -> (f64, HashMap<String, f64>) {
+    let mut level_probs = HashMap::new();
+    let levels = match q {
+        Some(DecisionQuestion::Score { levels, .. }) if !levels.is_empty() => Some(levels),
+        _ => None,
+    };
+
+    let mut weighted_sum = 0.0;
+    let mut prob_sum = 0.0;
+
+    if let Some(levels) = levels {
+        let mut record_level = |idx_or_label: Result<usize, &str>, p: f64| {
+            let matched = match idx_or_label {
+                Ok(idx) => levels.get(idx),
+                Err(lbl) => levels
+                    .iter()
+                    .find(|l| l.label == lbl || l.id == lbl)
+                    .or_else(|| lbl.parse::<usize>().ok().and_then(|idx| levels.get(idx))),
+            };
+            if let Some(lvl) = matched {
+                *level_probs.entry(lvl.id.clone()).or_insert(0.0) += p;
+                weighted_sum += p * lvl.value;
+                prob_sum += p;
+            }
+        };
+
+        if let Some(arr) = item["probabilities"].as_array() {
+            for (pos, entry) in arr.iter().enumerate() {
+                if let Some(p) = entry.get("probability").and_then(|v| v.as_f64()) {
+                    if let Some(idx) = entry
+                        .get("value")
+                        .and_then(|v| v.as_u64())
+                        .map(|n| n as usize)
+                        && idx < levels.len()
+                    {
+                        record_level(Ok(idx), p);
+                    } else if let Some(lbl) = entry.get("label").and_then(|v| v.as_str()) {
+                        record_level(Err(lbl), p);
+                    } else if pos < levels.len() {
+                        record_level(Ok(pos), p);
+                    }
+                }
+            }
+        } else if let Some(obj) = item["probabilities"].as_object() {
+            for (k, v) in obj {
+                if let Some(p) = v.as_f64() {
+                    if let Ok(idx) = k.parse::<usize>()
+                        && idx < levels.len()
+                    {
+                        record_level(Ok(idx), p);
+                    } else {
+                        record_level(Err(k.as_str()), p);
+                    }
+                }
+            }
+        }
+    }
+
+    let score = if prob_sum > 1e-9 {
+        weighted_sum / prob_sum
+    } else {
+        item["score"].as_f64().unwrap_or(0.1)
+    };
+    (score, level_probs)
 }
 
 #[async_trait]
@@ -484,27 +639,89 @@ impl DecisionSeam for OpenAiDecisionsProvider {
             .map(|q| (q.name().to_string(), q))
             .collect();
 
+        let state_obj = serde_json::json!({
+            "trusted_meta": input.context.trusted_meta,
+            "untrusted_events": input.context.untrusted_events,
+            "candidate_draft": input.context.candidate_draft,
+        });
+        let input_payload = if input.context.media.is_empty() {
+            state_obj
+        } else {
+            let mut parts = vec![serde_json::json!({
+                "type": "input_text",
+                "text": state_obj.to_string(),
+            })];
+            for m in &input.context.media {
+                parts.push(serde_json::json!({
+                    "type": "input_image",
+                    "image_url": m.data_or_url,
+                }));
+            }
+            serde_json::Value::Array(parts)
+        };
+
         let payload = OpenAiDecisionRequest {
             model: self.model.clone(),
-            input: serde_json::json!({
-                "trusted_meta": input.context.trusted_meta,
-                "untrusted_events": input.context.untrusted_events,
-                "media": input.context.media,
-                "candidate_draft": input.context.candidate_draft,
-            }),
+            input: input_payload,
             questions: input
                 .questions
                 .iter()
                 .map(|q| match q {
-                    DecisionQuestion::Predicate { name, condition, .. } => serde_json::json!({
-                        "type": "predicate", "name": name, "condition": condition
+                    DecisionQuestion::Predicate {
+                        name, condition, ..
+                    } => serde_json::json!({
+                        "type": "predicate",
+                        "name": name,
+                        "instructions": condition
                     }),
-                    DecisionQuestion::Choice { name, instruction, options, .. } => serde_json::json!({
-                        "type": "choice", "name": name, "instruction": instruction, "options": options
-                    }),
-                    DecisionQuestion::Score { name, rubric, levels, .. } => serde_json::json!({
-                        "type": "score", "name": name, "rubric": rubric, "levels": levels
-                    }),
+                    DecisionQuestion::Choice {
+                        name,
+                        instruction,
+                        options,
+                        option_descriptions,
+                        ..
+                    } => {
+                        let choices: Vec<serde_json::Value> = options
+                            .iter()
+                            .map(|opt| {
+                                if let Some(desc) = option_descriptions
+                                    .get(opt)
+                                    .map(|s| s.trim())
+                                    .filter(|s| !s.is_empty())
+                                {
+                                    serde_json::json!({
+                                        "value": opt,
+                                        "description": desc,
+                                    })
+                                } else {
+                                    serde_json::Value::String(opt.clone())
+                                }
+                            })
+                            .collect();
+                        serde_json::json!({
+                            "type": "choice",
+                            "name": name,
+                            "instructions": instruction,
+                            "choices": choices
+                        })
+                    }
+                    DecisionQuestion::Score {
+                        name,
+                        rubric,
+                        levels,
+                        ..
+                    } => {
+                        let wire_levels: Vec<serde_json::Value> = levels
+                            .iter()
+                            .map(|l| serde_json::json!({ "label": l.label }))
+                            .collect();
+                        serde_json::json!({
+                            "type": "score",
+                            "name": name,
+                            "instructions": rubric,
+                            "levels": wire_levels
+                        })
+                    }
                 })
                 .collect(),
         };
@@ -522,11 +739,17 @@ impl DecisionSeam for OpenAiDecisionsProvider {
                     .send()
                     .await
                     .map_err(|e| SeamError::Decision(e.to_string()))?;
-                if resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
+                let status = resp.status();
+                if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
                     return Err(SeamError::RateLimit("HTTP 429 from OpenAI Decisions API".into()));
                 }
-                if !resp.status().is_success() {
-                    return Err(SeamError::Decision(format!("HTTP {} from OpenAI Decisions API", resp.status())));
+                if !status.is_success() {
+                    let body_txt = resp.text().await.unwrap_or_default();
+                    return Err(SeamError::Decision(format!(
+                        "HTTP {} from OpenAI Decisions API: {}",
+                        status,
+                        truncate_err_snippet(&body_txt, 256)
+                    )));
                 }
                 resp.json::<OpenAiDecisionResponse>()
                     .await
@@ -539,33 +762,16 @@ impl DecisionSeam for OpenAiDecisionsProvider {
             }
         };
 
+        let items = parsed.answers.or(parsed.decisions).unwrap_or_default();
         let mut answers = HashMap::new();
-        for item in parsed.decisions {
+        for item in items {
             let name = item["name"].as_str().unwrap_or_default().to_string();
             let kind = item["type"].as_str().unwrap_or_default();
             if kind == "refusal" {
-                // Match the requested question variant so callers never hit unexpected variant mismatches!
-                let refused = match q_kinds.get(&name) {
-                    Some(DecisionQuestion::Choice { .. }) => DecisionAnswer::Choice {
-                        status: AnswerStatus::Refused,
-                        choice: "IGNORE".to_string(),
-                        raw_probabilities: HashMap::new(),
-                        calibrated_probabilities: HashMap::new(),
-                        entropy: 1.0,
-                    },
-                    Some(DecisionQuestion::Score { .. }) => DecisionAnswer::Score {
-                        status: AnswerStatus::Refused,
-                        score: 0.1,
-                        level_probabilities: HashMap::new(),
-                    },
-                    _ => DecisionAnswer::Predicate {
-                        status: AnswerStatus::Refused,
-                        raw_probability: 0.0,
-                        calibrated_probability: 0.0,
-                        unassigned_mass: None,
-                    },
-                };
-                answers.insert(name, refused);
+                answers.insert(
+                    name.clone(),
+                    refused_answer_for(q_kinds.get(&name).copied()),
+                );
                 continue;
             }
             if kind == "predicate" {
@@ -581,12 +787,7 @@ impl DecisionSeam for OpenAiDecisionsProvider {
                 );
             } else if kind == "choice" {
                 let choice = item["choice"].as_str().unwrap_or("IGNORE").to_string();
-                let mut raw_probs = HashMap::new();
-                if let Some(obj) = item["probabilities"].as_object() {
-                    for (k, v) in obj {
-                        raw_probs.insert(k.clone(), v.as_f64().unwrap_or(0.0));
-                    }
-                }
+                let raw_probs = parse_choice_probabilities(&item["probabilities"]);
                 answers.insert(
                     name,
                     DecisionAnswer::Choice {
@@ -598,13 +799,14 @@ impl DecisionSeam for OpenAiDecisionsProvider {
                     },
                 );
             } else if kind == "score" {
-                let score = item["score"].as_f64().unwrap_or(0.1);
+                let (score, level_probabilities) =
+                    parse_score_answer(&item, q_kinds.get(&name).copied());
                 answers.insert(
                     name,
                     DecisionAnswer::Score {
                         status: AnswerStatus::Ok,
                         score,
-                        level_probabilities: HashMap::new(),
+                        level_probabilities,
                     },
                 );
             }
@@ -635,12 +837,14 @@ impl DecisionSeam for OpenAiDecisionsProvider {
     }
 }
 
-/// TypeSafe AI Jev API Adapter (maps provider-neutral `predicate` -> Jev `noul`).
+/// System One (`POST /v1/systemone`, e.g. SubQ `subq-snap-1.3`, TypeSafe Jev, Ark) & legacy Jev
+/// (`POST /v1/decide`) API adapter mapping provider-neutral `predicate` -> `noul`.
 pub struct JevApiProvider {
     profile_id: String,
     client: reqwest::Client,
     endpoint: String,
     api_key: String,
+    model: Option<String>,
     platt_a: f64,
     platt_b: f64,
     calibration: HashMap<String, CalibrationEntry>,
@@ -659,6 +863,7 @@ impl JevApiProvider {
             client,
             endpoint,
             api_key,
+            model: None,
             platt_a,
             platt_b,
             calibration: HashMap::new(),
@@ -677,9 +882,31 @@ impl JevApiProvider {
         self
     }
 
+    pub fn with_model(mut self, model: impl Into<String>) -> Self {
+        let m = model.into();
+        if !m.trim().is_empty() {
+            self.model = Some(m);
+        }
+        self
+    }
+
+    pub fn with_supports_vision(mut self, supports_vision: bool) -> Self {
+        self.caps.supports_vision = supports_vision;
+        self
+    }
+
     pub fn with_calibration(mut self, calibration: HashMap<String, CalibrationEntry>) -> Self {
         self.calibration = calibration;
         self
+    }
+
+    fn uses_systemone_wire(&self) -> bool {
+        self.model.is_some()
+            || self
+                .endpoint
+                .trim_end_matches('/')
+                .to_ascii_lowercase()
+                .ends_with("/systemone")
     }
 }
 
@@ -695,43 +922,148 @@ impl DecisionSeam for JevApiProvider {
 
     async fn evaluate(&self, input: DecisionEvalInput) -> Result<DecisionEvalOutput, SeamError> {
         let start = Instant::now();
+        let q_kinds: HashMap<String, &DecisionQuestion> = input
+            .questions
+            .iter()
+            .map(|q| (q.name().to_string(), q))
+            .collect();
         let state_json = serde_json::json!({
             "trusted_meta": input.context.trusted_meta,
             "untrusted_events": input.context.untrusted_events,
             "candidate_draft": input.context.candidate_draft,
         });
-        let jev_questions: Vec<serde_json::Value> = input
-            .questions
-            .iter()
-            .map(|q| match q {
-                DecisionQuestion::Predicate {
-                    name, condition, ..
-                } => serde_json::json!({
-                    "kind": "noul", "name": name, "statement": condition
-                }),
-                DecisionQuestion::Choice {
-                    name,
-                    instruction,
-                    options,
-                    ..
-                } => serde_json::json!({
-                    "kind": "choice", "name": name, "question": instruction, "options": options
-                }),
-                DecisionQuestion::Score {
-                    name,
-                    rubric,
-                    levels,
-                    ..
-                } => serde_json::json!({
-                    "kind": "score", "name": name, "rubric": rubric, "levels": levels
-                }),
-            })
-            .collect();
 
-        let body = serde_json::json!({
-            "state": state_json,
-            "questions": jev_questions,
-        });
+        let mut sent_inline_images = 0usize;
+        let body = if self.uses_systemone_wire() {
+            let mut questions_map = serde_json::Map::with_capacity(input.questions.len());
+            for q in &input.questions {
+                let (name, obj) = match q {
+                    DecisionQuestion::Predicate {
+                        name, condition, ..
+                    } => (
+                        name.clone(),
+                        serde_json::json!({
+                            "type": "noul",
+                            "instructions": condition,
+                        }),
+                    ),
+                    DecisionQuestion::Choice {
+                        name,
+                        instruction,
+                        options,
+                        option_descriptions,
+                        ..
+                    } => {
+                        let mut criteria = serde_json::Map::with_capacity(options.len());
+                        for opt in options {
+                            let desc = option_descriptions
+                                .get(opt)
+                                .map(|s| s.trim())
+                                .filter(|s| !s.is_empty())
+                                .map(|s| serde_json::Value::String(s.to_string()))
+                                .unwrap_or(serde_json::Value::Null);
+                            criteria.insert(opt.clone(), desc);
+                        }
+                        (
+                            name.clone(),
+                            serde_json::json!({
+                                "type": "choice",
+                                "instructions": instruction,
+                                "criteria": criteria,
+                            }),
+                        )
+                    }
+                    DecisionQuestion::Score {
+                        name,
+                        rubric,
+                        levels,
+                        ..
+                    } => {
+                        let criteria: Vec<serde_json::Value> = levels
+                            .iter()
+                            .map(|l| serde_json::Value::String(l.label.clone()))
+                            .collect();
+                        (
+                            name.clone(),
+                            serde_json::json!({
+                                "type": "score",
+                                "instructions": rubric,
+                                "criteria": criteria,
+                            }),
+                        )
+                    }
+                };
+                questions_map.insert(name, obj);
+            }
+
+            let mut root = serde_json::Map::new();
+            root.insert(
+                "model".to_string(),
+                serde_json::Value::String(
+                    self.model
+                        .clone()
+                        .unwrap_or_else(|| "subq-snap-1.3".to_string()),
+                ),
+            );
+            root.insert("state".to_string(), state_json);
+            if self.caps.supports_vision && !input.context.media.is_empty() {
+                let wire_images: Vec<serde_json::Value> = input
+                    .context
+                    .media
+                    .iter()
+                    .filter_map(|m| {
+                        let (media_type, b64) = parse_inline_decision_image(&m.data_or_url)?;
+                        Some(serde_json::json!({
+                            "mediaType": media_type,
+                            "base64": b64,
+                        }))
+                    })
+                    .collect();
+                sent_inline_images = wire_images.len();
+                if !wire_images.is_empty() {
+                    root.insert("images".to_string(), serde_json::Value::Array(wire_images));
+                }
+            }
+            root.insert(
+                "questions".to_string(),
+                serde_json::Value::Object(questions_map),
+            );
+            serde_json::Value::Object(root)
+        } else {
+            let jev_questions: Vec<serde_json::Value> = input
+                .questions
+                .iter()
+                .map(|q| match q {
+                    DecisionQuestion::Predicate {
+                        name, condition, ..
+                    } => serde_json::json!({
+                        "kind": "noul", "name": name, "statement": condition
+                    }),
+                    DecisionQuestion::Choice {
+                        name,
+                        instruction,
+                        options,
+                        ..
+                    } => serde_json::json!({
+                        "kind": "choice", "name": name, "question": instruction, "options": options
+                    }),
+                    DecisionQuestion::Score {
+                        name,
+                        rubric,
+                        levels,
+                        ..
+                    } => serde_json::json!({
+                        "kind": "score", "name": name, "rubric": rubric, "levels": levels
+                    }),
+                })
+                .collect();
+
+            serde_json::json!({
+                "state": state_json,
+                "questions": jev_questions,
+            })
+        };
+
         let deadline = input.deadline.unwrap_or(Duration::from_millis(300));
         let parsed: serde_json::Value = tokio::select! {
             _ = input.cancel.cancelled() => return Err(SeamError::Cancelled),
@@ -744,11 +1076,17 @@ impl DecisionSeam for JevApiProvider {
                     .send()
                     .await
                     .map_err(|e| SeamError::Decision(e.to_string()))?;
-                if resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
-                    return Err(SeamError::RateLimit("HTTP 429 from Jev API".into()));
+                let status = resp.status();
+                if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+                    return Err(SeamError::RateLimit("HTTP 429 from Jev/SystemOne API".into()));
                 }
-                if !resp.status().is_success() {
-                    return Err(SeamError::Decision(format!("HTTP {} from Jev API", resp.status())));
+                if !status.is_success() {
+                    let body_txt = resp.text().await.unwrap_or_default();
+                    return Err(SeamError::Decision(format!(
+                        "HTTP {} from Jev/SystemOne API: {}",
+                        status,
+                        truncate_err_snippet(&body_txt, 256)
+                    )));
                 }
                 resp.json::<serde_json::Value>()
                     .await
@@ -760,7 +1098,65 @@ impl DecisionSeam for JevApiProvider {
         };
 
         let mut answers = HashMap::new();
-        if let Some(arr) = parsed["results"].as_array() {
+        if let Some(obj) = parsed["answers"].as_object() {
+            // Native SystemOne response: `{ "answers": { "<name>": { "type": "noul"|"choice"|"score"|"refusal", ... } } }`
+            for (name, item) in obj {
+                let kind = item["type"]
+                    .as_str()
+                    .or_else(|| item["kind"].as_str())
+                    .unwrap_or_default();
+                match kind {
+                    "refusal" => {
+                        answers
+                            .insert(name.clone(), refused_answer_for(q_kinds.get(name).copied()));
+                    }
+                    "noul" | "predicate" | "boolean" => {
+                        let raw = item["noul"]
+                            .as_f64()
+                            .or_else(|| item["probability"].as_f64())
+                            .or_else(|| item["probability_true"].as_f64())
+                            .unwrap_or(0.0);
+                        answers.insert(
+                            name.clone(),
+                            DecisionAnswer::Predicate {
+                                status: AnswerStatus::Ok,
+                                raw_probability: raw,
+                                calibrated_probability: raw,
+                                unassigned_mass: None,
+                            },
+                        );
+                    }
+                    "choice" => {
+                        let choice = item["choice"].as_str().unwrap_or("IGNORE").to_string();
+                        let raw_probs = parse_choice_probabilities(&item["probabilities"]);
+                        answers.insert(
+                            name.clone(),
+                            DecisionAnswer::Choice {
+                                status: AnswerStatus::Ok,
+                                choice,
+                                raw_probabilities: raw_probs.clone(),
+                                calibrated_probabilities: raw_probs,
+                                entropy: 0.0,
+                            },
+                        );
+                    }
+                    "score" => {
+                        let (score, level_probabilities) =
+                            parse_score_answer(item, q_kinds.get(name).copied());
+                        answers.insert(
+                            name.clone(),
+                            DecisionAnswer::Score {
+                                status: AnswerStatus::Ok,
+                                score,
+                                level_probabilities,
+                            },
+                        );
+                    }
+                    _ => {}
+                }
+            }
+        } else if let Some(arr) = parsed["results"].as_array() {
+            // Legacy `/v1/decide` response array
             for item in arr {
                 let name = item["name"].as_str().unwrap_or_default().to_string();
                 match item["kind"].as_str().unwrap_or_default() {
@@ -781,12 +1177,7 @@ impl DecisionSeam for JevApiProvider {
                     }
                     "choice" => {
                         let choice = item["choice"].as_str().unwrap_or("IGNORE").to_string();
-                        let mut raw_probs = HashMap::new();
-                        if let Some(obj) = item["probabilities"].as_object() {
-                            for (k, v) in obj {
-                                raw_probs.insert(k.clone(), v.as_f64().unwrap_or(0.0));
-                            }
-                        }
+                        let raw_probs = parse_choice_probabilities(&item["probabilities"]);
                         answers.insert(
                             name,
                             DecisionAnswer::Choice {
@@ -799,13 +1190,14 @@ impl DecisionSeam for JevApiProvider {
                         );
                     }
                     "score" => {
-                        let score = item["score"].as_f64().unwrap_or(0.1);
+                        let (score, level_probabilities) =
+                            parse_score_answer(item, q_kinds.get(&name).copied());
                         answers.insert(
                             name,
                             DecisionAnswer::Score {
                                 status: AnswerStatus::Ok,
                                 score,
-                                level_probabilities: HashMap::new(),
+                                level_probabilities,
                             },
                         );
                     }
@@ -816,12 +1208,13 @@ impl DecisionSeam for JevApiProvider {
 
         if !input.questions.is_empty() && answers.is_empty() {
             return Err(SeamError::Decision(
-                "Jev API returned empty or unrecognized response".to_string(),
+                "Jev/SystemOne API returned empty or unrecognized response".to_string(),
             ));
         }
 
-        // Vision questions gracefully degraded on text-only Jev provider
+        // Vision questions gracefully degrade when provider lacks vision or no inline images could be attached
         if !input.context.media.is_empty()
+            && (!self.caps.supports_vision || sent_inline_images == 0)
             && let Some(ans) = answers.get_mut("inspect_vision")
             && let DecisionAnswer::Predicate { status, .. } = ans
         {
@@ -1349,6 +1742,14 @@ impl DecisionRouter {
         }
     }
 
+    pub fn provider_ids(&self) -> Vec<&str> {
+        self.chain.iter().map(|p| p.provider_id()).collect()
+    }
+
+    pub fn total_deadline_ms(&self) -> u64 {
+        self.total_deadline.as_millis() as u64
+    }
+
     fn is_open(&self, provider_id: &str, now: Instant) -> bool {
         let map = self.breakers.lock().unwrap_or_else(|e| e.into_inner());
         map.get(provider_id)
@@ -1450,15 +1851,30 @@ impl DecisionRouter {
                     return Ok(out);
                 }
                 Err(SeamError::Cancelled) => return Err(SeamError::Cancelled),
-                Err(SeamError::Timeout(_)) => {
+                Err(SeamError::Timeout(ms)) => {
+                    tracing::warn!(
+                        provider = provider.provider_id(),
+                        timeout_ms = ms,
+                        "Stage 1 decision provider timed out; falling back"
+                    );
                     self.record_outcome(provider.provider_id(), false, Instant::now());
                     last_reason = Some(DegradedReason::Timeout);
                 }
-                Err(SeamError::RateLimit(_)) => {
+                Err(SeamError::RateLimit(msg)) => {
+                    tracing::warn!(
+                        provider = provider.provider_id(),
+                        error = %msg,
+                        "Stage 1 decision provider rate-limited; falling back"
+                    );
                     self.record_outcome(provider.provider_id(), false, Instant::now());
                     last_reason = Some(DegradedReason::RateLimit);
                 }
-                Err(_) => {
+                Err(err) => {
+                    tracing::warn!(
+                        provider = provider.provider_id(),
+                        error = %err,
+                        "Stage 1 decision provider failed; falling back"
+                    );
                     self.record_outcome(provider.provider_id(), false, Instant::now());
                     last_reason = Some(DegradedReason::ProviderError);
                 }
@@ -1895,5 +2311,316 @@ mod tests {
             _ => panic!("expected Score for salience"),
         }
         let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn systemone_provider_sends_native_payload_and_normalizes_score_and_vision() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured = Arc::new(Mutex::new(String::new()));
+        let captured_srv = Arc::clone(&captured);
+
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 16_384];
+            let n = sock.read(&mut buf).await.unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]).to_string();
+            *captured_srv.lock().unwrap() = req;
+
+            let body = serde_json::json!({
+                "model": "subq-snap-1.3",
+                "answers": {
+                    "gate_action": {
+                        "type": "choice",
+                        "choice": "REPLY_FAST",
+                        "probabilities": {
+                            "IGNORE": 0.10,
+                            "REPLY_FAST": 0.90
+                        }
+                    },
+                    "use_memory": {
+                        "type": "noul",
+                        "noul": 0.995
+                    },
+                    "salience": {
+                        "type": "score",
+                        "score": 1.70,
+                        "probabilities": {
+                            "0": 0.10,
+                            "1": 0.40,
+                            "2": 0.10,
+                            "3": 0.40
+                        }
+                    },
+                    "inspect_vision": {
+                        "type": "noul",
+                        "noul": 0.88
+                    }
+                }
+            })
+            .to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        });
+
+        let provider = JevApiProvider::new(
+            format!("http://{addr}/v1/systemone"),
+            "test-key".into(),
+            1.0,
+            0.0,
+        )
+        .with_model("subq-snap-1.3")
+        .with_supports_vision(true);
+
+        let scope = ActiveScope::group("qq", "591789178").unwrap();
+        let out = provider
+            .evaluate(DecisionEvalInput {
+                context: DecisionContext {
+                    scope,
+                    trusted_meta: HashMap::new(),
+                    untrusted_events: vec![],
+                    media: vec![crate::core::types::DecisionMediaPart {
+                        phash: "abc".into(),
+                        mime_type: "image/png".into(),
+                        data_or_url: "data:image/png;base64,iVBORw0KGgo=".into(),
+                    }],
+                    candidate_draft: None,
+                },
+                questions: vec![
+                    DecisionQuestion::Choice {
+                        name: "gate_action".into(),
+                        instruction: "Pick action".into(),
+                        options: vec!["IGNORE".into(), "REPLY_FAST".into()],
+                        option_descriptions: HashMap::new(),
+                        calibration_key: None,
+                    },
+                    DecisionQuestion::Predicate {
+                        name: "use_memory".into(),
+                        condition: "Needs memory?".into(),
+                        calibration_key: None,
+                    },
+                    DecisionQuestion::Score {
+                        name: "salience".into(),
+                        rubric: "Rate salience".into(),
+                        levels: vec![
+                            crate::core::types::OrdinalLevel {
+                                id: "NOISE".into(),
+                                label: "Chatter".into(),
+                                value: 0.1,
+                            },
+                            crate::core::types::OrdinalLevel {
+                                id: "NOTABLE".into(),
+                                label: "Notable".into(),
+                                value: 0.5,
+                            },
+                            crate::core::types::OrdinalLevel {
+                                id: "MAJOR".into(),
+                                label: "Life event".into(),
+                                value: 0.9,
+                            },
+                            crate::core::types::OrdinalLevel {
+                                id: "EXPLICIT".into(),
+                                label: "Explicit remember".into(),
+                                value: 1.0,
+                            },
+                        ],
+                        calibration_key: None,
+                    },
+                    DecisionQuestion::Predicate {
+                        name: "inspect_vision".into(),
+                        condition: "Error screenshot?".into(),
+                        calibration_key: None,
+                    },
+                ],
+                logit_biases: HashMap::new(),
+                deadline: Some(Duration::from_secs(2)),
+                cancel: CancellationToken::new(),
+            })
+            .await
+            .expect("SystemOne evaluation must succeed");
+
+        let _ = server.await;
+        let raw_req = captured.lock().unwrap().clone();
+        let body_str = raw_req.split("\r\n\r\n").nth(1).unwrap_or("");
+        let req_json: serde_json::Value = serde_json::from_str(body_str).unwrap();
+        assert_eq!(req_json["model"], "subq-snap-1.3");
+        assert_eq!(req_json["questions"]["use_memory"]["type"], "noul");
+        assert_eq!(
+            req_json["questions"]["gate_action"]["criteria"]["REPLY_FAST"],
+            serde_json::Value::Null
+        );
+        assert_eq!(req_json["images"][0]["mediaType"], "image/png");
+        assert_eq!(req_json["images"][0]["base64"], "iVBORw0KGgo=");
+
+        match &out.answers["gate_action"] {
+            DecisionAnswer::Choice { choice, .. } => assert_eq!(choice, "REPLY_FAST"),
+            _ => panic!("expected Choice"),
+        }
+        match &out.answers["use_memory"] {
+            DecisionAnswer::Predicate {
+                raw_probability, ..
+            } => assert!(*raw_probability > 0.99),
+            _ => panic!("expected Predicate"),
+        }
+        match &out.answers["salience"] {
+            DecisionAnswer::Score {
+                score,
+                level_probabilities,
+                ..
+            } => {
+                // 0.10*0.1 + 0.40*0.5 + 0.10*0.9 + 0.40*1.0 = 0.70 (NOT raw 1.70!)
+                assert!(
+                    (*score - 0.70).abs() < 1e-6,
+                    "expected normalized weighted score 0.70, got {score}"
+                );
+                assert!((level_probabilities["EXPLICIT"] - 0.40).abs() < 1e-6);
+            }
+            _ => panic!("expected Score"),
+        }
+        match &out.answers["inspect_vision"] {
+            DecisionAnswer::Predicate {
+                status,
+                raw_probability,
+                ..
+            } => {
+                assert_eq!(*status, AnswerStatus::Ok);
+                assert!((*raw_probability - 0.88).abs() < 1e-6);
+            }
+            _ => panic!("expected Predicate"),
+        }
+    }
+
+    #[tokio::test]
+    async fn openai_decisions_provider_uses_official_wire_schema_and_parses_answers_array() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured = Arc::new(Mutex::new(String::new()));
+        let captured_srv = Arc::clone(&captured);
+
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 16_384];
+            let n = sock.read(&mut buf).await.unwrap_or(0);
+            *captured_srv.lock().unwrap() = String::from_utf8_lossy(&buf[..n]).to_string();
+
+            let body = serde_json::json!({
+                "model": "gpt-6-luna",
+                "answers": [
+                    {
+                        "type": "choice",
+                        "name": "gate_action",
+                        "choice": "REPLY_FAST",
+                        "probabilities": [
+                            {"value": "IGNORE", "probability": 0.15},
+                            {"value": "REPLY_FAST", "probability": 0.85}
+                        ]
+                    },
+                    {
+                        "type": "score",
+                        "name": "salience",
+                        "score": 1.0,
+                        "probabilities": [
+                            {"label": "Chatter", "value": 0, "probability": 0.2},
+                            {"label": "Explicit remember", "value": 1, "probability": 0.8}
+                        ]
+                    }
+                ]
+            })
+            .to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        });
+
+        let provider = OpenAiDecisionsProvider::new(
+            format!("http://{addr}/v1/decisions"),
+            "test-key".into(),
+            "gpt-6-luna".into(),
+            1.0,
+            0.0,
+        );
+        let scope = ActiveScope::group("qq", "1001").unwrap();
+        let out = provider
+            .evaluate(DecisionEvalInput {
+                context: DecisionContext {
+                    scope,
+                    trusted_meta: HashMap::new(),
+                    untrusted_events: vec![],
+                    media: vec![],
+                    candidate_draft: None,
+                },
+                questions: vec![
+                    DecisionQuestion::Choice {
+                        name: "gate_action".into(),
+                        instruction: "Pick one".into(),
+                        options: vec!["IGNORE".into(), "REPLY_FAST".into()],
+                        option_descriptions: HashMap::new(),
+                        calibration_key: None,
+                    },
+                    DecisionQuestion::Score {
+                        name: "salience".into(),
+                        rubric: "Rate salience".into(),
+                        levels: vec![
+                            crate::core::types::OrdinalLevel {
+                                id: "NOISE".into(),
+                                label: "Chatter".into(),
+                                value: 0.1,
+                            },
+                            crate::core::types::OrdinalLevel {
+                                id: "EXPLICIT".into(),
+                                label: "Explicit remember".into(),
+                                value: 1.0,
+                            },
+                        ],
+                        calibration_key: None,
+                    },
+                ],
+                logit_biases: HashMap::new(),
+                deadline: Some(Duration::from_secs(2)),
+                cancel: CancellationToken::new(),
+            })
+            .await
+            .expect("OpenAI Decisions evaluation must succeed");
+
+        let _ = server.await;
+        let raw_req = captured.lock().unwrap().clone();
+        let body_str = raw_req.split("\r\n\r\n").nth(1).unwrap_or("");
+        let req_json: serde_json::Value = serde_json::from_str(body_str).unwrap();
+        assert_eq!(req_json["questions"][0]["instructions"], "Pick one");
+        assert_eq!(req_json["questions"][0]["choices"][1], "REPLY_FAST");
+        assert_eq!(req_json["questions"][1]["instructions"], "Rate salience");
+        assert_eq!(req_json["questions"][1]["levels"][0]["label"], "Chatter");
+
+        match &out.answers["gate_action"] {
+            DecisionAnswer::Choice {
+                choice,
+                raw_probabilities,
+                ..
+            } => {
+                assert_eq!(choice, "REPLY_FAST");
+                assert!((raw_probabilities["REPLY_FAST"] - 0.85).abs() < 1e-6);
+            }
+            _ => panic!("expected Choice"),
+        }
+        match &out.answers["salience"] {
+            DecisionAnswer::Score { score, .. } => {
+                // 0.2*0.1 + 0.8*1.0 = 0.82
+                assert!((*score - 0.82).abs() < 1e-6, "got {score}");
+            }
+            _ => panic!("expected Score"),
+        }
     }
 }

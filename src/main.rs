@@ -89,9 +89,13 @@ fn build_decision_router(
     is_example_fallback: bool,
 ) -> Arc<DecisionRouter> {
     let mut chain: Vec<Arc<dyn DecisionSeam>> = Vec::new();
-    let deadline_ms = cfg
-        .map(|c| c.decision_router.live_deadline_ms)
-        .unwrap_or(300);
+    let deadline_ms = env_non_empty("DECISION_DEADLINE_MS")
+        .and_then(|v| v.parse::<u64>().ok())
+        .map(|ms| ms.clamp(100, 15_000))
+        .unwrap_or_else(|| {
+            cfg.map(|c| c.decision_router.live_deadline_ms)
+                .unwrap_or(300)
+        });
     let breaker_cfg = cfg
         .map(|c| c.decision_router.circuit_breaker.clone())
         .unwrap_or_default();
@@ -125,19 +129,29 @@ fn build_decision_router(
         match kind {
             "openai-decisions" | "decision-openai-luna" => {
                 // Skip hardcoded example OpenAI Decisions when operator only set CUSTOM_GATEWAY_BASE_URL
+                let explicit_ep = env_non_empty("OPENAI_DECISIONS_ENDPOINT");
                 if is_example_fallback
                     && env_non_empty("CUSTOM_GATEWAY_BASE_URL").is_some()
-                    && env_non_empty("OPENAI_DECISIONS_ENDPOINT").is_none()
+                    && explicit_ep.is_none()
                 {
                     continue;
                 }
-                let api_key = resolved
-                    .as_ref()
-                    .map(|r| r.api_key.clone())
-                    .filter(|k| !k.is_empty())
-                    .or_else(|| env_non_empty("OPENAI_API_KEY"));
+                let api_key = env_non_empty("OPENAI_DECISIONS_API_KEY")
+                    .or_else(|| {
+                        resolved
+                            .as_ref()
+                            .map(|r| r.api_key.clone())
+                            .filter(|k| !k.is_empty())
+                    })
+                    .or_else(|| env_non_empty("OPENAI_API_KEY"))
+                    .or_else(|| {
+                        explicit_ep
+                            .as_ref()
+                            .and_then(|_| env_non_empty("CUSTOM_GATEWAY_API_KEY"))
+                    });
                 if let Some(api_key) = api_key {
-                    let endpoint = env_non_empty("OPENAI_DECISIONS_ENDPOINT")
+                    let endpoint = explicit_ep
+                        .map(|ep| join_protocol_url(&ep, "openai-decisions"))
                         .or_else(|| resolved.as_ref().map(|r| r.endpoint.clone()))
                         .unwrap_or_else(|| "https://api.openai.com/v1/decisions".to_string());
                     let model = env_non_empty("OPENAI_DECISIONS_MODEL")
@@ -150,21 +164,65 @@ fn build_decision_router(
                     ));
                 }
             }
-            "jev-api" | "decision-jev" => {
-                let api_key = resolved
+            "jev-api" | "systemone" | "decision-jev" => {
+                let explicit_ep = env_non_empty("JEV_ENDPOINT");
+                let explicit_model =
+                    env_non_empty("JEV_MODEL").or_else(|| env_non_empty("SYSTEMONE_MODEL"));
+                let custom_gw_sys1 = explicit_model
                     .as_ref()
-                    .map(|r| r.api_key.clone())
-                    .filter(|k| !k.is_empty())
-                    .or_else(|| env_non_empty("JEV_API_KEY"));
+                    .and_then(|_| env_non_empty("CUSTOM_GATEWAY_BASE_URL"))
+                    .map(|base| join_protocol_url(&base, "systemone"));
+                let has_explicit_target = explicit_ep.is_some() || custom_gw_sys1.is_some();
+
+                let api_key = env_non_empty("JEV_API_KEY")
+                    .or_else(|| {
+                        resolved
+                            .as_ref()
+                            .map(|r| r.api_key.clone())
+                            .filter(|k| !k.is_empty())
+                    })
+                    .or_else(|| {
+                        if has_explicit_target {
+                            env_non_empty("CUSTOM_GATEWAY_API_KEY").or(Some(String::new()))
+                        } else {
+                            None
+                        }
+                    });
                 if let Some(api_key) = api_key {
-                    let endpoint = env_non_empty("JEV_ENDPOINT")
+                    let endpoint = explicit_ep
+                        .map(|ep| {
+                            if explicit_model.is_some() || kind == "systemone" {
+                                join_protocol_url(&ep, "systemone")
+                            } else {
+                                join_protocol_url(&ep, "jev-api")
+                            }
+                        })
+                        .or(custom_gw_sys1)
                         .or_else(|| resolved.as_ref().map(|r| r.endpoint.clone()))
                         .unwrap_or_else(|| "https://api.typesafe.ai/v1/decide".to_string());
-                    chain.push(Arc::new(
-                        JevApiProvider::new(endpoint, api_key, pa, pb)
-                            .with_profile_id(id.clone())
-                            .with_calibration(per_key_cal),
-                    ));
+                    let model =
+                        explicit_model.or_else(|| resolved.as_ref().and_then(|r| r.model.clone()));
+                    let supports_vision = match env_non_empty("JEV_SUPPORTS_VISION") {
+                        Some(v) => {
+                            matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on")
+                        }
+                        None => {
+                            profile.is_some_and(|p| p.supports_vision)
+                                || model.as_deref().is_some_and(|m| {
+                                    let low = m.to_ascii_lowercase();
+                                    low.starts_with("subq-snap")
+                                        || low.starts_with("gemini-decision")
+                                })
+                        }
+                    };
+                    let mut provider = JevApiProvider::new(endpoint, api_key, pa, pb)
+                        .with_profile_id(id.clone())
+                        .with_supports_vision(supports_vision)
+                        .with_calibration(per_key_cal);
+                    if let Some(m) = model {
+                        provider = provider.with_model(m);
+                    }
+                    chain.push(Arc::new(provider));
                 }
             }
             "llm-as-jev" | "decision-local-logprobs" => {
@@ -212,11 +270,17 @@ fn build_decision_router(
     if !has_system0 {
         chain.push(Arc::new(System0RulesProvider::new()));
     }
-    Arc::new(DecisionRouter::with_breaker_config(
+    let router = Arc::new(DecisionRouter::with_breaker_config(
         chain,
         Duration::from_millis(deadline_ms),
         breaker_cfg,
-    ))
+    ));
+    tracing::info!(
+        providers = ?router.provider_ids(),
+        deadline_ms = router.total_deadline_ms(),
+        "configured Stage 1 DecisionRouter"
+    );
+    router
 }
 
 fn env_non_empty(name: &str) -> Option<String> {
