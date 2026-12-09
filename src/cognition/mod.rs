@@ -2350,7 +2350,7 @@ impl SocialEngine {
                                     .unwrap_or_default();
                                 let (forward_snippet, forward_media) = forward_context
                                     .as_ref()
-                                    .map(|fc| fc.extract_reply_summary_and_media(1_200, 4))
+                                    .map(|fc| fc.extract_reply_summary_and_media(480, 4))
                                     .unwrap_or((None, Vec::new()));
                                 let media = if !existing_media.is_empty() {
                                     existing_media
@@ -3437,12 +3437,12 @@ impl SocialEngine {
             if ev.kind != InboundEventKind::Message {
                 continue;
             }
-            for att in &mut ev.attachments {
+            let mut enrich_att = |att: &mut AttachmentRef, sighting_eid: Option<&str>| {
                 if !matches!(
                     att.kind,
                     AttachmentKind::Sticker | AttachmentKind::Image | AttachmentKind::Animation
                 ) {
-                    continue;
+                    return;
                 }
                 if let Some(uid) = att
                     .file_unique_id
@@ -3455,9 +3455,29 @@ impl SocialEngine {
                     att.summary = Some(hint.summary_text);
                     if hint.is_known_active_sticker {
                         att.kind = AttachmentKind::Sticker;
-                    } else {
-                        sightings.push((hint.sha256, ev.event_id.clone()));
+                    } else if let Some(eid) = sighting_eid {
+                        sightings.push((hint.sha256, eid.to_string()));
                     }
+                }
+            };
+            let ev_id = ev.event_id.clone();
+            for att in &mut ev.attachments {
+                enrich_att(att, Some(&ev_id));
+            }
+            if let Some(fc) = ev.forward_context.as_mut() {
+                for item in &mut fc.items {
+                    for att in &mut item.attachments {
+                        enrich_att(att, Some(&ev_id));
+                    }
+                }
+            }
+            if let Some(rc) = ev.reply_context.as_mut()
+                && !rc.unavailable_or_recalled
+            {
+                let target_eid = (!rc.is_external && !rc.target_event_id.is_empty())
+                    .then(|| rc.target_event_id.clone());
+                for att in &mut rc.media {
+                    enrich_att(att, target_eid.as_deref());
                 }
             }
         }
@@ -3690,40 +3710,54 @@ impl SocialEngine {
                     ));
                 }
                 // Quoted media resolution (OpenClaw #22079 / Hermes #37970):
-                // check adapter-hydrated `rc.media` first, then `recent_media_cache` for `(scope, target_id)`.
-                let mut found_quoted_media = false;
-                for a in &rc.media {
-                    if let Some((part, _)) = extract_vision_candidate(a) {
-                        push_media(&mut raw_media, None, a.file_unique_id.clone(), part, true);
-                        found_quoted_media = true;
-                    } else if let Some(st_eng) = self.stickers.as_ref()
-                        && let Some(uid) = a
-                            .file_unique_id
-                            .as_deref()
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                        && let Some(hint) = st_eng.lookup_l0_by_unique_id(scope, uid, host_now_ms())
-                        && hint.is_complex_detail
-                        && let Some(tp) = hint.cached_thumb_path.as_deref()
-                        && let Some((mime, data_uri)) = st_eng.read_cached_thumb_data_uri(tp)
-                    {
-                        push_media(
-                            &mut raw_media,
-                            None,
-                            a.file_unique_id.clone(),
-                            DecisionMediaPart {
-                                phash: a.phash.clone().unwrap_or_default(),
-                                mime_type: mime,
-                                data_or_url: data_uri,
-                            },
-                            true,
-                        );
-                        found_quoted_media = true;
-                    }
-                }
-                if !found_quoted_media {
-                    for cached in self.get_recent_media(&scope_key, &rc.target_event_id) {
+                // check in-RAM `recent_media_cache` FIRST (0 HTTP downloads on repeated quotes,
+                // already scrubbed on Recall), then fall back to adapter-hydrated `rc.media`
+                // while binding `source_event_id` to `rc.target_event_id` so downloaded bytes
+                // populate `recent_media_cache` & L2 disk thumbnail cache cleanly.
+                let cache_target_eid = (!rc.is_external && !rc.target_event_id.is_empty())
+                    .then(|| rc.target_event_id.clone());
+                let cached_target_media = cache_target_eid
+                    .as_deref()
+                    .map(|tid| self.get_recent_media(&scope_key, tid))
+                    .unwrap_or_default();
+                if !cached_target_media.is_empty() {
+                    for cached in cached_target_media {
                         push_media(&mut raw_media, None, None, cached, true);
+                    }
+                } else {
+                    for a in &rc.media {
+                        if let Some((part, _)) = extract_vision_candidate(a) {
+                            push_media(
+                                &mut raw_media,
+                                cache_target_eid.clone(),
+                                a.file_unique_id.clone(),
+                                part,
+                                true,
+                            );
+                        } else if let Some(st_eng) = self.stickers.as_ref()
+                            && let Some(uid) = a
+                                .file_unique_id
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            && let Some(hint) =
+                                st_eng.lookup_l0_by_unique_id(scope, uid, host_now_ms())
+                            && hint.is_complex_detail
+                            && let Some(tp) = hint.cached_thumb_path.as_deref()
+                            && let Some((mime, data_uri)) = st_eng.read_cached_thumb_data_uri(tp)
+                        {
+                            push_media(
+                                &mut raw_media,
+                                cache_target_eid.clone(),
+                                a.file_unique_id.clone(),
+                                DecisionMediaPart {
+                                    phash: a.phash.clone().unwrap_or_default(),
+                                    mime_type: mime,
+                                    data_or_url: data_uri,
+                                },
+                                true,
+                            );
+                        }
                     }
                 }
             }

@@ -20,7 +20,7 @@ use futures_util::{SinkExt, StreamExt};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{Semaphore, mpsc, oneshot};
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
@@ -38,6 +38,24 @@ const MAX_FORWARD_ITEMS: usize = 20;
 const MAX_FORWARD_TOTAL_CHARS: usize = 3_000;
 const BOT_GROUP_CARD_TTL: Duration = Duration::from_secs(600);
 const MAX_OWN_SENT_MSG_IDS: usize = 256;
+const MAX_FORWARD_CACHE_ENTRIES: usize = 64;
+const FORWARD_CACHE_TTL: Duration = Duration::from_secs(900);
+const MAX_REPLY_MSG_CACHE_ENTRIES: usize = 64;
+const REPLY_MSG_CACHE_TTL: Duration = Duration::from_secs(600);
+
+#[derive(Clone)]
+struct CachedForward {
+    items: Vec<ForwardedItem>,
+    truncated: bool,
+    cached_at: Instant,
+}
+
+#[derive(Clone)]
+struct CachedReplyMsg {
+    reply_context: ReplyContext,
+    is_bot_author: bool,
+    cached_at: Instant,
+}
 
 #[derive(Clone)]
 pub struct OneBotV11Config {
@@ -106,6 +124,11 @@ pub struct OneBotV11Adapter {
     /// events (e.g. Karta link previews when NapCat `reportSelfMessage` is enabled) can be
     /// passively recorded without duplicating `just-martin`'s own replies.
     own_sent_msg_ids: Mutex<VecDeque<String>>,
+    /// Bounded TTL cache for expanded `get_forward_msg` payloads keyed by `forward_id` (`resid`).
+    forward_cache: Mutex<VecDeque<(String, CachedForward)>>,
+    /// Bounded TTL cache for `get_msg` reply hydration keyed strictly by `(scope_key, target_event_id)`.
+    /// Always gated behind SQLite `lookup_reply_target` tombstone checks AND evicted on recall notices.
+    reply_msg_cache: Mutex<VecDeque<((String, String), CachedReplyMsg)>>,
 }
 
 struct InFlightRefreshGuard<'a> {
@@ -139,7 +162,98 @@ impl OneBotV11Adapter {
             bot_identity,
             refreshing_group_cards: Mutex::new(HashSet::new()),
             own_sent_msg_ids: Mutex::new(VecDeque::new()),
+            forward_cache: Mutex::new(VecDeque::new()),
+            reply_msg_cache: Mutex::new(VecDeque::new()),
         }
+    }
+
+    fn get_cached_forward(&self, forward_id: &str) -> Option<(Vec<ForwardedItem>, bool)> {
+        let now = Instant::now();
+        let mut cache = self.forward_cache.lock().unwrap_or_else(|e| e.into_inner());
+        cache.retain(|(_, entry)| now.duration_since(entry.cached_at) < FORWARD_CACHE_TTL);
+        cache
+            .iter()
+            .find(|(k, _)| k == forward_id)
+            .map(|(_, entry)| (entry.items.clone(), entry.truncated))
+    }
+
+    fn put_cached_forward(&self, forward_id: &str, items: &[ForwardedItem], truncated: bool) {
+        if forward_id.trim().is_empty() || items.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        let mut cache = self.forward_cache.lock().unwrap_or_else(|e| e.into_inner());
+        cache.retain(|(k, entry)| {
+            k != forward_id && now.duration_since(entry.cached_at) < FORWARD_CACHE_TTL
+        });
+        while cache.len() >= MAX_FORWARD_CACHE_ENTRIES {
+            cache.pop_front();
+        }
+        cache.push_back((
+            forward_id.to_string(),
+            CachedForward {
+                items: items.to_vec(),
+                truncated,
+                cached_at: now,
+            },
+        ));
+    }
+
+    fn get_cached_reply_msg(
+        &self,
+        scope_key: &str,
+        target_event_id: &str,
+    ) -> Option<(ReplyContext, bool)> {
+        let now = Instant::now();
+        let mut cache = self
+            .reply_msg_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        cache.retain(|(_, entry)| now.duration_since(entry.cached_at) < REPLY_MSG_CACHE_TTL);
+        cache
+            .iter()
+            .find(|((sc, eid), _)| sc == scope_key && eid == target_event_id)
+            .map(|(_, entry)| (entry.reply_context.clone(), entry.is_bot_author))
+    }
+
+    fn put_cached_reply_msg(
+        &self,
+        scope_key: &str,
+        target_event_id: &str,
+        rc: &ReplyContext,
+        is_bot_author: bool,
+    ) {
+        if scope_key.is_empty() || target_event_id.is_empty() || rc.unavailable_or_recalled {
+            return;
+        }
+        let now = Instant::now();
+        let mut cache = self
+            .reply_msg_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        cache.retain(|((sc, eid), entry)| {
+            !(sc == scope_key && eid == target_event_id)
+                && now.duration_since(entry.cached_at) < REPLY_MSG_CACHE_TTL
+        });
+        while cache.len() >= MAX_REPLY_MSG_CACHE_ENTRIES {
+            cache.pop_front();
+        }
+        cache.push_back((
+            (scope_key.to_string(), target_event_id.to_string()),
+            CachedReplyMsg {
+                reply_context: rc.clone(),
+                is_bot_author,
+                cached_at: now,
+            },
+        ));
+    }
+
+    fn evict_cached_reply_msg(&self, scope_key: &str, target_event_id: &str) {
+        let mut cache = self
+            .reply_msg_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        cache.retain(|((sc, eid), _)| !(sc == scope_key && eid == target_event_id));
     }
 
     fn remember_own_sent_msg_id(&self, msg_id: Option<&str>) {
@@ -497,20 +611,28 @@ impl OneBotV11Adapter {
             && fc.items.is_empty()
             && let Some(fid) = fc.forward_id.clone()
         {
-            let mut visited = HashSet::new();
-            let mut total_chars = 0_usize;
-            let mut items = Vec::new();
-            let mut truncated = false;
-            self.expand_forward_chain(
-                &fid,
-                0,
-                &mut visited,
-                &mut items,
-                &mut total_chars,
-                &mut truncated,
-                cancel,
-            )
-            .await;
+            let (items, truncated) = if let Some(cached) = self.get_cached_forward(&fid) {
+                cached
+            } else {
+                let mut visited = HashSet::new();
+                let mut total_chars = 0_usize;
+                let mut items = Vec::new();
+                let mut truncated = false;
+                self.expand_forward_chain(
+                    &fid,
+                    0,
+                    &mut visited,
+                    &mut items,
+                    &mut total_chars,
+                    &mut truncated,
+                    cancel,
+                )
+                .await;
+                if !items.is_empty() {
+                    self.put_cached_forward(&fid, &items, truncated);
+                }
+                (items, truncated)
+            };
             if !items.is_empty() {
                 fc.origin_label = format!("合并转发({}条)", items.len());
                 fc.items = items;
@@ -558,6 +680,14 @@ impl OneBotV11Adapter {
         fail_soft_unavailable: bool,
         cancel: &CancellationToken,
     ) {
+        let scope_key = ev.scope.to_key();
+        if let Some((cached_rc, is_bot_author)) = self.get_cached_reply_msg(&scope_key, rid) {
+            if is_bot_author && !ev.is_single_message_forward() && !ev.is_automatic_forward() {
+                ev.mentions_bot = true;
+            }
+            ev.reply_context = Some(cached_rc);
+            return;
+        }
         let res = self
             .call_action_bounded(
                 "get_msg",
@@ -607,20 +737,29 @@ impl OneBotV11Adapter {
                     if fc.items.is_empty()
                         && let Some(fid) = fc.forward_id.clone()
                     {
-                        let mut visited = HashSet::new();
-                        let mut total_chars = 0_usize;
-                        let mut items = Vec::new();
-                        let mut truncated = false;
-                        self.expand_forward_chain(
-                            &fid,
-                            0,
-                            &mut visited,
-                            &mut items,
-                            &mut total_chars,
-                            &mut truncated,
-                            cancel,
-                        )
-                        .await;
+                        let (items, truncated) = if let Some(cached) = self.get_cached_forward(&fid)
+                        {
+                            cached
+                        } else {
+                            let mut visited = HashSet::new();
+                            let mut total_chars = 0_usize;
+                            let mut items = Vec::new();
+                            let mut truncated = false;
+                            self.expand_forward_chain(
+                                &fid,
+                                0,
+                                &mut visited,
+                                &mut items,
+                                &mut total_chars,
+                                &mut truncated,
+                                cancel,
+                            )
+                            .await;
+                            if !items.is_empty() {
+                                self.put_cached_forward(&fid, &items, truncated);
+                            }
+                            (items, truncated)
+                        };
                         if !items.is_empty() {
                             fc.items = items;
                             fc.truncated = truncated;
@@ -644,7 +783,7 @@ impl OneBotV11Adapter {
                     }
                 }
 
-                ev.reply_context = Some(ReplyContext {
+                let rc = ReplyContext {
                     target_event_id: rid.to_string(),
                     author_id,
                     author_name,
@@ -654,7 +793,9 @@ impl OneBotV11Adapter {
                     is_external: false,
                     unavailable_or_recalled: false,
                     media,
-                });
+                };
+                self.put_cached_reply_msg(&scope_key, rid, &rc, is_bot_author);
+                ev.reply_context = Some(rc);
             }
             Err(_) => {
                 // Target recalled or evicted from NTQQ cache -> fail soft to unavailable marker
@@ -1448,13 +1589,15 @@ impl AdapterSeam for OneBotV11Adapter {
                         } else {
                             self.cfg.default_group_member_tier
                         };
+                        let scope = ActiveScope::group("qq", &gid)
+                            .map_err(|e| SeamError::Adapter(e.to_string()))?;
+                        self.evict_cached_reply_msg(&scope.to_key(), &target_id);
                         Ok(InboundEvent {
                             event_id: format!("recall-{target_id}-{ts}"),
                             seq: None,
                             ts,
                             platform: "qq".to_string(),
-                            scope: ActiveScope::group("qq", &gid)
-                                .map_err(|e| SeamError::Adapter(e.to_string()))?,
+                            scope,
                             channel_id: gid,
                             actor_id: operator_id.clone(),
                             actor_name: operator_id,
@@ -1473,13 +1616,15 @@ impl AdapterSeam for OneBotV11Adapter {
                     "friend_recall" => {
                         let target_id = json_id_to_string(&raw["message_id"])
                             .ok_or_else(|| SeamError::Adapter("missing message_id".to_string()))?;
+                        let scope = ActiveScope::private("qq", &user_id)
+                            .map_err(|e| SeamError::Adapter(e.to_string()))?;
+                        self.evict_cached_reply_msg(&scope.to_key(), &target_id);
                         Ok(InboundEvent {
                             event_id: format!("recall-{target_id}-{ts}"),
                             seq: None,
                             ts,
                             platform: "qq".to_string(),
-                            scope: ActiveScope::private("qq", &user_id)
-                                .map_err(|e| SeamError::Adapter(e.to_string()))?,
+                            scope,
                             channel_id: user_id.clone(),
                             actor_id: user_id.clone(),
                             actor_name: user_id,
@@ -2861,6 +3006,11 @@ mod tests {
             }
         ]);
 
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let get_msg_calls = Arc::new(AtomicUsize::new(0));
+        let get_forward_calls = Arc::new(AtomicUsize::new(0));
+        let get_msg_calls_c = Arc::clone(&get_msg_calls);
+        let get_forward_calls_c = Arc::clone(&get_forward_calls);
         let multimsg_clone = multimsg_json.clone();
         let forward_nodes_clone = forward_nodes.clone();
         let srv = tokio::spawn(async move {
@@ -2873,6 +3023,7 @@ mod tests {
                 let req = String::from_utf8_lossy(&buf[..n]);
                 let first_line = req.lines().next().unwrap_or("");
                 let body = if first_line.contains("/get_msg") {
+                    get_msg_calls_c.fetch_add(1, Ordering::SeqCst);
                     serde_json::json!({
                         "status": "ok",
                         "retcode": 0,
@@ -2889,6 +3040,7 @@ mod tests {
                 } else if first_line.contains("/get_forward_msg")
                     && req.contains("resid-karta-xhs-1321749054")
                 {
+                    get_forward_calls_c.fetch_add(1, Ordering::SeqCst);
                     serde_json::json!({
                         "status": "ok",
                         "retcode": 0,
@@ -3072,6 +3224,36 @@ mod tests {
             }
             other => panic!("expected ReplyLookup::Found with forward_context, got {other:?}"),
         }
+
+        assert_eq!(
+            get_msg_calls.load(Ordering::SeqCst),
+            1,
+            "repeated quote of same target must hit reply_msg_cache with 0 extra get_msg RPCs"
+        );
+        assert_eq!(
+            get_forward_calls.load(Ordering::SeqCst),
+            1,
+            "direct forward and repeated quotes with same resid must hit forward_cache with 0 extra get_forward_msg RPCs"
+        );
+
+        // Case 4: `group_recall` immediately evicts `reply_msg_cache` so recalled messages never resurrect from RAM!
+        let _recall_ev = adapter
+            .parse_inbound(serde_json::json!({
+                "post_type": "notice",
+                "notice_type": "group_recall",
+                "time": 1_700_001_020,
+                "group_id": 591789178_i64,
+                "user_id": 38890001_i64,
+                "operator_id": 38890001_i64,
+                "message_id": 1321749054_i64
+            }))
+            .unwrap();
+        assert!(
+            adapter
+                .get_cached_reply_msg(&scope.to_key(), "1321749054")
+                .is_none(),
+            "group_recall must immediately evict reply_msg_cache entry"
+        );
 
         srv.abort();
     }

@@ -9,10 +9,13 @@
 
 use crate::core::seams::{SearchDepth, SearchInput, SearchOutput, SearchResultItem, SearchSeam};
 use async_trait::async_trait;
-use std::sync::Arc;
-use std::time::Duration;
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 const MAX_SEARCH_RESPONSE_BYTES: usize = 512 * 1024;
+const MAX_SEARCH_CACHE_ENTRIES: usize = 64;
+const SEARCH_CACHE_TTL: Duration = Duration::from_secs(600);
 
 /// Pure-Rust RFC 3986 query percent-encoder (zero extra crates).
 pub fn percent_encode_query(input: &str) -> String {
@@ -399,10 +402,42 @@ impl SearchSeam for PerplexityAgentSearchProvider {
     }
 }
 
-/// Ordered multi-provider Web Search router with transparent failover.
+#[derive(Clone, PartialEq, Eq)]
+struct SearchCacheKey {
+    normalized_query: String,
+    depth: u8,
+    max_results: usize,
+}
+
+#[derive(Clone)]
+struct CachedSearchEntry {
+    output: SearchOutput,
+    cached_at: Instant,
+}
+
+fn make_search_cache_key(input: &SearchInput) -> SearchCacheKey {
+    let normalized_query = input
+        .query
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase();
+    let depth = match input.depth {
+        SearchDepth::Basic => 0,
+        SearchDepth::Advanced => 1,
+    };
+    SearchCacheKey {
+        normalized_query,
+        depth,
+        max_results: input.max_results.clamp(1, 10),
+    }
+}
+
+/// Ordered multi-provider Web Search router with transparent failover and bounded TTL query cache.
 pub struct FallbackSearchRouter {
     label: String,
     providers: Vec<Arc<dyn SearchSeam>>,
+    cache: Mutex<VecDeque<(SearchCacheKey, CachedSearchEntry)>>,
 }
 
 impl FallbackSearchRouter {
@@ -412,11 +447,48 @@ impl FallbackSearchRouter {
             .map(|p| p.provider_id())
             .collect::<Vec<_>>()
             .join("->");
-        Self { label, providers }
+        Self {
+            label,
+            providers,
+            cache: Mutex::new(VecDeque::new()),
+        }
     }
 
     pub fn is_empty(&self) -> bool {
         self.providers.is_empty()
+    }
+
+    fn get_cached(&self, key: &SearchCacheKey) -> Option<SearchOutput> {
+        let now = Instant::now();
+        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        cache.retain(|(_, entry)| now.duration_since(entry.cached_at) < SEARCH_CACHE_TTL);
+        cache
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, entry)| entry.output.clone())
+    }
+
+    fn put_cached(&self, key: SearchCacheKey, output: &SearchOutput) {
+        if key.normalized_query.is_empty()
+            || (output.items.is_empty() && output.synthesized_answer.is_none())
+        {
+            return;
+        }
+        let now = Instant::now();
+        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        cache.retain(|(k, entry)| {
+            k != &key && now.duration_since(entry.cached_at) < SEARCH_CACHE_TTL
+        });
+        while cache.len() >= MAX_SEARCH_CACHE_ENTRIES {
+            cache.pop_front();
+        }
+        cache.push_back((
+            key,
+            CachedSearchEntry {
+                output: output.clone(),
+                cached_at: now,
+            },
+        ));
     }
 }
 
@@ -434,13 +506,27 @@ impl SearchSeam for FallbackSearchRouter {
         if self.providers.is_empty() {
             return Err("web_search is not configured".to_string());
         }
+        let cache_key = make_search_cache_key(&input);
+        if !cache_key.normalized_query.is_empty()
+            && let Some(cached) = self.get_cached(&cache_key)
+        {
+            tracing::debug!(
+                provider = %cached.provider_used,
+                query = %cache_key.normalized_query,
+                "web_search hit TTL cache"
+            );
+            return Ok(cached);
+        }
         let mut last_err = String::from("all search providers failed");
         for (idx, provider) in self.providers.iter().enumerate() {
             if input.cancel.is_cancelled() {
                 return Err("cancelled".to_string());
             }
             match provider.search(input.clone()).await {
-                Ok(out) => return Ok(out),
+                Ok(out) => {
+                    self.put_cached(cache_key, &out);
+                    return Ok(out);
+                }
                 Err(err) => {
                     if err == "cancelled" {
                         return Err(err);
@@ -700,5 +786,88 @@ mod tests {
         assert_eq!(p_out.items[0].url, "https://docs.perplexity.ai/agent");
 
         srv.abort();
+    }
+
+    #[tokio::test]
+    async fn search_router_caches_normalized_queries_and_never_caches_errors() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingSearch {
+            calls: Arc<AtomicUsize>,
+            fail_first: bool,
+        }
+
+        #[async_trait]
+        impl SearchSeam for CountingSearch {
+            fn provider_id(&self) -> &str {
+                "counting-tavily"
+            }
+
+            async fn search(&self, input: SearchInput) -> Result<SearchOutput, String> {
+                let n = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+                if self.fail_first && n == 1 {
+                    return Err("transient upstream 503".to_string());
+                }
+                Ok(SearchOutput {
+                    provider_used: "counting-tavily".to_string(),
+                    items: vec![SearchResultItem {
+                        title: format!("Result for {}", input.query.trim()),
+                        url: "https://example.com/1".to_string(),
+                        snippet: "cached snippet".to_string(),
+                    }],
+                    synthesized_answer: None,
+                })
+            }
+        }
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let router = FallbackSearchRouter::new(vec![Arc::new(CountingSearch {
+            calls: Arc::clone(&calls),
+            fail_first: true,
+        })]);
+
+        // First call fails -> must NOT be cached
+        assert!(
+            router
+                .search(SearchInput {
+                    query: "Rust   2026".into(),
+                    max_results: 3,
+                    depth: SearchDepth::Basic,
+                    cancel: CancellationToken::new(),
+                })
+                .await
+                .is_err()
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // Second call succeeds -> cached
+        let out1 = router
+            .search(SearchInput {
+                query: "Rust   2026".into(),
+                max_results: 3,
+                depth: SearchDepth::Basic,
+                cancel: CancellationToken::new(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(out1.items.len(), 1);
+
+        // Third call with different spacing/casing -> hits TTL cache (zero extra upstream calls!)
+        let out2 = router
+            .search(SearchInput {
+                query: "  rust 2026 ".into(),
+                max_results: 3,
+                depth: SearchDepth::Basic,
+                cancel: CancellationToken::new(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            2,
+            "normalized identical query must hit TTL cache"
+        );
+        assert_eq!(out2.items[0].url, "https://example.com/1");
     }
 }
