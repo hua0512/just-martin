@@ -1316,8 +1316,23 @@ impl SocialEngine {
                     ..
                 })
             );
-        let mut inspect_vision_triggered = if safe_media.is_empty() {
+        let is_reply_or_delegate = matches!(
+            gate_action,
+            GateAction::ReplyFast | GateAction::DelegateTask | GateAction::DelegateArtifact
+        );
+        let inspect_vision_triggered = if safe_media.is_empty() {
             false
+        } else if is_reply_or_delegate
+            && primary_tier >= TrustTier::Member
+            && has_inspectable_media
+        {
+            // System 0 already fetched & verified these uncached (or complex-detail) inspectable
+            // images/quoted photos/storyboards, and Stage 1 already committed to replying or
+            // delegating this frame — NEVER withhold them from Stage 2 Vision (which causes blind
+            // "图没看清" replies on image+text bursts when `inspect_vision < vision_threshold`).
+            // Un-cached stickers (`has_inspectable_media == false`) still require Stage 1's
+            // `inspect_vision >= vision_threshold` so casual stickers don't needlessly hit Vision.
+            true
         } else if stage1_supports_vision {
             matches!(
                 dec_out.answers.get("inspect_vision"),
@@ -1328,22 +1343,12 @@ impl SocialEngine {
                 }) if *calibrated_probability >= vision_threshold
             )
         } else {
-            // Text-only Stage 1 providers (`LlmAsJev`, `Jev`, `System0Rules`) cannot inspect images:
-            // route explicitly addressed (`DM` or `@bot` / reply-to-bot) `>= Member` turns with real
-            // images, quoted images, or video thumbnails directly to `LlmTier::Vision` (which falls
-            // back cleanly to `LlmTier::Fast` if System 2 rejects multimodal input). Unaddressed
-            // ambient group images stay Fail-Closed!
-            matches!(
-                gate_action,
-                GateAction::ReplyFast | GateAction::DelegateTask | GateAction::DelegateArtifact
-            ) && (frame.scope.is_private() || mentions_bot)
-                && primary_tier >= TrustTier::Member
-                && has_inspectable_media
+            false
         };
 
         // Prevent blind cross-talk on pure media-only frames (e.g. a user posts only an image
-        // without text): if Stage 1 chose to reply, either attach the actual image(s) to Stage 2
-        // Vision OR downgrade unaddressed blind frames with zero visual context to `Ignore`.
+        // without text) whose image failed to resolve: downgrade unaddressed blind frames with
+        // zero visual context to `Ignore`.
         let frame_has_textual_content =
             msg_events
                 .iter()
@@ -1367,25 +1372,20 @@ impl SocialEngine {
                             .iter()
                             .any(|a| a.summary.as_deref().is_some_and(|s| !s.trim().is_empty())))
                 });
-        if matches!(
-            gate_action,
-            GateAction::ReplyFast | GateAction::DelegateTask | GateAction::DelegateArtifact
-        ) && !frame_has_textual_content
+        if is_reply_or_delegate
+            && !frame_has_textual_content
+            && !inspect_vision_triggered
+            && l1_cached_media_summaries.is_empty()
+            && !mentions_bot
+            && !frame.scope.is_private()
         {
-            if !safe_media.is_empty() && has_inspectable_media {
-                inspect_vision_triggered = true;
-            } else if l1_cached_media_summaries.is_empty()
-                && !mentions_bot
-                && !frame.scope.is_private()
-            {
-                tracing::info!(
-                    scope = %frame.scope,
-                    primary_event_id = %primary_ev.event_id,
-                    "downgraded blind unaddressed media-only turn to Ignore"
-                );
-                gate_action = GateAction::Ignore;
-                slow_slot_guard = None;
-            }
+            tracing::info!(
+                scope = %frame.scope,
+                primary_event_id = %primary_ev.event_id,
+                "downgraded blind unaddressed media-only turn to Ignore"
+            );
+            gate_action = GateAction::Ignore;
+            slow_slot_guard = None;
         }
 
         let salience = match dec_out.answers.get("salience") {
@@ -6322,6 +6322,115 @@ mod tests {
             captured.lock().unwrap()[1].1,
             1,
             "media-only REPLY_FAST turn must attach safe_media to Stage 2 Vision even when inspect_vision < 0.78"
+        );
+
+        // 2b. Mixed image + follow-up text burst (e.g. `[image]` + `"这b能不能别吹了"`) with
+        //     `mentions_bot = false` and low `inspect_vision = 0.20` MUST STILL attach `safe_media`
+        //     to Stage 2 Vision instead of replying blindly ("图没看清")!
+        let mut burst_img_att = AttachmentRef::new(AttachmentKind::Image);
+        burst_img_att.mime_type = Some("image/png".into());
+        burst_img_att.url = Some("data:image/png;base64,iVBORw0KGgoAAAANSUhEUg==".into());
+        let mixed_burst_frame = EventFrame {
+            frame_id: "f-img-plus-text".into(),
+            platform: "qq".into(),
+            scope: group.clone(),
+            channel_id: "591789178".into(),
+            started_at: ts_now + 14_000,
+            closed_at: ts_now + 17_000,
+            events: vec![
+                InboundEvent {
+                    event_id: "ev-burst-img".into(),
+                    seq: None,
+                    ts: ts_now + 14_000,
+                    platform: "qq".into(),
+                    scope: group.clone(),
+                    channel_id: "591789178".into(),
+                    actor_id: "123723119".into(),
+                    actor_name: "烟花".into(),
+                    trust_tier: TrustTier::Member,
+                    kind: InboundEventKind::Message,
+                    text: None,
+                    reply_to_event_id: None,
+                    target_event_id: None,
+                    mentions_bot: false,
+                    attachments: vec![burst_img_att],
+                    reply_context: None,
+                    forward_context: None,
+                    media_group_id: None,
+                },
+                InboundEvent {
+                    event_id: "ev-burst-text".into(),
+                    seq: None,
+                    ts: ts_now + 17_000,
+                    platform: "qq".into(),
+                    scope: group.clone(),
+                    channel_id: "591789178".into(),
+                    actor_id: "123723119".into(),
+                    actor_name: "烟花".into(),
+                    trust_tier: TrustTier::Member,
+                    kind: InboundEventKind::Message,
+                    text: Some("这b能不能别吹了".into()),
+                    reply_to_event_id: None,
+                    target_event_id: None,
+                    mentions_bot: false,
+                    attachments: vec![],
+                    reply_context: None,
+                    forward_context: None,
+                    media_group_id: None,
+                },
+            ],
+        };
+        engine
+            .handle_frame(&mixed_burst_frame, None, true, CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(
+            captured.lock().unwrap()[2].1,
+            1,
+            "image+text REPLY_FAST burst must attach safe_media to Stage 2 Vision even when inspect_vision < 0.78"
+        );
+
+        // 2c. Casual un-cached static sticker + text with low `inspect_vision = 0.20` stays
+        //     text-only (`has_inspectable_media == false`), avoiding unnecessary Vision calls.
+        let mut sticker_att = AttachmentRef::new(AttachmentKind::Sticker);
+        sticker_att.mime_type = Some("image/webp".into());
+        sticker_att.url = Some("data:image/webp;base64,UklGRh4AAABXRUJQVlA4TBEAAAAvAAAAAAfQ//73v/+BiOh/AAA=".into());
+        let sticker_text_frame = EventFrame {
+            frame_id: "f-sticker-plus-text".into(),
+            platform: "qq".into(),
+            scope: group.clone(),
+            channel_id: "591789178".into(),
+            started_at: ts_now + 18_000,
+            closed_at: ts_now + 18_000,
+            events: vec![InboundEvent {
+                event_id: "ev-sticker-text".into(),
+                seq: None,
+                ts: ts_now + 18_000,
+                platform: "qq".into(),
+                scope: group.clone(),
+                channel_id: "591789178".into(),
+                actor_id: "123723119".into(),
+                actor_name: "烟花".into(),
+                trust_tier: TrustTier::Member,
+                kind: InboundEventKind::Message,
+                text: Some("笑死".into()),
+                reply_to_event_id: None,
+                target_event_id: None,
+                mentions_bot: false,
+                attachments: vec![sticker_att],
+                reply_context: None,
+                forward_context: None,
+                media_group_id: None,
+            }],
+        };
+        engine
+            .handle_frame(&sticker_text_frame, None, true, CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(
+            captured.lock().unwrap()[3].1,
+            0,
+            "un-cached static sticker + text with low inspect_vision must not needlessly hit Vision"
         );
 
         // 3. Unaddressed media-only frame with NO resolvable image must downgrade to Ignore (never reply blind!)

@@ -645,7 +645,7 @@ pub(super) fn build_gate_questions(has_media: bool) -> Vec<DecisionQuestion> {
     if has_media {
         questions.push(DecisionQuestion::Predicate {
                 name: "inspect_vision".to_string(),
-                condition: "Does the attached image contain an error screenshot, document, or question requiring deep vision inspection?".to_string(),
+                condition: "Does the attached image/sticker contain visual content (screenshot, meme, photo, chart, document, or text) that must be seen to understand or answer this turn?".to_string(),
                 calibration_key: Some("gate.inspect_vision".to_string()),
             });
     }
