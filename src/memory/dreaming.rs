@@ -55,11 +55,21 @@ struct DreamPatchPayload {
 pub struct DreamingRunner {
     memory: Arc<ScopedMemoryStore>,
     llm: Arc<dyn LlmSeam>,
+    telemetry: Option<Arc<crate::telemetry::TelemetrySink>>,
 }
 
 impl DreamingRunner {
     pub fn new(memory: Arc<ScopedMemoryStore>, llm: Arc<dyn LlmSeam>) -> Self {
-        Self { memory, llm }
+        Self {
+            memory,
+            llm,
+            telemetry: None,
+        }
+    }
+
+    pub fn with_telemetry(mut self, telemetry: Option<Arc<crate::telemetry::TelemetrySink>>) -> Self {
+        self.telemetry = telemetry;
+        self
     }
 
     pub async fn run_once(
@@ -255,9 +265,27 @@ impl DreamingRunner {
                     transcript_lines.join("\n")
                 );
 
-                let llm_out = match self
-                    .llm
-                    .generate_text(GenerateTextInput {
+                if self
+                    .telemetry
+                    .as_ref()
+                    .is_some_and(|t| t.should_shed_purpose(&scope.to_key(), "dreaming"))
+                {
+                    tracing::warn!(
+                        scope = %scope.to_key(),
+                        "daily budget exceeded under shed_background_and_slow; deferring dreaming scope"
+                    );
+                    scope_errors.push(format!("{}: shed by daily budget policy", scope.to_key()));
+                    break;
+                }
+
+                let dream_attr = crate::telemetry::CallAttribution::new(
+                    run_id.clone(),
+                    scope.to_key(),
+                    "dreaming",
+                );
+                let llm_out = match crate::telemetry::with_call_attribution(
+                    dream_attr,
+                    self.llm.generate_text(GenerateTextInput {
                         tier: LlmTier::Dreaming,
                         prompt: FourZonePrompt {
                             static_prefix: system_prompt,
@@ -271,8 +299,9 @@ impl DreamingRunner {
                         max_tokens: 4_096,
                         media: Vec::new(),
                         cancel: cancel.clone(),
-                    })
-                    .await
+                    }),
+                )
+                .await
                 {
                     Ok(out) => out,
                     Err(e) => {

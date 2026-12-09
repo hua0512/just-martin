@@ -7,13 +7,14 @@
 //! stayed silent when a reply was wanted.
 
 use crate::memory::store::GateDecisionRow;
+use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 /// Below this many labels in a stratum the rate printed for it is noise, and the report says so.
 const MIN_LABELS_PER_STRATUM: usize = 30;
 
-#[derive(Debug, Default, Clone, PartialEq)]
+#[derive(Debug, Default, Clone, PartialEq, Serialize)]
 pub struct GateReport {
     pub total: usize,
     /// Decisions recorded while the bot was not allowed to speak.
@@ -229,7 +230,7 @@ impl fmt::Display for GateReport {
 /// applied inversely to `IGNORE`). This fitter therefore keeps `platt_b = 0.0` and fits
 /// `(platt_a, gate_bias)` using stratum-weighted L2-regularized logistic regression over logged
 /// pre-calibration `raw_probs`.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ProviderCalibrationFit {
     pub provider: String,
     pub total_rows: usize,
@@ -245,7 +246,7 @@ pub struct ProviderCalibrationFit {
     pub sufficient_samples: bool,
 }
 
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Default, Clone, Serialize)]
 pub struct GateCalibrationFit {
     pub min_labels_per_stratum: usize,
     pub providers: Vec<ProviderCalibrationFit>,

@@ -60,6 +60,9 @@ pub mod prelude;
 pub mod runtime;
 pub mod skills;
 pub mod stickers;
+pub mod telemetry;
+#[cfg(feature = "webui")]
+pub mod webui;
 
 pub use api::{Harness, HarnessBuilder, HarnessError, SessionHandle, StorageMode};
 pub use bootstrap::ModelSuite;

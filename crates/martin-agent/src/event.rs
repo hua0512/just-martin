@@ -88,6 +88,12 @@ pub enum AgentEvent {
         kind: String,
         message_id: Option<String>,
     },
+    /// Broadcast immediately when an authorized `Recall` tombstones an inbound event so
+    /// live SSE dashboards scrub the recalled card from browser DOM in real time.
+    EventRecalled {
+        scope: ActiveScope,
+        event_id: String,
+    },
     TurnEnd {
         run_id: String,
         step: usize,

@@ -578,3 +578,48 @@ CREATE TABLE IF NOT EXISTS proactive_state (
   consecutive_unanswered INTEGER NOT NULL DEFAULT 0,
   updated_ts             INTEGER NOT NULL DEFAULT 0
 );
+
+-- ============================================================================
+-- 12. LLM Usage Telemetry & Daily Cost Rollups (RFC-0004 Pillar 2)
+--     Batched non-blocking writes from TelemetrySink; integer micro-USD ($1 = 1,000,000).
+-- ============================================================================
+CREATE TABLE IF NOT EXISTS llm_usage_log (
+  usage_id            INTEGER PRIMARY KEY AUTOINCREMENT,
+  ts                  INTEGER NOT NULL,
+  day_utc             INTEGER NOT NULL,
+  run_id              TEXT NOT NULL,
+  scope               TEXT NOT NULL,
+  call_purpose        TEXT NOT NULL,
+  role                TEXT NOT NULL,
+  profile_id          TEXT NOT NULL,
+  model               TEXT NOT NULL,
+  input_tokens        INTEGER NOT NULL DEFAULT 0,
+  cached_tokens       INTEGER NOT NULL DEFAULT 0,
+  cache_write_tokens  INTEGER NOT NULL DEFAULT 0,
+  output_tokens       INTEGER NOT NULL DEFAULT 0,
+  cache_hit_pct       REAL NOT NULL DEFAULT 0.0,
+  latency_ms          INTEGER NOT NULL DEFAULT 0,
+  post_debounce_ms    INTEGER,
+  gate_action         TEXT,
+  est_cost_micro_usd  INTEGER NOT NULL DEFAULT 0,
+  status              TEXT NOT NULL DEFAULT 'ok' CHECK (status IN ('ok', 'error', 'cancelled'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_llm_usage_day_scope ON llm_usage_log(day_utc, scope);
+CREATE INDEX IF NOT EXISTS idx_llm_usage_ts        ON llm_usage_log(ts DESC);
+CREATE INDEX IF NOT EXISTS idx_llm_usage_role_ts   ON llm_usage_log(role, ts DESC);
+
+CREATE TABLE IF NOT EXISTS llm_usage_daily_rollup (
+  day_utc             INTEGER NOT NULL,
+  scope               TEXT NOT NULL,
+  role                TEXT NOT NULL,
+  model               TEXT NOT NULL,
+  call_count          INTEGER NOT NULL DEFAULT 0,
+  error_calls         INTEGER NOT NULL DEFAULT 0,
+  input_tokens        INTEGER NOT NULL DEFAULT 0,
+  cached_tokens       INTEGER NOT NULL DEFAULT 0,
+  cache_write_tokens  INTEGER NOT NULL DEFAULT 0,
+  output_tokens       INTEGER NOT NULL DEFAULT 0,
+  est_cost_micro_usd  INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (day_utc, scope, role, model)
+);

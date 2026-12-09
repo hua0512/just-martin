@@ -5,12 +5,15 @@
 //! binds background lifecycles to an isolated [`martin_kernel::EffectScope`].
 
 use crate::bootstrap::{DEFAULT_PERSONA, build_sticker_config_from_env, env_non_empty};
+use crate::cognition::RoleLlmRouter;
+use crate::config::{ContentLimits, ModelQuirksConfig, TelemetryBudgetConfig};
 use crate::core::seams::{EmbeddingSeam, LlmSeam};
 use crate::harness::firewall::ScopeFirewall;
 use crate::memory::store::ScopedMemoryStore;
 use crate::persona::PersonaRegistry;
 use crate::skills::mcp::McpGateway;
 use crate::stickers::{StickerEngine, StickerEngineConfig};
+use crate::telemetry::TelemetrySink;
 use async_trait::async_trait;
 use martin_agent::{AuditDecision, OutboundAuditor, Plugin, PluginContext, PluginError};
 use martin_kernel::ScopeCap;
@@ -25,6 +28,11 @@ pub struct KernelServices {
     pub memory: Arc<ScopedMemoryStore>,
     pub llm: Arc<dyn LlmSeam>,
     pub embedding: Option<Arc<dyn EmbeddingSeam>>,
+    pub telemetry: Arc<TelemetrySink>,
+    pub quirks_config: Option<Arc<ModelQuirksConfig>>,
+    pub role_router: Option<Arc<RoleLlmRouter>>,
+    pub limits: ContentLimits,
+    pub telemetry_config: TelemetryBudgetConfig,
 }
 
 /// Configured canary terms provided by [`PersonaPlugin`].
@@ -137,7 +145,8 @@ impl Plugin for StickerPlugin {
             kernel.firewall.clone(),
             Arc::clone(&kernel.llm),
             kernel.embedding.clone(),
-        );
+        )
+        .with_telemetry(Some(Arc::clone(&kernel.telemetry)));
         ctx.provide_service(engine);
         Ok(())
     }

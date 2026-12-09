@@ -286,6 +286,7 @@ pub struct StickerEngine {
     vision_single_flight: SingleFlightMap,
     recent_bot_stickers: Mutex<HashMap<String, RecentBotStickerState>>,
     daily_vision_counter: Mutex<(i64, usize)>,
+    telemetry: Option<Arc<crate::telemetry::TelemetrySink>>,
 }
 
 impl StickerEngine {
@@ -312,7 +313,13 @@ impl StickerEngine {
             vision_single_flight: Arc::new(Mutex::new(HashMap::new())),
             recent_bot_stickers: Mutex::new(HashMap::new()),
             daily_vision_counter: Mutex::new((0, 0)),
+            telemetry: None,
         }
+    }
+
+    pub fn with_telemetry(mut self, telemetry: Option<Arc<crate::telemetry::TelemetrySink>>) -> Self {
+        self.telemetry = telemetry;
+        self
     }
 
     fn media_cache_ttl_ms(&self) -> i64 {
@@ -1151,21 +1158,40 @@ impl StickerEngine {
             data_or_url: processed.thumb_data_uri,
         }];
 
+        if self
+            .telemetry
+            .as_ref()
+            .is_some_and(|t| t.should_shed_purpose(&cand.scope, "sticker_curate"))
+        {
+            tracing::warn!(
+                scope = %cand.scope,
+                phash = %cand.phash,
+                "daily budget exceeded under shed_background_and_slow; deferring sticker curation"
+            );
+            return Ok(false);
+        }
+
         if !self.try_consume_daily_vision_quota(now_ms()) {
             return Ok(false);
         }
 
-        let out = self
-            .llm
-            .generate_text(GenerateTextInput {
+        let curate_attr = crate::telemetry::CallAttribution::new(
+            format!("curate-{}", cand.phash),
+            cand.scope.clone(),
+            "sticker_curate",
+        );
+        let out = crate::telemetry::with_call_attribution(
+            curate_attr,
+            self.llm.generate_text(GenerateTextInput {
                 tier: LlmTier::Vision,
                 prompt,
                 max_tokens: 320,
                 media,
                 cancel,
-            })
-            .await
-            .map_err(|e| e.to_string())?;
+            }),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
 
         let now = now_ms();
         let parsed = parse_vision_curator_json(&out.text);
@@ -1868,15 +1894,30 @@ impl StickerEngine {
             }],
             transient_tail: String::new(),
         };
+        if self
+            .telemetry
+            .as_ref()
+            .is_some_and(|t| t.should_shed_purpose(&input.scope.to_key(), "sticker_curate"))
+        {
+            return None;
+        }
+        let select_attr = crate::telemetry::CallAttribution::new(
+            "sticker-select",
+            input.scope.to_key(),
+            "sticker_curate",
+        );
         let res = tokio::time::timeout(
             Duration::from_millis(350),
-            self.llm.generate_text(GenerateTextInput {
-                tier: LlmTier::Fast,
-                prompt,
-                max_tokens: 8,
-                media: Vec::new(),
-                cancel,
-            }),
+            crate::telemetry::with_call_attribution(
+                select_attr,
+                self.llm.generate_text(GenerateTextInput {
+                    tier: LlmTier::Fast,
+                    prompt,
+                    max_tokens: 8,
+                    media: Vec::new(),
+                    cancel,
+                }),
+            ),
         )
         .await
         .ok()?

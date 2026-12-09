@@ -80,6 +80,7 @@ pub struct SlowWorker {
     content_limits: ContentLimits,
     fast_tool_max_steps: usize,
     max_tool_steps: usize,
+    telemetry: Option<Arc<crate::telemetry::TelemetrySink>>,
 }
 
 impl SlowWorker {
@@ -106,7 +107,13 @@ impl SlowWorker {
             content_limits: ContentLimits::default(),
             fast_tool_max_steps: 3,
             max_tool_steps: 8,
+            telemetry: None,
         }
+    }
+
+    pub fn with_telemetry(mut self, telemetry: Option<Arc<crate::telemetry::TelemetrySink>>) -> Self {
+        self.telemetry = telemetry;
+        self
     }
 
     pub fn with_content_limits(mut self, limits: ContentLimits) -> Self {
@@ -177,6 +184,20 @@ impl SlowWorker {
         req: SlowTaskInput,
         cancel: CancellationToken,
     ) -> Result<SlowTaskOutput, Box<dyn std::error::Error + Send + Sync>> {
+        if self
+            .telemetry
+            .as_ref()
+            .is_some_and(|t| t.should_shed_purpose(&req.scope.to_key(), "slow_loop"))
+        {
+            tracing::warn!(
+                task_id = %req.task_id,
+                scope = %req.scope,
+                "daily budget exceeded under shed_background_and_slow; shedding slow worker execution"
+            );
+            return Err(Box::new(SeamError::Llm(
+                "slow worker shed by daily telemetry budget policy".to_string(),
+            )));
+        }
         let now = now_ms();
         // Only fetch URLs pre-filtered to `effective_tier >= Member` (blocks UNKNOWN URL smuggling in debounce frames!)
         let urls: Vec<String> = req.allowed_urls.iter().take(2).cloned().collect();
@@ -343,9 +364,14 @@ impl SlowWorker {
             eff_limits,
             tz_spec,
         );
-        let tool_loop_res = self
-            .llm
-            .run_tool_loop(ToolLoopInput {
+        let slow_attr = crate::telemetry::CallAttribution::new(
+            req.task_id.clone(),
+            req.scope.to_key(),
+            "slow_loop",
+        );
+        let tool_loop_res = crate::telemetry::with_call_attribution(
+            slow_attr.clone(),
+            self.llm.run_tool_loop(ToolLoopInput {
                 tier: target_tier,
                 active_scope: req.scope.clone(),
                 channel_id: req.channel_id.clone(),
@@ -361,8 +387,9 @@ impl SlowWorker {
                 max_tokens,
                 executor: Arc::clone(&scoped_executor),
                 cancel: cancel.clone(),
-            })
-            .await;
+            }),
+        )
+        .await;
 
         let (gen_text, usage) = match tool_loop_res {
             Ok(out) => {
@@ -376,36 +403,39 @@ impl SlowWorker {
                 );
                 (out.text, out.usage)
             }
-            Err(SeamError::Llm(msg)) if msg.contains("run_tool_loop not implemented") => match self
-                .llm
-                .generate_text(GenerateTextInput {
-                    tier: target_tier,
-                    prompt: FourZonePrompt {
-                        static_prefix: sys.to_string(),
-                        low_freq_memory_block: String::new(),
-                        transcript_turns: vec![ChatTurn {
-                            role: "user".to_string(),
-                            content: worker_context,
-                        }],
-                        transient_tail: String::new(),
-                    },
-                    max_tokens,
-                    media: req.media.clone(),
-                    cancel: cancel.clone(),
-                })
+            Err(SeamError::Llm(msg)) if msg.contains("run_tool_loop not implemented") => {
+                match crate::telemetry::with_call_attribution(
+                    slow_attr,
+                    self.llm.generate_text(GenerateTextInput {
+                        tier: target_tier,
+                        prompt: FourZonePrompt {
+                            static_prefix: sys.to_string(),
+                            low_freq_memory_block: String::new(),
+                            transcript_turns: vec![ChatTurn {
+                                role: "user".to_string(),
+                                content: worker_context,
+                            }],
+                            transient_tail: String::new(),
+                        },
+                        max_tokens,
+                        media: req.media.clone(),
+                        cancel: cancel.clone(),
+                    }),
+                )
                 .await
-            {
-                Ok(out) => (out.text, out.usage),
-                Err(e) => {
-                    let st = if cancel.is_cancelled() {
-                        "CANCELLED"
-                    } else {
-                        "FAILED"
-                    };
-                    self.finish_task_status(&req.task_id, st, None).await;
-                    return Err(Box::new(e));
+                {
+                    Ok(out) => (out.text, out.usage),
+                    Err(e) => {
+                        let st = if cancel.is_cancelled() {
+                            "CANCELLED"
+                        } else {
+                            "FAILED"
+                        };
+                        self.finish_task_status(&req.task_id, st, None).await;
+                        return Err(Box::new(e));
+                    }
                 }
-            },
+            }
             Err(e) => {
                 // Anti-ghosting post-commit recovery: if a mutating tool already ran and only a
                 // subsequent synthesis step failed (not cancelled), inform the user deterministically

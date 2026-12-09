@@ -52,6 +52,14 @@
     "pokeReplyMode": "reciprocal_only",
     "pokeCooldownSecs": 60
   },
+  "telemetry": {
+    "globalDailyUsd": 10.0,
+    "perScopeDailyUsd": 3.0,
+    "alertCacheHitFloorPct": 40.0,
+    "onBudgetExceeded": "alert_only",
+    "rawLogRetentionDays": 30,
+    "rollupRetentionDays": 90
+  },
   "gateways": {
     "custom-gateway": {
       "protocol": "openai-compatible",

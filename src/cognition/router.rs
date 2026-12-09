@@ -7,13 +7,23 @@
 //! to replay a tool loop from step 0 once a side-effecting tool (such as `schedule_reminder`)
 //! has already committed.
 
+use crate::config::ModelPricingConfig;
 use crate::core::seams::{
     GenerateTextInput, GenerateTextOutput, LlmSeam, SeamError, ToolLoopInput, ToolLoopOutput,
 };
 use crate::core::types::LlmTier;
+use crate::telemetry::{LlmUsageRecord, TelemetrySink, current_call_attribution};
 use async_trait::async_trait;
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+fn now_epoch_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as i64
+}
 
 #[derive(Clone)]
 pub struct RoleBackend {
@@ -22,6 +32,7 @@ pub struct RoleBackend {
     pub llm: Arc<dyn LlmSeam>,
     pub max_output_tokens: Option<u32>,
     pub max_tool_steps: Option<usize>,
+    pub pricing: Option<ModelPricingConfig>,
 }
 
 impl RoleBackend {
@@ -36,6 +47,7 @@ impl RoleBackend {
             llm,
             max_output_tokens: None,
             max_tool_steps: None,
+            pricing: None,
         }
     }
 
@@ -48,6 +60,11 @@ impl RoleBackend {
         self.max_tool_steps = max_tool_steps;
         self
     }
+
+    pub fn with_pricing(mut self, pricing: Option<ModelPricingConfig>) -> Self {
+        self.pricing = pricing;
+        self
+    }
 }
 
 /// Capability-aware multi-provider `LlmSeam` router.
@@ -57,11 +74,15 @@ impl RoleBackend {
 /// while deduplicating by `profile_id` so the same failing backend is never retried twice.
 pub struct RoleLlmRouter {
     role_chains: HashMap<LlmTier, Vec<RoleBackend>>,
+    telemetry: Mutex<Option<Arc<TelemetrySink>>>,
 }
 
 impl RoleLlmRouter {
     pub fn new(role_chains: HashMap<LlmTier, Vec<RoleBackend>>) -> Self {
-        Self { role_chains }
+        Self {
+            role_chains,
+            telemetry: Mutex::new(None),
+        }
     }
 
     pub fn from_tiers(fast: RoleBackend, strong: RoleBackend, vision: RoleBackend) -> Self {
@@ -71,7 +92,44 @@ impl RoleLlmRouter {
         map.insert(LlmTier::Strong, vec![strong.clone()]);
         map.insert(LlmTier::Vision, vec![vision]);
         map.insert(LlmTier::Dreaming, vec![strong, fast]);
-        Self { role_chains: map }
+        Self {
+            role_chains: map,
+            telemetry: Mutex::new(None),
+        }
+    }
+
+    pub fn attach_telemetry(&self, sink: Arc<TelemetrySink>) {
+        *self.telemetry.lock().unwrap_or_else(|e| e.into_inner()) = Some(sink);
+    }
+
+    pub fn telemetry(&self) -> Option<Arc<TelemetrySink>> {
+        self.telemetry
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub fn active_role_chains(&self) -> Vec<(String, Vec<(String, String)>)> {
+        let ordered = [
+            LlmTier::Fast,
+            LlmTier::FastTools,
+            LlmTier::Strong,
+            LlmTier::Vision,
+            LlmTier::Dreaming,
+        ];
+        let mut out = Vec::new();
+        for role in ordered {
+            let chain = self.candidates_for(role);
+            if chain.is_empty() {
+                continue;
+            }
+            let items = chain
+                .into_iter()
+                .map(|b| (b.profile_id.clone(), b.model_label.clone()))
+                .collect();
+            out.push((role.as_str().to_string(), items));
+        }
+        out
     }
 
     pub fn is_empty(&self) -> bool {
@@ -151,15 +209,70 @@ impl LlmSeam for RoleLlmRouter {
             )));
         }
 
+        let sink = self.telemetry();
+        let attr = current_call_attribution();
         let mut last_err: Option<SeamError> = None;
         for (idx, backend) in candidates.iter().enumerate() {
             if input.cancel.is_cancelled() {
                 return Err(SeamError::Cancelled);
             }
+            let started = Instant::now();
             match backend.llm.generate_text(input.clone()).await {
-                Ok(out) => return Ok(out),
-                Err(SeamError::Cancelled) => return Err(SeamError::Cancelled),
+                Ok(out) => {
+                    if let Some(ref s) = sink {
+                        s.record(LlmUsageRecord::build(
+                            now_epoch_ms(),
+                            attr.clone(),
+                            input.tier.as_str(),
+                            &backend.profile_id,
+                            &backend.model_label,
+                            out.usage.input_tokens,
+                            out.usage.cached_tokens,
+                            0,
+                            out.usage.output_tokens,
+                            started.elapsed().as_millis() as u64,
+                            backend.pricing.as_ref(),
+                            "ok",
+                        ));
+                    }
+                    return Ok(out);
+                }
+                Err(SeamError::Cancelled) => {
+                    if let Some(ref s) = sink {
+                        s.record(LlmUsageRecord::build(
+                            now_epoch_ms(),
+                            attr.clone(),
+                            input.tier.as_str(),
+                            &backend.profile_id,
+                            &backend.model_label,
+                            0,
+                            0,
+                            0,
+                            0,
+                            started.elapsed().as_millis() as u64,
+                            backend.pricing.as_ref(),
+                            "cancelled",
+                        ));
+                    }
+                    return Err(SeamError::Cancelled);
+                }
                 Err(err) => {
+                    if let Some(ref s) = sink {
+                        s.record(LlmUsageRecord::build(
+                            now_epoch_ms(),
+                            attr.clone(),
+                            input.tier.as_str(),
+                            &backend.profile_id,
+                            &backend.model_label,
+                            0,
+                            0,
+                            0,
+                            0,
+                            started.elapsed().as_millis() as u64,
+                            backend.pricing.as_ref(),
+                            "error",
+                        ));
+                    }
                     if idx + 1 < candidates.len() {
                         tracing::warn!(
                             role = input.tier.as_str(),
@@ -185,15 +298,70 @@ impl LlmSeam for RoleLlmRouter {
             )));
         }
 
+        let sink = self.telemetry();
+        let attr = current_call_attribution();
         let mut last_err: Option<SeamError> = None;
         for (idx, backend) in candidates.iter().enumerate() {
             if input.cancel.is_cancelled() {
                 return Err(SeamError::Cancelled);
             }
+            let started = Instant::now();
             match backend.llm.run_tool_loop(input.clone()).await {
-                Ok(out) => return Ok(out),
-                Err(SeamError::Cancelled) => return Err(SeamError::Cancelled),
+                Ok(out) => {
+                    if let Some(ref s) = sink {
+                        s.record(LlmUsageRecord::build(
+                            now_epoch_ms(),
+                            attr.clone(),
+                            input.tier.as_str(),
+                            &backend.profile_id,
+                            &backend.model_label,
+                            out.usage.input_tokens,
+                            out.usage.cached_tokens,
+                            0,
+                            out.usage.output_tokens,
+                            started.elapsed().as_millis() as u64,
+                            backend.pricing.as_ref(),
+                            "ok",
+                        ));
+                    }
+                    return Ok(out);
+                }
+                Err(SeamError::Cancelled) => {
+                    if let Some(ref s) = sink {
+                        s.record(LlmUsageRecord::build(
+                            now_epoch_ms(),
+                            attr.clone(),
+                            input.tier.as_str(),
+                            &backend.profile_id,
+                            &backend.model_label,
+                            0,
+                            0,
+                            0,
+                            0,
+                            started.elapsed().as_millis() as u64,
+                            backend.pricing.as_ref(),
+                            "cancelled",
+                        ));
+                    }
+                    return Err(SeamError::Cancelled);
+                }
                 Err(err) => {
+                    if let Some(ref s) = sink {
+                        s.record(LlmUsageRecord::build(
+                            now_epoch_ms(),
+                            attr.clone(),
+                            input.tier.as_str(),
+                            &backend.profile_id,
+                            &backend.model_label,
+                            0,
+                            0,
+                            0,
+                            0,
+                            started.elapsed().as_millis() as u64,
+                            backend.pricing.as_ref(),
+                            "error",
+                        ));
+                    }
                     // Never replay a tool loop from step 0 on a fallback backend once a mutating
                     // tool (e.g. `schedule_reminder`) has already committed side effects!
                     if input.executor.has_committed_side_effects() {
@@ -220,6 +388,158 @@ impl LlmSeam for RoleLlmRouter {
         }
         Err(last_err
             .unwrap_or_else(|| SeamError::Llm("all tool-loop role backends failed".to_string())))
+    }
+}
+
+/// Lightweight metering wrapper for harnesses constructed without a [`RoleLlmRouter`]
+/// (e.g. `offline_mock()`, custom `ChatModel` adapters, or test seams).
+pub struct MeteredLlmWrapper {
+    inner: Arc<dyn LlmSeam>,
+    profile_id: String,
+    model_label: String,
+    pricing: Option<ModelPricingConfig>,
+    telemetry: Arc<TelemetrySink>,
+}
+
+impl MeteredLlmWrapper {
+    pub fn new(
+        inner: Arc<dyn LlmSeam>,
+        profile_id: impl Into<String>,
+        model_label: impl Into<String>,
+        pricing: Option<ModelPricingConfig>,
+        telemetry: Arc<TelemetrySink>,
+    ) -> Self {
+        Self {
+            inner,
+            profile_id: profile_id.into(),
+            model_label: model_label.into(),
+            pricing,
+            telemetry,
+        }
+    }
+}
+
+#[async_trait]
+impl LlmSeam for MeteredLlmWrapper {
+    async fn generate_text(
+        &self,
+        input: GenerateTextInput,
+    ) -> Result<GenerateTextOutput, SeamError> {
+        let tier = input.tier;
+        let attr = current_call_attribution();
+        let started = Instant::now();
+        match self.inner.generate_text(input).await {
+            Ok(out) => {
+                self.telemetry.record(LlmUsageRecord::build(
+                    now_epoch_ms(),
+                    attr,
+                    tier.as_str(),
+                    &self.profile_id,
+                    &self.model_label,
+                    out.usage.input_tokens,
+                    out.usage.cached_tokens,
+                    0,
+                    out.usage.output_tokens,
+                    started.elapsed().as_millis() as u64,
+                    self.pricing.as_ref(),
+                    "ok",
+                ));
+                Ok(out)
+            }
+            Err(SeamError::Cancelled) => {
+                self.telemetry.record(LlmUsageRecord::build(
+                    now_epoch_ms(),
+                    attr,
+                    tier.as_str(),
+                    &self.profile_id,
+                    &self.model_label,
+                    0,
+                    0,
+                    0,
+                    0,
+                    started.elapsed().as_millis() as u64,
+                    self.pricing.as_ref(),
+                    "cancelled",
+                ));
+                Err(SeamError::Cancelled)
+            }
+            Err(err) => {
+                self.telemetry.record(LlmUsageRecord::build(
+                    now_epoch_ms(),
+                    attr,
+                    tier.as_str(),
+                    &self.profile_id,
+                    &self.model_label,
+                    0,
+                    0,
+                    0,
+                    0,
+                    started.elapsed().as_millis() as u64,
+                    self.pricing.as_ref(),
+                    "error",
+                ));
+                Err(err)
+            }
+        }
+    }
+
+    async fn run_tool_loop(&self, input: ToolLoopInput) -> Result<ToolLoopOutput, SeamError> {
+        let tier = input.tier;
+        let attr = current_call_attribution();
+        let started = Instant::now();
+        match self.inner.run_tool_loop(input).await {
+            Ok(out) => {
+                self.telemetry.record(LlmUsageRecord::build(
+                    now_epoch_ms(),
+                    attr,
+                    tier.as_str(),
+                    &self.profile_id,
+                    &self.model_label,
+                    out.usage.input_tokens,
+                    out.usage.cached_tokens,
+                    0,
+                    out.usage.output_tokens,
+                    started.elapsed().as_millis() as u64,
+                    self.pricing.as_ref(),
+                    "ok",
+                ));
+                Ok(out)
+            }
+            Err(SeamError::Cancelled) => {
+                self.telemetry.record(LlmUsageRecord::build(
+                    now_epoch_ms(),
+                    attr,
+                    tier.as_str(),
+                    &self.profile_id,
+                    &self.model_label,
+                    0,
+                    0,
+                    0,
+                    0,
+                    started.elapsed().as_millis() as u64,
+                    self.pricing.as_ref(),
+                    "cancelled",
+                ));
+                Err(SeamError::Cancelled)
+            }
+            Err(err) => {
+                self.telemetry.record(LlmUsageRecord::build(
+                    now_epoch_ms(),
+                    attr,
+                    tier.as_str(),
+                    &self.profile_id,
+                    &self.model_label,
+                    0,
+                    0,
+                    0,
+                    0,
+                    started.elapsed().as_millis() as u64,
+                    self.pricing.as_ref(),
+                    "error",
+                ));
+                Err(err)
+            }
+        }
     }
 }
 

@@ -21,6 +21,7 @@ use crate::plugins::{CanaryList, KernelServices};
 use crate::runtime::{AgentRuntime, LiveAdapter, RuntimeConfig, RuntimeHandle};
 use crate::skills::mcp::McpGateway;
 use crate::stickers::StickerEngine;
+use crate::telemetry::TelemetrySink;
 use martin_agent::{
     AgentEvent, EventBus, EventRecorder, Plugin, PluginError, PluginHost, PluginHostBuilder,
 };
@@ -340,12 +341,46 @@ impl HarnessBuilder {
             models.llm = wrap(models.llm);
         }
 
+        let limits = self.limits_override.take().unwrap_or_else(|| {
+            models
+                .quirks_config
+                .as_ref()
+                .map(|c| c.limits.clone())
+                .unwrap_or_default()
+                .with_env_overrides()
+                .sanitized()
+        });
+
+        let telemetry_cancel = CancellationToken::new();
+        let telemetry_config = models.telemetry_config.clone().sanitized();
+        let telemetry = TelemetrySink::spawn(
+            Arc::clone(&memory),
+            telemetry_config.clone(),
+            telemetry_cancel.clone(),
+        );
+        if let Some(router) = models.role_router.as_ref() {
+            router.attach_telemetry(Arc::clone(&telemetry));
+        } else {
+            models.llm = Arc::new(crate::cognition::router::MeteredLlmWrapper::new(
+                Arc::clone(&models.llm),
+                if models.live_llm { "direct" } else { "mock" },
+                if models.live_llm { "direct" } else { "mock-fast" },
+                None,
+                Arc::clone(&telemetry),
+            ));
+        }
+
         // Assemble and install plugins in topological order via `PluginHost`.
         let kernel_services = KernelServices {
             firewall: firewall.clone(),
             memory: Arc::clone(&memory),
             llm: Arc::clone(&models.llm),
             embedding: models.embedding.clone(),
+            telemetry: Arc::clone(&telemetry),
+            quirks_config: models.quirks_config.clone().map(Arc::new),
+            role_router: models.role_router.clone(),
+            limits: limits.clone(),
+            telemetry_config,
         };
         let mut host_builder =
             PluginHostBuilder::new(self.events.clone()).with_service(kernel_services);
@@ -367,16 +402,6 @@ impl HarnessBuilder {
             let dir = env_non_empty("PERSONA_DIR").unwrap_or_else(|| "data/persona".to_string());
             PersonaRegistry::load_or_fallback(&dir, DEFAULT_PERSONA)
         };
-
-        let limits = self.limits_override.take().unwrap_or_else(|| {
-            models
-                .quirks_config
-                .as_ref()
-                .map(|c| c.limits.clone())
-                .unwrap_or_default()
-                .with_env_overrides()
-                .sanitized()
-        });
 
         let outbound_review = self.outbound_review.unwrap_or_else(|| {
             env_non_empty("OUTBOUND_REVIEW_ENABLED").is_some_and(|v| {
@@ -407,7 +432,8 @@ impl HarnessBuilder {
         .with_sticker_engine(sticker_engine)
         .with_outbound_review(outbound_review)
         .with_event_bus(self.events.clone())
-        .with_plugin_host(Some(Arc::clone(&plugin_host)));
+        .with_plugin_host(Some(Arc::clone(&plugin_host)))
+        .with_telemetry(Some(Arc::clone(&telemetry)));
 
         if let Some(cfg) = models.quirks_config.as_ref() {
             engine = engine
@@ -460,6 +486,9 @@ impl HarnessBuilder {
             plugin_host,
             events: self.events,
             runtime_config,
+            telemetry,
+            _telemetry_drop_guard: telemetry_cancel.clone().drop_guard(),
+            telemetry_cancel,
             _ephemeral_guard: temp_guard,
         })
     }
@@ -506,6 +535,9 @@ pub struct Harness {
     plugin_host: Arc<PluginHost>,
     events: EventBus,
     runtime_config: RuntimeConfig,
+    telemetry: Arc<crate::telemetry::TelemetrySink>,
+    telemetry_cancel: CancellationToken,
+    _telemetry_drop_guard: tokio_util::sync::DropGuard,
     _ephemeral_guard: Option<Arc<EphemeralDirGuard>>,
 }
 
@@ -560,6 +592,11 @@ impl Harness {
         &self.runtime_config
     }
 
+    /// Returns the live non-blocking [`crate::telemetry::TelemetrySink`].
+    pub fn telemetry(&self) -> &Arc<crate::telemetry::TelemetrySink> {
+        &self.telemetry
+    }
+
     /// Mints an unforgeable [`ScopeCap`] proving `(actor_id, declared_tier)` passed System 0 ceiling rules.
     pub fn authorize_scope(
         &self,
@@ -586,6 +623,7 @@ impl Harness {
             Arc::clone(&self.engine.memory),
             Arc::clone(&self.models.llm),
         )
+        .with_telemetry(Some(Arc::clone(&self.telemetry)))
     }
 
     /// Spawns a manual [`AgentRuntime`] pair `(AgentRuntime, RuntimeHandle)` for custom ingress loops.
@@ -637,9 +675,12 @@ impl Harness {
         Ok(())
     }
 
-    /// Gracefully shuts down MCP connections and unwinds all plugin [`martin_kernel::EffectScope`]s in LIFO order.
+    /// Gracefully shuts down MCP connections, flushes pending telemetry records, and unwinds all
+    /// plugin [`martin_kernel::EffectScope`]s in LIFO order.
     pub async fn shutdown(&self) {
         self.engine.shutdown_all(Duration::from_secs(5)).await;
+        self.telemetry.flush().await;
+        self.telemetry_cancel.cancel();
     }
 }
 

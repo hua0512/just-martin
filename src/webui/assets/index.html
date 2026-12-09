@@ -1,0 +1,245 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Just-Martin Ops Console</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="dot" id="sse-dot" title="SSE stream status"></span>
+      <strong>Just-Martin</strong>
+      <span class="badge" id="mode-badge">offline</span>
+      <span class="badge warn hidden" id="budget-alert-badge">Budget Exceeded</span>
+      <span class="badge warn hidden" id="cache-alert-badge">Low Cache Hit</span>
+    </div>
+    <nav class="tabs" id="nav-tabs">
+      <button type="button" class="tab active" data-tab="overview">Overview &amp; Cost</button>
+      <button type="button" class="tab" data-tab="gate">Gate Labeller</button>
+      <button type="button" class="tab" data-tab="scopes">Scopes &amp; Masks</button>
+      <button type="button" class="tab" data-tab="reminders">Reminders</button>
+      <button type="button" class="tab" data-tab="config">Config &amp; Persona</button>
+    </nav>
+    <div class="top-actions">
+      <button type="button" class="btn ghost" id="refresh-btn">Refresh</button>
+      <button type="button" class="btn ghost hidden" id="logout-btn">Logout</button>
+    </div>
+  </header>
+
+  <main class="container">
+    <div id="toast" class="toast hidden"></div>
+
+    <!-- Login View -->
+    <section id="login-view" class="panel login-card hidden">
+      <h1>Operator Authentication</h1>
+      <p class="muted">
+        Enter the loopback one-time token printed in stderr (or <code>JUST_MARTIN_WEBUI_TOKEN</code>).
+        Session is stored in an <code>HttpOnly; SameSite=Strict</code> cookie.
+      </p>
+      <form id="login-form">
+        <label for="token-input">Access Token</label>
+        <input id="token-input" type="password" autocomplete="current-password" placeholder="Paste access token..." required>
+        <div class="row">
+          <button type="submit" class="btn primary">Sign In</button>
+          <span id="login-error" class="err-text"></span>
+        </div>
+      </form>
+    </section>
+
+    <!-- Main App Views -->
+    <div id="app-views" class="hidden">
+      <!-- Tab 1: Overview & Cost -->
+      <section class="tab-panel" data-panel="overview">
+        <div class="kpi-grid" id="kpi-grid"></div>
+        <div class="split-2">
+          <div class="panel">
+            <div class="panel-head">
+              <h2>7-Day Cost &amp; Cache Hit</h2>
+              <span class="muted" id="chart-meta"></span>
+            </div>
+            <div id="cost-chart" class="chart-wrap"></div>
+          </div>
+          <div class="panel">
+            <div class="panel-head">
+              <h2>Live Event Stream (SSE)</h2>
+              <span class="muted" id="sse-status">Disconnected</span>
+            </div>
+            <ul id="sse-feed" class="feed"></ul>
+          </div>
+        </div>
+        <div class="panel">
+          <div class="panel-head">
+            <h2>Usage Breakdown (7d)</h2>
+            <span class="muted">Grouped by Scope / Role / Model</span>
+          </div>
+          <div class="table-wrap">
+            <table id="usage-table">
+              <thead>
+                <tr>
+                  <th>Scope</th>
+                  <th>Role</th>
+                  <th>Model</th>
+                  <th>Calls</th>
+                  <th>Errors</th>
+                  <th>Input</th>
+                  <th>Cached</th>
+                  <th>Hit %</th>
+                  <th>Output</th>
+                  <th>Est. USD</th>
+                </tr>
+              </thead>
+              <tbody></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- Tab 2: Gate Labeller & Calibration -->
+      <section class="tab-panel hidden" data-panel="gate">
+        <div class="split-2">
+          <div class="panel">
+            <div class="panel-head">
+              <h2>Stage 1 Gate Report</h2>
+              <button type="button" class="btn ghost" id="reload-gate-btn">Recompute Fit</button>
+            </div>
+            <div id="gate-metrics" class="kv-grid"></div>
+            <h3>Platt &amp; Gate-Bias Fit</h3>
+            <div class="table-wrap">
+              <table id="gate-fit-table">
+                <thead>
+                  <tr>
+                    <th>Provider</th>
+                    <th>Labels (R/S)</th>
+                    <th>plattA</th>
+                    <th>gateBias</th>
+                    <th>Brier</th>
+                    <th>Ready</th>
+                  </tr>
+                </thead>
+                <tbody></tbody>
+              </table>
+            </div>
+            <h3>Recommended Patch</h3>
+            <pre id="gate-patch-pre" class="code-box"></pre>
+          </div>
+          <div class="panel">
+            <div class="panel-head">
+              <h2>Interactive Labeller</h2>
+              <span class="muted">Keys: <kbd>R</kbd> Respond · <kbd>S</kbd> Silent · <kbd>Space</kbd> Skip</span>
+            </div>
+            <div id="sample-card" class="sample-card"></div>
+            <div class="row" id="sample-actions">
+              <button type="button" class="btn primary" id="label-respond-btn">Respond (R)</button>
+              <button type="button" class="btn danger" id="label-silent-btn">Silent (S)</button>
+              <button type="button" class="btn ghost" id="label-skip-btn">Skip (Space)</button>
+              <button type="button" class="btn ghost" id="fetch-samples-btn">Load More</button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Tab 3: Scopes & Masks -->
+      <section class="tab-panel hidden" data-panel="scopes">
+        <div class="split-2">
+          <div class="panel">
+            <div class="panel-head">
+              <h2>Active Scopes</h2>
+              <span class="muted">Click to inspect</span>
+            </div>
+            <div class="table-wrap">
+              <table id="scopes-table">
+                <thead>
+                  <tr>
+                    <th>Scope</th>
+                    <th>Msgs</th>
+                    <th>Tempo</th>
+                    <th>Rem</th>
+                    <th>Today USD</th>
+                    <th>Mask</th>
+                  </tr>
+                </thead>
+                <tbody></tbody>
+              </table>
+            </div>
+          </div>
+          <div class="panel">
+            <div class="panel-head">
+              <h2 id="scope-detail-title">Select a Scope</h2>
+              <span class="muted">Recalled messages are permanently scrubbed</span>
+            </div>
+            <div id="scope-events" class="event-list"></div>
+            <div id="mask-editor-wrap" class="hidden">
+              <h3>Per-Scope Mask JSON (<code>data/persona/masks/&lt;stem&gt;.json</code>)</h3>
+              <textarea id="mask-json-input" class="code-input" rows="8" spellcheck="false"></textarea>
+              <div class="row">
+                <button type="button" class="btn primary" id="save-mask-btn">Save Scope Mask</button>
+                <span id="mask-save-status" class="muted"></span>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Tab 4: Reminders -->
+      <section class="tab-panel hidden" data-panel="reminders">
+        <div class="panel">
+          <div class="panel-head">
+            <h2>Scheduled Reminders</h2>
+            <label class="checkbox-label">
+              <input type="checkbox" id="reminders-history-toggle"> Show completed/cancelled
+            </label>
+          </div>
+          <div class="table-wrap">
+            <table id="reminders-table">
+              <thead>
+                <tr>
+                  <th>ID</th>
+                  <th>Scope</th>
+                  <th>Schedule</th>
+                  <th>TZ</th>
+                  <th>Next Run</th>
+                  <th>Fires</th>
+                  <th>Status</th>
+                  <th>Goal</th>
+                  <th>Action</th>
+                </tr>
+              </thead>
+              <tbody></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- Tab 5: Safe Config & Read-Only Persona -->
+      <section class="tab-panel hidden" data-panel="config">
+        <div class="split-2">
+          <div class="panel">
+            <div class="panel-head">
+              <h2>Safe Config (Redacted)</h2>
+              <span class="badge">Zero Secrets</span>
+            </div>
+            <h3>Environment Keys Presence</h3>
+            <div id="env-flags" class="pill-list"></div>
+            <h3>Active Model Role Chains</h3>
+            <pre id="roles-pre" class="code-box"></pre>
+            <h3>Telemetry &amp; Content Limits</h3>
+            <pre id="limits-pre" class="code-box"></pre>
+          </div>
+          <div class="panel">
+            <div class="panel-head">
+              <h2>Core Persona Files</h2>
+              <span class="badge">READ-ONLY</span>
+            </div>
+            <p class="muted">Core persona files under <code>data/persona/</code> are strictly read-only from the WebUI.</p>
+            <div id="persona-files"></div>
+          </div>
+        </div>
+      </section>
+    </div>
+  </main>
+
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

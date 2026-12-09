@@ -299,6 +299,8 @@ pub struct SocialEngine {
     events: martin_agent::EventBus,
     /// Optional modular plugin host holding reversible plugin effects and outbound auditors.
     plugin_host: Option<Arc<martin_agent::PluginHost>>,
+    /// Optional non-blocking LLM usage metering & daily budget shedding sink (RFC-0004 Pillar 2).
+    telemetry: Option<Arc<crate::telemetry::TelemetrySink>>,
 }
 
 impl TurnOutcome {
@@ -359,7 +361,18 @@ impl SocialEngine {
             bot_identity: Arc::new(BotIdentityStore::new()),
             events: martin_agent::EventBus::default(),
             plugin_host: None,
+            telemetry: None,
         }
+    }
+
+    pub fn with_telemetry(mut self, telemetry: Option<Arc<crate::telemetry::TelemetrySink>>) -> Self {
+        self.slow_worker = self.slow_worker.with_telemetry(telemetry.clone());
+        self.telemetry = telemetry;
+        self
+    }
+
+    pub fn telemetry(&self) -> Option<Arc<crate::telemetry::TelemetrySink>> {
+        self.telemetry.clone()
     }
 
     pub fn with_event_bus(mut self, events: martin_agent::EventBus) -> Self {
@@ -1544,6 +1557,39 @@ impl SocialEngine {
             }
         }
 
+        if let Some(sink) = self.telemetry.as_ref() {
+            let post_debounce = if frame.closed_at > 0 {
+                rate_now_ts.saturating_sub(frame.closed_at).max(0)
+            } else {
+                0
+            };
+            let gate_attr = crate::telemetry::CallAttribution::new(
+                frame.frame_id.clone(),
+                frame.scope.to_key(),
+                "stage1_gate",
+            )
+            .with_gate_action(gate_action.as_str())
+            .with_post_debounce_ms(post_debounce);
+            sink.record(crate::telemetry::LlmUsageRecord::build(
+                rate_now_ts,
+                Some(gate_attr),
+                "stage1_gate",
+                &dec_out.provider_used,
+                &dec_out.provider_used,
+                0,
+                0,
+                0,
+                0,
+                dec_out.latency_ms,
+                None,
+                if dec_out.degraded_reason.is_some() {
+                    "error"
+                } else {
+                    "ok"
+                },
+            ));
+        }
+
         if shadow {
             // Observe-only: the decision is logged above; nothing is generated, sent or delegated.
             drop(slow_slot_guard);
@@ -1572,6 +1618,27 @@ impl SocialEngine {
 
         if cancel.is_cancelled() {
             return Err(Box::new(SeamError::Cancelled));
+        }
+
+        // Daily budget graceful shedding (RFC-0004 Pillar 2): under `ShedBackgroundAndSlow`,
+        // downgrade `DelegateTask` / `DelegateArtifact` to `ReplyFast` so primary user-facing
+        // chat stays responsive while expensive slow tool loops are shed cleanly.
+        let mut slow_slot_guard = slow_slot_guard;
+        if matches!(
+            gate_action,
+            GateAction::DelegateTask | GateAction::DelegateArtifact
+        ) && self
+            .telemetry
+            .as_ref()
+            .is_some_and(|t| t.should_shed_purpose(&frame.scope.to_key(), "slow_loop"))
+        {
+            tracing::warn!(
+                scope = %frame.scope,
+                original_action = gate_action.as_str(),
+                "daily budget exceeded under shed_background_and_slow; downgrading slow task to ReplyFast"
+            );
+            gate_action = GateAction::ReplyFast;
+            slow_slot_guard = None;
         }
 
         match gate_action {
@@ -2009,14 +2076,32 @@ impl SocialEngine {
                     Vec::new()
                 };
                 let used_vision = !vision_media.is_empty();
-                let mut out = self
-                    .generate_voice_reply(
+                let post_debounce = if frame.closed_at > 0 {
+                    rate_now_ts.saturating_sub(frame.closed_at).max(0)
+                } else {
+                    0
+                };
+                let voice_attr = crate::telemetry::CallAttribution::new(
+                    frame.frame_id.clone(),
+                    frame.scope.to_key(),
+                    if used_vision {
+                        "vision_reply"
+                    } else {
+                        "voice_fast"
+                    },
+                )
+                .with_gate_action(gate_action.as_str())
+                .with_post_debounce_ms(post_debounce);
+                let mut out = crate::telemetry::with_call_attribution(
+                    voice_attr.clone(),
+                    self.generate_voice_reply(
                         &frame.scope,
                         prompt.clone(),
                         vision_media.clone(),
                         &cancel,
-                    )
-                    .await?;
+                    ),
+                )
+                .await?;
                 // 1-shot automatic corrective retry when a draft hits per-scope hard `forbiddenTerms`
                 // (never mentions the forbidden term itself; if retry still fails, `prepare_outbound`
                 // drops the reply Fail-Closed).
@@ -2036,9 +2121,11 @@ impl SocialEngine {
                     retry_prompt.transient_tail.push_str(
                         "[CORRECTIVE] 上一版草稿触犯了本群绝对禁忌，请换一种完全不同的自然说法重新回复，严禁提及、拼写或影射任何禁忌称呼。",
                     );
-                    if let Ok(retry_out) = self
-                        .generate_voice_reply(&frame.scope, retry_prompt, vision_media, &cancel)
-                        .await
+                    if let Ok(retry_out) = crate::telemetry::with_call_attribution(
+                        voice_attr,
+                        self.generate_voice_reply(&frame.scope, retry_prompt, vision_media, &cancel),
+                    )
+                    .await
                     {
                         out = retry_out;
                     }
@@ -2366,6 +2453,14 @@ impl SocialEngine {
             },
         )
         .await??;
+        if persist_events {
+            for recalled_id in &stage0.recalled {
+                self.events.emit(martin_agent::AgentEvent::EventRecalled {
+                    scope: frame.scope.clone(),
+                    event_id: recalled_id.clone(),
+                });
+            }
+        }
         Ok(stage0)
     }
 
@@ -2859,16 +2954,31 @@ impl SocialEngine {
         cancel: &CancellationToken,
     ) -> Result<GenerateTextOutput, SeamError> {
         if !vision_media.is_empty() {
-            match self
-                .llm
-                .generate_text(GenerateTextInput {
+            let vision_attr = crate::telemetry::current_call_attribution()
+                .map(|mut a| {
+                    if a.call_purpose == "voice_fast" {
+                        a.call_purpose = "vision_reply".to_string();
+                    }
+                    a
+                })
+                .unwrap_or_else(|| {
+                    crate::telemetry::CallAttribution::new(
+                        "voice-turn",
+                        scope.to_key(),
+                        "vision_reply",
+                    )
+                });
+            match crate::telemetry::with_call_attribution(
+                vision_attr,
+                self.llm.generate_text(GenerateTextInput {
                     tier: LlmTier::Vision,
                     prompt: prompt.clone(),
                     max_tokens: self.voiced_max_output_tokens,
                     media: vision_media,
                     cancel: cancel.clone(),
-                })
-                .await
+                }),
+            )
+            .await
             {
                 Ok(out) => return Ok(out),
                 Err(SeamError::Llm(err)) => {
@@ -2881,15 +2991,27 @@ impl SocialEngine {
                 Err(e) => return Err(e),
             }
         }
-        self.llm
-            .generate_text(GenerateTextInput {
+        let fast_attr = crate::telemetry::current_call_attribution()
+            .map(|mut a| {
+                if a.call_purpose == "vision_reply" {
+                    a.call_purpose = "voice_fast".to_string();
+                }
+                a
+            })
+            .unwrap_or_else(|| {
+                crate::telemetry::CallAttribution::new("voice-turn", scope.to_key(), "voice_fast")
+            });
+        crate::telemetry::with_call_attribution(
+            fast_attr,
+            self.llm.generate_text(GenerateTextInput {
                 tier: LlmTier::Fast,
                 prompt,
                 max_tokens: self.fast_max_output_tokens,
                 media: Vec::new(),
                 cancel: cancel.clone(),
-            })
-            .await
+            }),
+        )
+        .await
     }
 
     /// Executes a previously deferred `PendingSlowTask` (either inline from `handle_frame`
@@ -2982,16 +3104,23 @@ impl SocialEngine {
                     transcript_turns: fresh_turns,
                     transient_tail: pending.tail_parts.join("\n\n"),
                 };
-                let out = self
-                    .llm
-                    .generate_text(GenerateTextInput {
+                let fold_attr = crate::telemetry::CallAttribution::new(
+                    pending.task_input.task_id.clone(),
+                    pending.scope.to_key(),
+                    "voice_fold",
+                )
+                .with_gate_action(pending.gate_action.as_str());
+                let out = crate::telemetry::with_call_attribution(
+                    fold_attr,
+                    self.llm.generate_text(GenerateTextInput {
                         tier: LlmTier::Fast,
                         prompt: voiced_prompt,
                         max_tokens: self.voiced_max_output_tokens,
                         media: Vec::new(),
                         cancel: cancel.clone(),
-                    })
-                    .await?;
+                    }),
+                )
+                .await?;
                 let merged_usage = TokenUsage {
                     input_tokens: usage.input_tokens + out.usage.input_tokens,
                     cached_tokens: usage.cached_tokens + out.usage.cached_tokens,

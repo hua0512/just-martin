@@ -3,6 +3,7 @@ pub mod mcp;
 pub mod reminder;
 pub mod retrieval;
 pub mod sticker;
+pub mod webui;
 
 use crate::cognition::SocialEngine;
 use crate::core::seams::{

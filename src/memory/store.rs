@@ -210,6 +210,7 @@ pub struct PendingWikiEmbed {
 pub struct ScopedMemoryStore {
     pub(super) disk_io_lock: Mutex<()>,
     pub(super) conn: Mutex<Connection>,
+    db_path: Option<PathBuf>,
     wiki_root: PathBuf,
     pub(super) knowledge_root: PathBuf,
     pub(super) jieba: Arc<Jieba>,
@@ -286,7 +287,7 @@ fn redact_attachment_for_storage(att: &AttachmentRef) -> AttachmentRef {
     cloned
 }
 
-fn parse_rich_payload(
+pub(super) fn parse_rich_payload(
     payload_json: &str,
 ) -> (
     Vec<AttachmentRef>,
@@ -459,6 +460,53 @@ fn redact_reply_quotes_for_event(
                     )?;
                 }
             }
+        }
+    }
+    Ok(())
+}
+
+/// Scrubs/tombstones `event_type = 'edit'` audit rows whose `payload_json.target_event_id` matches
+/// the recalled `target_event_id`, preventing edited plaintext from surviving a later Recall.
+fn redact_edit_events_for_event(
+    conn: &Connection,
+    scope_key: &str,
+    target_event_id: &str,
+    requester_only: Option<&str>,
+    now_ts: i64,
+) -> Result<(), rusqlite::Error> {
+    let mut stmt = conn.prepare(
+        "SELECT seq, actor_id, payload_json
+         FROM events
+         WHERE scope = ?1 AND event_type = 'edit' AND recalled_at IS NULL",
+    )?;
+    let rows: Vec<(i64, String, String)> = stmt
+        .query_map(params![scope_key], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(stmt);
+
+    for (seq, actor_id, payload_json) in rows {
+        if let Some(req_actor) = requester_only
+            && actor_id != req_actor
+        {
+            continue;
+        }
+        let matched = serde_json::from_str::<serde_json::Value>(&payload_json)
+            .ok()
+            .and_then(|v| {
+                v.get("target_event_id")
+                    .and_then(|t| t.as_str())
+                    .map(|t| t == target_event_id)
+            })
+            .unwrap_or(false);
+        if matched {
+            conn.execute(
+                "UPDATE events
+                 SET text_content = NULL, text_segmented = NULL, payload_json = '{}', recalled_at = ?1
+                 WHERE seq = ?2",
+                params![now_ts, seq],
+            )?;
         }
     }
     Ok(())
@@ -1104,7 +1152,8 @@ impl ScopedMemoryStore {
             fs::create_dir_all(parent)?;
         }
         fs::create_dir_all(wiki_root.as_ref())?;
-        let mut conn = Connection::open(db_path)?;
+        let db_buf = db_path.as_ref().to_path_buf();
+        let mut conn = Connection::open(&db_buf)?;
         let migrated_sticker_bank = prepare_legacy_tables_before_schema(&mut conn)?;
         conn.execute_batch(SCHEMA_SQL)?;
         ensure_schema_migrations(&mut conn, migrated_sticker_bank)?;
@@ -1113,6 +1162,7 @@ impl ScopedMemoryStore {
         let store = Self {
             disk_io_lock: Mutex::new(()),
             conn: Mutex::new(conn),
+            db_path: Some(db_buf),
             wiki_root: wiki_buf,
             knowledge_root,
             jieba: shared_jieba(),
@@ -1142,6 +1192,7 @@ impl ScopedMemoryStore {
         let store = Self {
             disk_io_lock: Mutex::new(()),
             conn: Mutex::new(conn),
+            db_path: None,
             wiki_root: wiki_buf,
             knowledge_root,
             jieba: shared_jieba(),
@@ -1165,6 +1216,149 @@ impl ScopedMemoryStore {
 
     pub fn knowledge_root(&self) -> &Path {
         &self.knowledge_root
+    }
+
+    /// Underlying on-disk SQLite path (`None` for ephemeral in-memory test stores).
+    pub fn db_path(&self) -> Option<&Path> {
+        self.db_path.as_deref()
+    }
+
+    /// Fallback helper for [`super::read_pool::WebReadPool`] when the store is ephemeral (`db_path == None`).
+    pub(super) fn with_conn_readonly<T>(
+        &self,
+        f: impl FnOnce(&mut Connection) -> Result<T, MemoryError>,
+    ) -> Result<T, MemoryError> {
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        f(&mut conn)
+    }
+
+    /// Persists a batch of [`crate::telemetry::LlmUsageRecord`] rows into `llm_usage_log` and
+    /// atomically updates `llm_usage_daily_rollup` inside a single SQLite transaction.
+    pub fn insert_llm_usage_batch(
+        &self,
+        records: &[crate::telemetry::LlmUsageRecord],
+    ) -> Result<(), MemoryError> {
+        if records.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = conn.transaction()?;
+        {
+            let mut log_stmt = tx.prepare_cached(
+                "INSERT INTO llm_usage_log (
+                   ts, day_utc, run_id, scope, call_purpose, role, profile_id, model,
+                   input_tokens, cached_tokens, cache_write_tokens, output_tokens,
+                   cache_hit_pct, latency_ms, post_debounce_ms, gate_action,
+                   est_cost_micro_usd, status
+                 ) VALUES (
+                   ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
+                   ?9, ?10, ?11, ?12,
+                   ?13, ?14, ?15, ?16,
+                   ?17, ?18
+                 )",
+            )?;
+            let mut rollup_stmt = tx.prepare_cached(
+                "INSERT INTO llm_usage_daily_rollup (
+                   day_utc, scope, role, model, call_count, error_calls,
+                   input_tokens, cached_tokens, cache_write_tokens, output_tokens,
+                   est_cost_micro_usd
+                 ) VALUES (?1, ?2, ?3, ?4, 1, ?5, ?6, ?7, ?8, ?9, ?10)
+                 ON CONFLICT(day_utc, scope, role, model) DO UPDATE SET
+                   call_count = call_count + 1,
+                   error_calls = error_calls + excluded.error_calls,
+                   input_tokens = input_tokens + excluded.input_tokens,
+                   cached_tokens = cached_tokens + excluded.cached_tokens,
+                   cache_write_tokens = cache_write_tokens + excluded.cache_write_tokens,
+                   output_tokens = output_tokens + excluded.output_tokens,
+                   est_cost_micro_usd = est_cost_micro_usd + excluded.est_cost_micro_usd",
+            )?;
+            for r in records {
+                let err_inc: i64 = if r.status == "error" { 1 } else { 0 };
+                log_stmt.execute(params![
+                    r.ts,
+                    r.day_utc,
+                    r.run_id,
+                    r.scope,
+                    r.call_purpose,
+                    r.role,
+                    r.profile_id,
+                    r.model,
+                    i64::from(r.input_tokens),
+                    i64::from(r.cached_tokens),
+                    i64::from(r.cache_write_tokens),
+                    i64::from(r.output_tokens),
+                    r.cache_hit_pct,
+                    r.latency_ms.min(i64::MAX as u64) as i64,
+                    r.post_debounce_ms,
+                    r.gate_action,
+                    r.est_cost_micro_usd,
+                    r.status,
+                ])?;
+                rollup_stmt.execute(params![
+                    r.day_utc,
+                    r.scope,
+                    r.role,
+                    r.model,
+                    err_inc,
+                    i64::from(r.input_tokens),
+                    i64::from(r.cached_tokens),
+                    i64::from(r.cache_write_tokens),
+                    i64::from(r.output_tokens),
+                    r.est_cost_micro_usd,
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Prunes expired rows from `llm_usage_log` and `llm_usage_daily_rollup` based on retention days.
+    pub fn prune_old_llm_usage(
+        &self,
+        today_day_utc: i64,
+        raw_days: u32,
+        rollup_days: u32,
+    ) -> Result<(usize, usize), MemoryError> {
+        let raw_cutoff = today_day_utc.saturating_sub(i64::from(raw_days.max(1)));
+        let rollup_cutoff = today_day_utc.saturating_sub(i64::from(rollup_days.max(1)));
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let raw_del = conn.execute(
+            "DELETE FROM llm_usage_log WHERE day_utc < ?1",
+            params![raw_cutoff],
+        )?;
+        let rollup_del = conn.execute(
+            "DELETE FROM llm_usage_daily_rollup WHERE day_utc < ?1",
+            params![rollup_cutoff],
+        )?;
+        Ok((raw_del, rollup_del))
+    }
+
+    /// Loads today's accumulated micro-USD spend (global total + per-scope map) from
+    /// `llm_usage_daily_rollup` so budget guards survive process restarts.
+    pub fn load_today_spend_micro_usd(
+        &self,
+        today_day_utc: i64,
+    ) -> Result<(i64, HashMap<String, i64>), MemoryError> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt = conn.prepare(
+            "SELECT scope, COALESCE(SUM(est_cost_micro_usd), 0)
+             FROM llm_usage_daily_rollup
+             WHERE day_utc = ?1
+             GROUP BY scope",
+        )?;
+        let mut total: i64 = 0;
+        let mut per_scope: HashMap<String, i64> = HashMap::new();
+        let rows = stmt.query_map(params![today_day_utc], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+        })?;
+        for row in rows {
+            let (scope, cost) = row?;
+            total = total.saturating_add(cost);
+            if !scope.is_empty() && scope != "global" {
+                per_scope.insert(scope, cost);
+            }
+        }
+        Ok((total, per_scope))
     }
 
     /// Notification handle signaled whenever `wiki_chunks` changes (0ms non-blocking trigger for background `EmbeddingIndexer`).
@@ -1321,6 +1515,32 @@ impl ScopedMemoryStore {
                 )
                 .optional()?
                 .flatten()
+            } else if event.kind == crate::core::types::InboundEventKind::Edit
+                && let Some(target_eid) = event.target_event_id.as_deref()
+            {
+                let target_recalled: Option<i64> = tx
+                    .query_row(
+                        "SELECT recalled_at FROM events
+                         WHERE scope = ?1 AND event_id = ?2 AND recalled_at IS NOT NULL
+                         LIMIT 1",
+                        params![scope_key, target_eid],
+                        |r| r.get(0),
+                    )
+                    .optional()?
+                    .flatten();
+                if target_recalled.is_some() {
+                    target_recalled
+                } else {
+                    tx.query_row(
+                        "SELECT MIN(recalled_at) FROM recall_tombstones
+                         WHERE scope = ?1 AND event_id = ?2
+                           AND (requester_id = ?3 OR requester_tier IN ('OWNER', 'TRUSTED'))",
+                        params![scope_key, target_eid, event.actor_id],
+                        |r| r.get(0),
+                    )
+                    .optional()?
+                    .flatten()
+                }
             } else {
                 None
             };
@@ -2013,6 +2233,7 @@ impl ScopedMemoryStore {
                 redact_worker_folds_for_event(&tx, &scope_key, target_event_id, now_ts)?;
                 redact_worker_tasks_for_event(&tx, &scope_key, target_event_id, None, now_ts)?;
                 redact_reply_quotes_for_event(&tx, &scope_key, target_event_id, None)?;
+                redact_edit_events_for_event(&tx, &scope_key, target_event_id, None, now_ts)?;
                 let mut media_paths =
                     super::v2_store::scrub_stickers_and_media_cache_for_event_in_conn(
                         &tx,
@@ -2056,6 +2277,13 @@ impl ScopedMemoryStore {
                     now_ts,
                 )?;
                 redact_reply_quotes_for_event(&tx, &scope_key, target_event_id, requester_filter)?;
+                redact_edit_events_for_event(
+                    &tx,
+                    &scope_key,
+                    target_event_id,
+                    requester_filter,
+                    now_ts,
+                )?;
                 if requester_filter.is_none() {
                     redact_worker_folds_for_event(&tx, &scope_key, target_event_id, now_ts)?;
                     let mut media_paths =
@@ -3962,36 +4190,7 @@ impl ScopedMemoryStore {
     /// `raw_probs`, `entropy`, and `gate_bias` for `gate-fit` calibration fitting).
     pub fn list_gate_decisions(&self) -> Result<Vec<GateDecisionRow>, MemoryError> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        let mut stmt = conn.prepare(
-            "SELECT decision_id, ts, scope, provider, model_action, final_action, model_prob,
-                    entropy, raw_probs_json, gate_bias, mentions_bot, degraded, latency_ms, shadow, label
-             FROM gate_decisions ORDER BY decision_id ASC",
-        )?;
-        let rows = stmt
-            .query_map([], |r| {
-                let raw_json: String = r.get(8)?;
-                let raw_probs: HashMap<String, f64> =
-                    serde_json::from_str(&raw_json).unwrap_or_default();
-                Ok(GateDecisionRow {
-                    decision_id: r.get(0)?,
-                    ts: r.get(1)?,
-                    scope_key: r.get(2)?,
-                    provider: r.get(3)?,
-                    model_action: r.get(4)?,
-                    final_action: r.get(5)?,
-                    model_prob: r.get(6)?,
-                    entropy: r.get(7)?,
-                    raw_probs,
-                    gate_bias: r.get(9)?,
-                    mentions_bot: r.get(10)?,
-                    degraded: r.get(11)?,
-                    latency_ms: r.get::<_, i64>(12)?.max(0) as u64,
-                    shadow: r.get(13)?,
-                    label: r.get(14)?,
-                })
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(rows)
+        list_gate_decisions_conn(&conn)
     }
 
     /// Draws a random unlabelled sample for a human to judge: up to `per_stratum` decisions where
@@ -4003,98 +4202,7 @@ impl ScopedMemoryStore {
         per_stratum: usize,
     ) -> Result<Vec<GateDecisionSample>, MemoryError> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        let mut picked: Vec<(i64, i64, String, String, String, f64, String)> = Vec::new();
-        for clause in ["final_action <> 'IGNORE'", "final_action = 'IGNORE'"] {
-            let mut stmt = conn.prepare(&format!(
-                "SELECT decision_id, ts, scope, model_action, final_action, model_prob, event_ids_json
-                 FROM gate_decisions WHERE label IS NULL AND {clause}
-                 ORDER BY RANDOM() LIMIT ?1"
-            ))?;
-            let rows = stmt
-                .query_map(params![per_stratum as i64], |r| {
-                    Ok((
-                        r.get(0)?,
-                        r.get(1)?,
-                        r.get(2)?,
-                        r.get(3)?,
-                        r.get(4)?,
-                        r.get(5)?,
-                        r.get(6)?,
-                    ))
-                })?
-                .collect::<Result<Vec<_>, _>>()?;
-            picked.extend(rows);
-        }
-
-        let mut msg_stmt = conn.prepare(
-            "SELECT COALESCE(e.actor_name, e.actor_id), e.text_content, e.payload_json, e.reply_to_id,
-                    CASE WHEN e.reply_to_id IS NOT NULL AND (
-                        EXISTS(SELECT 1 FROM events r WHERE r.scope = e.scope AND r.event_id = e.reply_to_id AND r.recalled_at IS NOT NULL)
-                        OR EXISTS(SELECT 1 FROM recall_tombstones rt WHERE rt.scope = e.scope AND rt.event_id = e.reply_to_id)
-                    ) THEN 1 ELSE 0 END
-             FROM events e
-             WHERE e.scope = ?1 AND e.event_id = ?2 AND e.recalled_at IS NULL",
-        )?;
-        let mut out = Vec::with_capacity(picked.len());
-        for (decision_id, ts, scope_key, model_action, final_action, model_prob, ids_json) in picked
-        {
-            let event_ids: Vec<String> = serde_json::from_str(&ids_json).unwrap_or_default();
-            let mut messages = Vec::new();
-            for event_id in &event_ids {
-                if let Some((speaker, text_opt, payload_json, reply_to_id, reply_recalled)) =
-                    msg_stmt
-                        .query_row(params![scope_key, event_id], |r| {
-                            Ok((
-                                r.get::<_, String>(0)?,
-                                r.get::<_, Option<String>>(1)?,
-                                r.get::<_, String>(2)?,
-                                r.get::<_, Option<String>>(3)?,
-                                r.get::<_, i64>(4)?,
-                            ))
-                        })
-                        .optional()?
-                {
-                    let (atts, mut rc, fc, _) = parse_rich_payload(&payload_json);
-                    if reply_recalled != 0
-                        && let Some(rid) = reply_to_id.as_deref()
-                    {
-                        rc = Some(ReplyContext {
-                            target_event_id: rid.to_string(),
-                            unavailable_or_recalled: true,
-                            ..Default::default()
-                        });
-                    }
-                    let rendered = if atts.is_empty() && rc.is_none() && fc.is_none() {
-                        text_opt
-                    } else {
-                        render_event_plain_summary(
-                            text_opt.as_deref(),
-                            &atts,
-                            rc.as_ref(),
-                            fc.as_ref(),
-                        )
-                    };
-                    if let Some(text) = rendered {
-                        messages.push(GateSampleMessage { speaker, text });
-                    }
-                }
-            }
-            // Nothing left to judge once every message in the frame has been recalled.
-            if messages.is_empty() {
-                continue;
-            }
-            out.push(GateDecisionSample {
-                decision_id,
-                ts,
-                scope: scope_key,
-                model_action,
-                final_action,
-                model_prob,
-                messages,
-                label: None,
-            });
-        }
-        Ok(out)
+        sample_unlabeled_gate_decisions_conn(&conn, per_stratum)
     }
 
     /// Stores a human judgement (`"respond"` or `"silent"`); returns whether the decision exists.
@@ -5126,6 +5234,26 @@ impl ScopedMemoryStore {
             })?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(rows)
+    }
+
+    /// Operator-level cancellation of a `SCHEDULED` or `RUNNING` reminder by exact `task_id`
+    /// (used by authenticated WebUI / CLI operator endpoints).
+    pub fn cancel_reminder_by_admin(
+        &self,
+        task_id: &str,
+        now_ts: i64,
+    ) -> Result<bool, MemoryError> {
+        let needle = task_id.trim();
+        if needle.is_empty() {
+            return Ok(false);
+        }
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let changed = conn.execute(
+            "UPDATE worker_tasks SET status = 'CANCELLED', finished_at = ?1
+             WHERE task_id = ?2 AND status IN ('SCHEDULED', 'RUNNING') AND run_at IS NOT NULL",
+            params![now_ts, needle],
+        )?;
+        Ok(changed > 0)
     }
 
     /// Authorizes and cancels a `SCHEDULED` or in-flight `RUNNING` reminder in `scope` by full `task_id`
@@ -6868,6 +6996,137 @@ fn build_fts_or_expr_from_terms(terms: &[String]) -> String {
         .map(|w| format!("\"{w}\""))
         .collect::<Vec<_>>()
         .join(" OR ")
+}
+
+pub(super) fn list_gate_decisions_conn(
+    conn: &Connection,
+) -> Result<Vec<GateDecisionRow>, MemoryError> {
+    let mut stmt = conn.prepare(
+        "SELECT decision_id, ts, scope, provider, model_action, final_action, model_prob,
+                entropy, raw_probs_json, gate_bias, mentions_bot, degraded, latency_ms, shadow, label
+         FROM gate_decisions ORDER BY decision_id ASC",
+    )?;
+    let rows = stmt
+        .query_map([], |r| {
+            let raw_json: String = r.get(8)?;
+            let raw_probs: HashMap<String, f64> =
+                serde_json::from_str(&raw_json).unwrap_or_default();
+            Ok(GateDecisionRow {
+                decision_id: r.get(0)?,
+                ts: r.get(1)?,
+                scope_key: r.get(2)?,
+                provider: r.get(3)?,
+                model_action: r.get(4)?,
+                final_action: r.get(5)?,
+                model_prob: r.get(6)?,
+                entropy: r.get(7)?,
+                raw_probs,
+                gate_bias: r.get(9)?,
+                mentions_bot: r.get(10)?,
+                degraded: r.get(11)?,
+                latency_ms: r.get::<_, i64>(12)?.max(0) as u64,
+                shadow: r.get(13)?,
+                label: r.get(14)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+pub(super) fn sample_unlabeled_gate_decisions_conn(
+    conn: &Connection,
+    per_stratum: usize,
+) -> Result<Vec<GateDecisionSample>, MemoryError> {
+    let mut picked: Vec<(i64, i64, String, String, String, f64, String)> = Vec::new();
+    for clause in ["final_action <> 'IGNORE'", "final_action = 'IGNORE'"] {
+        let mut stmt = conn.prepare(&format!(
+            "SELECT decision_id, ts, scope, model_action, final_action, model_prob, event_ids_json
+             FROM gate_decisions WHERE label IS NULL AND {clause}
+             ORDER BY RANDOM() LIMIT ?1"
+        ))?;
+        let rows = stmt
+            .query_map(params![per_stratum as i64], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        picked.extend(rows);
+    }
+
+    let mut msg_stmt = conn.prepare(
+        "SELECT COALESCE(e.actor_name, e.actor_id), e.text_content, e.payload_json, e.reply_to_id,
+                CASE WHEN e.reply_to_id IS NOT NULL AND (
+                    EXISTS(SELECT 1 FROM events r WHERE r.scope = e.scope AND r.event_id = e.reply_to_id AND r.recalled_at IS NOT NULL)
+                    OR EXISTS(SELECT 1 FROM recall_tombstones rt WHERE rt.scope = e.scope AND rt.event_id = e.reply_to_id)
+                ) THEN 1 ELSE 0 END
+         FROM events e
+         WHERE e.scope = ?1 AND e.event_id = ?2 AND e.recalled_at IS NULL",
+    )?;
+    let mut out = Vec::with_capacity(picked.len());
+    for (decision_id, ts, scope_key, model_action, final_action, model_prob, ids_json) in picked {
+        let event_ids: Vec<String> = serde_json::from_str(&ids_json).unwrap_or_default();
+        let mut messages = Vec::new();
+        for event_id in &event_ids {
+            if let Some((speaker, text_opt, payload_json, reply_to_id, reply_recalled)) = msg_stmt
+                .query_row(params![scope_key, event_id], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, Option<String>>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, Option<String>>(3)?,
+                        r.get::<_, i64>(4)?,
+                    ))
+                })
+                .optional()?
+            {
+                let (atts, mut rc, fc, _) = parse_rich_payload(&payload_json);
+                if reply_recalled != 0
+                    && let Some(rid) = reply_to_id.as_deref()
+                {
+                    rc = Some(ReplyContext {
+                        target_event_id: rid.to_string(),
+                        unavailable_or_recalled: true,
+                        ..Default::default()
+                    });
+                }
+                let rendered = if atts.is_empty() && rc.is_none() && fc.is_none() {
+                    text_opt
+                } else {
+                    render_event_plain_summary(
+                        text_opt.as_deref(),
+                        &atts,
+                        rc.as_ref(),
+                        fc.as_ref(),
+                    )
+                };
+                if let Some(text) = rendered {
+                    messages.push(GateSampleMessage { speaker, text });
+                }
+            }
+        }
+        // Nothing left to judge once every message in the frame has been recalled.
+        if messages.is_empty() {
+            continue;
+        }
+        out.push(GateDecisionSample {
+            decision_id,
+            ts,
+            scope: scope_key,
+            model_action,
+            final_action,
+            model_prob,
+            messages,
+            label: None,
+        });
+    }
+    Ok(out)
 }
 
 #[cfg(test)]

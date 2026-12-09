@@ -270,8 +270,19 @@ impl SocialEngine {
             return;
         }
         let llm = Arc::clone(&self.llm);
+        let telemetry = self.telemetry.clone();
         let caption_enabled = limits.media_caption_enabled;
         let max_chars = limits.media_caption_max_chars;
+        if let Some(ref sink) = telemetry
+            && sink.should_shed_purpose(&scope.to_key(), "media_caption")
+        {
+            tracing::warn!(
+                scope = %scope,
+                "daily budget exceeded under shed_background_and_slow; skipping background media captioning"
+            );
+            drop(single_flight_guards);
+            return;
+        }
         tokio::spawn(async move {
             let _guards = single_flight_guards;
             const MAX_CAPTION_ITEMS_PER_TURN: usize = 2;
@@ -330,15 +341,23 @@ impl SocialEngine {
                             transient_tail: String::new(),
                         };
                         let caption_cancel = CancellationToken::new();
+                        let cap_attr = crate::telemetry::CallAttribution::new(
+                            format!("cap-{eid}"),
+                            scope.to_key(),
+                            "media_caption",
+                        );
                         let res = tokio::time::timeout(
                             Duration::from_secs(CAPTION_TIMEOUT_SECS),
-                            llm.generate_text(GenerateTextInput {
-                                tier: LlmTier::Vision,
-                                prompt,
-                                max_tokens: 96,
-                                media: vec![part],
-                                cancel: caption_cancel.clone(),
-                            }),
+                            crate::telemetry::with_call_attribution(
+                                cap_attr,
+                                llm.generate_text(GenerateTextInput {
+                                    tier: LlmTier::Vision,
+                                    prompt,
+                                    max_tokens: 96,
+                                    media: vec![part],
+                                    cancel: caption_cancel.clone(),
+                                }),
+                            ),
                         )
                         .await;
                         match res {

@@ -22,6 +22,18 @@ impl SocialEngine {
         quiet_end_hour: u8,
         cancel: CancellationToken,
     ) -> Result<Option<OutboundAction>, BoxError> {
+        if self
+            .telemetry
+            .as_ref()
+            .is_some_and(|t| t.should_shed_purpose(&scope.to_key(), "proactive"))
+        {
+            tracing::warn!(
+                scope = %scope,
+                "daily budget exceeded under shed_background_and_slow; skipping proactive check-in"
+            );
+            return Ok(None);
+        }
+
         let scope_cfg = self.persona.load_scope_config(scope);
         let tz_offset = scope_cfg
             .timezone_offset_hours
@@ -199,9 +211,16 @@ impl SocialEngine {
             transient_tail: tail_parts.join("\n\n"),
         };
 
-        let out = self
-            .generate_voice_reply(scope, prompt, Vec::new(), &cancel)
-            .await?;
+        let proactive_attr = crate::telemetry::CallAttribution::new(
+            format!("proactive-{now_ts}"),
+            scope.to_key(),
+            "proactive",
+        );
+        let out = crate::telemetry::with_call_attribution(
+            proactive_attr,
+            self.generate_voice_reply(scope, prompt, Vec::new(), &cancel),
+        )
+        .await?;
         if cancel.is_cancelled() {
             return Ok(None);
         }

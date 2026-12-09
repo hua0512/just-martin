@@ -12,6 +12,7 @@ use just_martin::eval::mcp::run_mcp_eval;
 use just_martin::eval::reminder::run_reminder_eval;
 use just_martin::eval::retrieval::run_retrieval_eval;
 use just_martin::eval::sticker::run_sticker_eval;
+use just_martin::eval::webui::run_webui_eval;
 use just_martin::eval::{
     EvalProbe, PromptCapturingLlm, run_drift_and_cache_eval, run_golden_snapshots,
 };
@@ -30,7 +31,8 @@ use tokio_util::sync::CancellationToken;
 async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     just_martin::init_tracing();
 
-    let mode = env::args().nth(1).unwrap_or_else(|| "sim".to_string());
+    let args: Vec<String> = env::args().collect();
+    let mode = args.get(1).cloned().unwrap_or_else(|| "sim".to_string());
     let mut models = ModelSuite::from_env();
     let live_llm = models.live_llm;
 
@@ -45,7 +47,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         models.llm = Arc::clone(capture) as Arc<dyn LlmSeam>;
     }
 
-    let shadow_flag = mode == "serve" && env::args().any(|a| a == "--shadow");
+    let shadow_flag = mode == "serve" && args.iter().any(|a| a == "--shadow");
+    let webui_env_enabled = env::var("JUST_MARTIN_WEBUI_ENABLED")
+        .ok()
+        .is_some_and(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        });
+    let webui_cli_flag = args.iter().any(|a| a == "--webui");
+    let webui_bind_arg = args
+        .windows(2)
+        .find(|w| w[0] == "--webui-bind" || (mode == "dashboard" && w[0] == "--bind"))
+        .map(|w| w[1].clone());
+    let enable_webui = mode == "dashboard" || (mode == "serve" && (webui_cli_flag || webui_env_enabled));
+
     let runtime_cfg = build_runtime_config_from_env(shadow_flag);
 
     let mut builder = Harness::builder()
@@ -55,12 +72,36 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
     if mode == "eval" {
         builder = builder.ephemeral();
-    } else {
+    } else if mode != "dashboard" {
         if mode != "scope" {
             builder = builder.plugin(McpPlugin::from_env().with_eager_sync(mode != "mcp"));
         }
         if mode != "mcp" && mode != "scope" {
             builder = builder.plugin(StickerPlugin::from_env());
+        }
+    }
+
+    if enable_webui {
+        #[cfg(feature = "webui")]
+        {
+            let mode_label = if mode == "dashboard" {
+                "dashboard"
+            } else if shadow_flag {
+                "shadow"
+            } else {
+                "live"
+            };
+            let webui_cfg = WebUiConfig::from_env(webui_bind_arg.as_deref(), mode_label)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+            builder = builder.plugin(WebConsolePlugin::new(webui_cfg));
+        }
+        #[cfg(not(feature = "webui"))]
+        {
+            let _ = webui_bind_arg;
+            eprintln!(
+                "WebUI support was disabled at compile time. Recompile with `--features webui` (default feature)."
+            );
+            std::process::exit(2);
         }
     }
 
@@ -107,6 +148,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             println!("{}", drift_summary.format_report());
             let reminder_summary = run_reminder_eval().await?;
             println!("{}", reminder_summary.format_report());
+            let webui_summary = run_webui_eval().await?;
+            println!("{}", webui_summary.format_report());
             harness.shutdown().await;
             if summary.passed != summary.total
                 || summary.privacy_leaks > 0
@@ -119,6 +162,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 || sticker_summary.somber_stickers_sent > 0
                 || drift_summary.passed != drift_summary.total
                 || reminder_summary.passed != reminder_summary.total
+                || webui_summary.passed != webui_summary.total
             {
                 std::process::exit(1);
             }
@@ -761,8 +805,29 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         "sim" => {
             run_local_sim(engine).await?;
         }
+        "dashboard" => {
+            println!("Dashboard running. Press Ctrl-C to stop.");
+            let _ = tokio::signal::ctrl_c().await;
+        }
         "serve" => {
-            let platform = env::args().nth(2).unwrap_or_else(|| "telegram".to_string());
+            let platform = {
+                let mut picked: Option<String> = None;
+                let mut i = 2usize;
+                while i < args.len() {
+                    let a = &args[i];
+                    if a == "--webui-bind" || a == "--bind" {
+                        i += 2;
+                        continue;
+                    }
+                    if a.starts_with('-') {
+                        i += 1;
+                        continue;
+                    }
+                    picked = Some(a.clone());
+                    break;
+                }
+                picked.unwrap_or_else(|| "telegram".to_string())
+            };
             if runtime_cfg.shadow {
                 tracing::warn!(
                     "SHADOW MODE: gate decisions are logged, nothing will be sent to the chat"
@@ -801,7 +866,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         }
         other => {
             eprintln!(
-                "Usage: just-martin [sim|eval|dream|self-status <show|append|set>|scope <list|inspect <scope>|sync <platform> <group_id>>|mcp <list|sync|approve|revoke>|serve <telegram|onebot|discord> [--shadow]|gate-report|gate-fit [--min-labels N]|gate-export <file>|gate-import <file>] (unknown command: {other})"
+                "Usage: just-martin [sim|eval|dream|dashboard [--bind <addr>]|self-status <show|append|set>|scope <list|inspect <scope>|sync <platform> <group_id>>|mcp <list|sync|approve|revoke>|serve <telegram|onebot|discord> [--shadow] [--webui] [--webui-bind <addr>]|gate-report|gate-fit [--min-labels N]|gate-export <file>|gate-import <file>] (unknown command: {other})"
             );
             std::process::exit(2);
         }

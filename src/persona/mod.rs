@@ -1,6 +1,6 @@
 use crate::config::{ContentLimits, ContentLimitsOverride};
 use crate::core::types::{ActiveScope, MentionTarget, RoomTempoTag};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -389,6 +389,18 @@ struct CachedScopeMask {
     resolved: ResolvedScopeMask,
 }
 
+/// Read-only core persona file snapshot exposed to the WebUI inspector (never writable via WebUI).
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReadOnlyPersonaFile {
+    pub relative_path: String,
+    pub exists: bool,
+    pub chars: usize,
+    pub sha256: Option<String>,
+    pub preview: String,
+    pub read_only: bool,
+}
+
 /// Read-only compiled Persona Registry (`data/persona/`):
 /// - Physically isolated from `data/memory/` so Dreaming & chat tools can NEVER mutate core persona.
 /// - Pre-renders byte-for-byte deterministic Zone 1 static prefixes per surface (`GroupChat` / `DirectChat`)
@@ -404,6 +416,7 @@ pub struct PersonaRegistry {
     zone1_sha256_by_surface: HashMap<PersonaSurface, String>,
     reinforce_tail: String,
     soul_leak_needles: Vec<String>,
+    persona_root: Option<PathBuf>,
     masks_dir: Option<PathBuf>,
     scope_masks: Arc<Mutex<HashMap<String, CachedScopeMask>>>,
 }
@@ -462,6 +475,7 @@ impl PersonaRegistry {
             zone1_sha256_by_surface,
             reinforce_tail,
             soul_leak_needles,
+            persona_root: Some(root.to_path_buf()),
             masks_dir: Some(masks_dir.clone()),
             scope_masks: Arc::new(Mutex::new(HashMap::new())),
         };
@@ -523,6 +537,7 @@ impl PersonaRegistry {
             zone1_sha256_by_surface,
             reinforce_tail: "保持自然口语短句，去客服腔，无新证据不盲从道歉。".to_string(),
             soul_leak_needles,
+            persona_root: None,
             masks_dir: None,
             scope_masks: Arc::new(Mutex::new(HashMap::new())),
         }
@@ -546,8 +561,144 @@ impl PersonaRegistry {
             .unwrap_or("")
     }
 
+    pub fn persona_root(&self) -> Option<&Path> {
+        self.persona_root.as_deref()
+    }
+
     pub fn masks_dir(&self) -> Option<&Path> {
         self.masks_dir.as_deref()
+    }
+
+    /// Returns strictly read-only metadata + bounded previews for core `data/persona/` files.
+    /// WebUI displays these for operator visibility but NEVER exposes a write endpoint for them.
+    pub fn list_readonly_core_files(&self) -> Vec<ReadOnlyPersonaFile> {
+        const CORE_FILES: &[&str] = &[
+            "persona.json",
+            "soul.md",
+            "protocol.md",
+            "few_shots.md",
+            "reinforce.md",
+            "styles/group_chat.md",
+            "styles/direct_chat.md",
+        ];
+        const MAX_PREVIEW_CHARS: usize = 1_200;
+        let Some(root) = self.persona_root.as_deref() else {
+            return Vec::new();
+        };
+        let mut out = Vec::with_capacity(CORE_FILES.len());
+        for rel in CORE_FILES {
+            let full = root.join(rel);
+            match fs::read_to_string(&full) {
+                Ok(text) => {
+                    let chars = text.chars().count();
+                    let sha256 = Some(sha256_hex(&text));
+                    let preview = truncate_chars(&text, MAX_PREVIEW_CHARS);
+                    out.push(ReadOnlyPersonaFile {
+                        relative_path: (*rel).to_string(),
+                        exists: true,
+                        chars,
+                        sha256,
+                        preview,
+                        read_only: true,
+                    });
+                }
+                Err(_) => {
+                    out.push(ReadOnlyPersonaFile {
+                        relative_path: (*rel).to_string(),
+                        exists: false,
+                        chars: 0,
+                        sha256: None,
+                        preview: String::new(),
+                        read_only: true,
+                    });
+                }
+            }
+        }
+        out
+    }
+
+    /// Reads the raw JSON text of `<masks_dir>/<stem>.json` (if present) for a validated scope.
+    pub fn read_scope_mask_json(&self, scope: &ActiveScope) -> Option<String> {
+        let masks_dir = self.masks_dir.as_deref()?;
+        let stem = scope.to_key().replace('/', "__");
+        let target = masks_dir.join(format!("{stem}.json"));
+        fs::read_to_string(target).ok()
+    }
+
+    /// Validates and atomically writes a per-scope mask JSON strictly inside `data/persona/masks/<stem>.json`.
+    /// Rejects path traversal, symlinks, invalid JSON/config, or attempts to write outside `masks/`.
+    pub fn write_scope_mask_json_safe(
+        &self,
+        scope: &ActiveScope,
+        raw_json: &str,
+    ) -> Result<PathBuf, String> {
+        if raw_json.len() > 32 * 1024 {
+            return Err("scope mask JSON exceeds 32 KiB limit".to_string());
+        }
+        let parsed: ScopeMaskConfig =
+            serde_json::from_str(raw_json).map_err(|e| format!("invalid scope mask JSON: {e}"))?;
+        for preset in &parsed.extends {
+            if !is_safe_preset_name(preset) {
+                return Err(format!("invalid preset name in `extends`: `{preset}`"));
+            }
+        }
+        if let Some(bias) = parsed.gate_bias
+            && (!bias.is_finite() || !(-1.5..=1.5).contains(&bias))
+        {
+            return Err("`gateBias` must be finite and within [-1.5, 1.5]".to_string());
+        }
+        if let Some(mb) = parsed.multi_bubble_max
+            && !(1..=4).contains(&mb)
+        {
+            return Err("`multiBubbleMax` must be within 1..=4".to_string());
+        }
+        if let Some(tz) = parsed.timezone.as_deref()
+            && !tz.trim().is_empty()
+            && crate::skills::cron::resolve_timezone(tz).is_err()
+        {
+            return Err(format!("invalid IANA timezone or UTC offset: `{tz}`"));
+        }
+
+        let masks_dir = self
+            .masks_dir
+            .as_deref()
+            .ok_or_else(|| "persona masks directory is not configured (in-memory fallback)".to_string())?;
+        fs::create_dir_all(masks_dir)
+            .map_err(|e| format!("failed to create masks directory: {e}"))?;
+        let canonical_masks = fs::canonicalize(masks_dir)
+            .map_err(|e| format!("failed to canonicalize masks directory: {e}"))?;
+
+        let stem = scope.to_key().replace('/', "__");
+        let file_name = format!("{stem}.json");
+        let target = canonical_masks.join(&file_name);
+        if target.parent() != Some(canonical_masks.as_path()) {
+            return Err("resolved mask path escapes masks directory".to_string());
+        }
+        if let Ok(meta) = fs::symlink_metadata(&target)
+            && meta.file_type().is_symlink()
+        {
+            return Err("refusing to overwrite symlink in masks directory".to_string());
+        }
+
+        // Re-format prettified validated JSON value to guarantee canonical UTF-8 JSON on disk.
+        let value: serde_json::Value = serde_json::from_str(raw_json)
+            .map_err(|e| format!("invalid JSON value: {e}"))?;
+        let pretty = serde_json::to_string_pretty(&value)
+            .map_err(|e| format!("failed to format JSON: {e}"))?;
+
+        let tmp = canonical_masks.join(format!(".{stem}.json.tmp.{}", uuid::Uuid::new_v4()));
+        fs::write(&tmp, pretty.as_bytes())
+            .map_err(|e| format!("failed to write temporary mask file: {e}"))?;
+        if let Err(e) = fs::rename(&tmp, &target) {
+            let _ = fs::remove_file(&tmp);
+            return Err(format!("failed to atomically replace mask file: {e}"));
+        }
+
+        self.scope_masks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&stem);
+        Ok(target)
     }
 
     /// Lists all scope keys that currently have a `<stem>.md` or `<stem>.json` under `data/persona/masks/`.
@@ -569,7 +720,12 @@ impl PersonaRegistry {
                 if let Some(stem) = path.file_stem().and_then(|s| s.to_str())
                     && !stem.starts_with('_')
                 {
-                    keys.insert(stem.replace("__", "/"));
+                    let parts: Vec<&str> = stem.splitn(3, "__").collect();
+                    if parts.len() == 3 {
+                        keys.insert(format!("{}/{}/{}", parts[0], parts[1], parts[2]));
+                    } else {
+                        keys.insert(stem.replace("__", "/"));
+                    }
                 }
             }
         }

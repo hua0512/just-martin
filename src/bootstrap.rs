@@ -13,7 +13,8 @@ use crate::cognition::{
     RoleLlmRouter, SocialEngine,
 };
 use crate::config::{
-    ModelQuirksConfig, ProfileConfig, ResolvedProfile, RoleBinding, join_protocol_url,
+    ModelQuirksConfig, ProfileConfig, ResolvedProfile, RoleBinding, TelemetryBudgetConfig,
+    join_protocol_url,
 };
 use crate::core::seams::{AsrSeam, DecisionSeam, EmbeddingSeam, LlmSeam, SearchDepth, SearchSeam};
 use crate::core::types::LlmTier;
@@ -107,6 +108,7 @@ pub struct ModelSuite {
     pub asr: Option<Arc<dyn AsrSeam>>,
     pub search: Option<Arc<dyn SearchSeam>>,
     pub embedding: Option<Arc<dyn EmbeddingSeam>>,
+    pub telemetry_config: TelemetryBudgetConfig,
 }
 
 impl ModelSuite {
@@ -139,6 +141,7 @@ impl ModelSuite {
             asr: None,
             search: None,
             embedding: None,
+            telemetry_config: TelemetryBudgetConfig::default().sanitized(),
         }
     }
 
@@ -171,6 +174,7 @@ impl ModelSuite {
             asr: None,
             search: None,
             embedding: None,
+            telemetry_config: TelemetryBudgetConfig::default().sanitized(),
         }
     }
 
@@ -189,6 +193,12 @@ impl ModelSuite {
         let asr = build_asr(cfg_ref, is_example_fallback);
         let search = build_search(cfg_ref);
         let embedding = build_embedding(cfg_ref, is_example_fallback);
+        let telemetry_config = quirks_config
+            .as_ref()
+            .map(|c| c.telemetry.clone())
+            .unwrap_or_default()
+            .with_env_overrides()
+            .sanitized();
         Self {
             quirks_config,
             is_example_fallback,
@@ -199,6 +209,7 @@ impl ModelSuite {
             asr,
             search,
             embedding,
+            telemetry_config,
         }
     }
 }
@@ -423,7 +434,8 @@ fn instantiate_llm_from_resolved(
             }));
             Some(
                 RoleBackend::new(resolved.profile_id, model, client)
-                    .with_limits(max_out, max_steps),
+                    .with_limits(max_out, max_steps)
+                    .with_pricing(profile.and_then(|p| p.pricing.clone())),
             )
         }
         "anthropic-compatible" => {
@@ -444,7 +456,8 @@ fn instantiate_llm_from_resolved(
             }));
             Some(
                 RoleBackend::new(resolved.profile_id, model, client)
-                    .with_limits(max_out, max_steps),
+                    .with_limits(max_out, max_steps)
+                    .with_pricing(profile.and_then(|p| p.pricing.clone())),
             )
         }
         _ => None,
@@ -619,7 +632,8 @@ pub fn build_llm(cfg: Option<&ModelQuirksConfig>, is_example_fallback: bool) -> 
                 fast_temp,
             ))),
         )
-        .with_limits(chat_profile.and_then(|p| p.max_output_tokens), None);
+        .with_limits(chat_profile.and_then(|p| p.max_output_tokens), None)
+        .with_pricing(chat_profile.and_then(|p| p.pricing.clone()));
         chains
             .entry(LlmTier::Fast)
             .or_default()

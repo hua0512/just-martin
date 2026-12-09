@@ -415,7 +415,8 @@ impl AgentRuntime {
                             let runner = DreamingRunner::new(
                                 Arc::clone(&engine.memory),
                                 Arc::clone(&engine.llm),
-                            );
+                            )
+                            .with_telemetry(engine.telemetry());
                             match runner.run_once(None, cancel.clone()).await {
                                 Ok(out) => {
                                     tracing::info!(

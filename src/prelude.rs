@@ -18,6 +18,9 @@ pub use crate::core::types::{
 pub use crate::harness::firewall::ScopeFirewall;
 pub use crate::plugins::{McpPlugin, OutboundGuardPlugin, PersonaPlugin, StickerPlugin};
 pub use crate::runtime::{LiveAdapter, ProactiveConfig, RuntimeConfig, RuntimeHandle};
+pub use crate::telemetry::{CallAttribution, LlmUsageRecord, TelemetrySink};
+#[cfg(feature = "webui")]
+pub use crate::webui::{WebConsolePlugin, WebUiConfig};
 
 pub use martin_agent::{
     AgentEvent, AgentLoopOutput, AgentLoopRequest, AgentLoopRunner, AgentToolContext,

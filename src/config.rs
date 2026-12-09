@@ -905,6 +905,183 @@ impl ContentLimits {
     }
 }
 
+/// Token pricing metadata ($ per 1,000,000 tokens) attached to a model profile for
+/// integer micro-USD cost telemetry (`$1.00 = 1_000_000 micro-USD`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelPricingConfig {
+    #[serde(default)]
+    pub input_per_1m_usd: f64,
+    #[serde(default)]
+    pub cached_input_per_1m_usd: f64,
+    #[serde(default)]
+    pub cache_write_per_1m_usd: f64,
+    #[serde(default)]
+    pub output_per_1m_usd: f64,
+}
+
+impl ModelPricingConfig {
+    /// Estimates cost in integer micro-USD (`$1 = 1_000_000`), treating `cached_tokens` as a subset
+    /// of `input_tokens` so uncached prompt tokens are never double-billed.
+    pub fn estimate_cost_micro_usd(
+        &self,
+        input_tokens: u32,
+        cached_tokens: u32,
+        cache_write_tokens: u32,
+        output_tokens: u32,
+    ) -> i64 {
+        let clamped_cached = cached_tokens.min(input_tokens);
+        let uncached_input = input_tokens.saturating_sub(clamped_cached);
+        let in_rate = self.input_per_1m_usd.max(0.0);
+        let cached_rate = self.cached_input_per_1m_usd.max(0.0);
+        let write_rate = self.cache_write_per_1m_usd.max(0.0);
+        let out_rate = self.output_per_1m_usd.max(0.0);
+        // Since 1 USD = 1_000_000 micro-USD, `$rate / 1_000_000 tokens == rate micro-USD / token`!
+        let total = (f64::from(uncached_input) * in_rate)
+            + (f64::from(clamped_cached) * cached_rate)
+            + (f64::from(cache_write_tokens) * write_rate)
+            + (f64::from(output_tokens) * out_rate);
+        if !total.is_finite() || total <= 0.0 {
+            0
+        } else {
+            total.round().min(i64::MAX as f64) as i64
+        }
+    }
+}
+
+/// Action taken when daily estimated spend exceeds configured `TelemetryBudgetConfig` caps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BudgetExceededPolicy {
+    #[default]
+    AlertOnly,
+    ShedBackgroundAndSlow,
+}
+
+impl BudgetExceededPolicy {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "alert_only" | "alert" => Some(Self::AlertOnly),
+            "shed_background_and_slow" | "shed" => Some(Self::ShedBackgroundAndSlow),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::AlertOnly => "alert_only",
+            Self::ShedBackgroundAndSlow => "shed_background_and_slow",
+        }
+    }
+}
+
+fn default_alert_cache_hit_floor_pct() -> f64 {
+    40.0
+}
+fn default_raw_log_retention_days() -> u32 {
+    30
+}
+fn default_rollup_retention_days() -> u32 {
+    90
+}
+
+/// Telemetry retention, cache-hit alert floor, and daily USD spend guardrails (RFC-0004 Pillar 2).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TelemetryBudgetConfig {
+    #[serde(default)]
+    pub global_daily_usd: Option<f64>,
+    #[serde(default)]
+    pub per_scope_daily_usd: Option<f64>,
+    #[serde(default = "default_alert_cache_hit_floor_pct")]
+    pub alert_cache_hit_floor_pct: f64,
+    #[serde(default)]
+    pub on_budget_exceeded: BudgetExceededPolicy,
+    #[serde(default = "default_raw_log_retention_days")]
+    pub raw_log_retention_days: u32,
+    #[serde(default = "default_rollup_retention_days")]
+    pub rollup_retention_days: u32,
+}
+
+impl Default for TelemetryBudgetConfig {
+    fn default() -> Self {
+        Self {
+            global_daily_usd: None,
+            per_scope_daily_usd: None,
+            alert_cache_hit_floor_pct: default_alert_cache_hit_floor_pct(),
+            on_budget_exceeded: BudgetExceededPolicy::AlertOnly,
+            raw_log_retention_days: default_raw_log_retention_days(),
+            rollup_retention_days: default_rollup_retention_days(),
+        }
+    }
+}
+
+impl TelemetryBudgetConfig {
+    pub fn sanitized(&self) -> Self {
+        let clamp_usd = |v: Option<f64>| {
+            v.filter(|x| x.is_finite() && *x > 0.0)
+                .map(|x| x.min(10_000.0))
+        };
+        Self {
+            global_daily_usd: clamp_usd(self.global_daily_usd),
+            per_scope_daily_usd: clamp_usd(self.per_scope_daily_usd),
+            alert_cache_hit_floor_pct: if self.alert_cache_hit_floor_pct.is_finite() {
+                self.alert_cache_hit_floor_pct.clamp(0.0, 99.0)
+            } else {
+                default_alert_cache_hit_floor_pct()
+            },
+            on_budget_exceeded: self.on_budget_exceeded,
+            raw_log_retention_days: self.raw_log_retention_days.clamp(1, 365),
+            rollup_retention_days: self.rollup_retention_days.clamp(7, 730),
+        }
+    }
+
+    pub fn with_env_overrides(&self) -> Self {
+        self.with_env_overrides_using(|k| env::var(k).ok())
+    }
+
+    pub fn with_env_overrides_using<F>(&self, get_env: F) -> Self
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let mut next = self.clone();
+        if let Some(v) = get_env("JUST_MARTIN_DAILY_BUDGET_USD")
+            .and_then(|s| s.trim().parse::<f64>().ok())
+        {
+            next.global_daily_usd = if v <= 0.0 { None } else { Some(v) };
+        }
+        if let Some(v) = get_env("JUST_MARTIN_SCOPE_DAILY_BUDGET_USD")
+            .and_then(|s| s.trim().parse::<f64>().ok())
+        {
+            next.per_scope_daily_usd = if v <= 0.0 { None } else { Some(v) };
+        }
+        if let Some(v) = get_env("JUST_MARTIN_CACHE_ALERT_FLOOR_PCT")
+            .and_then(|s| s.trim().parse::<f64>().ok())
+        {
+            next.alert_cache_hit_floor_pct = v;
+        }
+        if let Some(pol) = get_env("JUST_MARTIN_BUDGET_POLICY")
+            .as_deref()
+            .and_then(BudgetExceededPolicy::parse)
+        {
+            next.on_budget_exceeded = pol;
+        }
+        next.sanitized()
+    }
+
+    pub fn global_daily_micro_usd(&self) -> Option<i64> {
+        self.global_daily_usd
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .map(|v| (v * 1_000_000.0).round() as i64)
+    }
+
+    pub fn per_scope_daily_micro_usd(&self) -> Option<i64> {
+        self.per_scope_daily_usd
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .map(|v| (v * 1_000_000.0).round() as i64)
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ModelQuirksConfig {
@@ -913,6 +1090,9 @@ pub struct ModelQuirksConfig {
     /// and per-scope mask JSON files).
     #[serde(default)]
     pub limits: ContentLimits,
+    /// Optional telemetry retention, cache-hit alert floor, and daily USD budget guardrails (RFC-0004 Pillar 2).
+    #[serde(default)]
+    pub telemetry: TelemetryBudgetConfig,
     /// Reusable custom gateway definitions (One API / New API / OpenRouter / LiteLLM / local vLLM & Ollama).
     #[serde(default)]
     pub gateways: HashMap<String, GatewayConfig>,
@@ -1144,6 +1324,9 @@ pub struct ProfileConfig {
     /// Optional per-profile request timeout override in milliseconds.
     #[serde(default)]
     pub timeout_ms: Option<u64>,
+    /// Optional token pricing ($ per 1M tokens) for exact micro-USD telemetry cost estimation (RFC-0004 Pillar 2).
+    #[serde(default)]
+    pub pricing: Option<ModelPricingConfig>,
     #[serde(default)]
     pub calibration: HashMap<String, CalibrationEntry>,
 }
@@ -1808,5 +1991,40 @@ mod tests {
         assert_eq!(applied.zone3_format, Zone3Format::Compact);
         assert_eq!(applied.outbound_max_mentions, 0);
         assert_eq!(applied.poke_reply_mode, PokeReplyMode::Off);
+    }
+
+    #[test]
+    fn model_pricing_and_telemetry_budget_config_math() {
+        let pricing = ModelPricingConfig {
+            input_per_1m_usd: 0.28,
+            cached_input_per_1m_usd: 0.028,
+            cache_write_per_1m_usd: 0.35,
+            output_per_1m_usd: 0.42,
+        };
+        // 1,000,000 input with 800,000 cached + 100,000 output:
+        // uncached = 200k * 0.28 = $0.056 (56,000 micro-USD)
+        // cached   = 800k * 0.028 = $0.0224 (22,400 micro-USD)
+        // output   = 100k * 0.42 = $0.042 (42,000 micro-USD)
+        // total    = $0.1204 = 120,400 micro-USD
+        let micro = pricing.estimate_cost_micro_usd(1_000_000, 800_000, 0, 100_000);
+        assert_eq!(micro, 120_400);
+
+        // Cached tokens > input tokens must clamp safely without underflow.
+        let clamped = pricing.estimate_cost_micro_usd(500, 999, 0, 0);
+        assert!(clamped >= 0);
+
+        let budget = TelemetryBudgetConfig {
+            global_daily_usd: Some(5.0),
+            per_scope_daily_usd: Some(1.5),
+            alert_cache_hit_floor_pct: 45.0,
+            on_budget_exceeded: BudgetExceededPolicy::ShedBackgroundAndSlow,
+            raw_log_retention_days: 0,
+            rollup_retention_days: 9999,
+        }
+        .sanitized();
+        assert_eq!(budget.global_daily_micro_usd(), Some(5_000_000));
+        assert_eq!(budget.per_scope_daily_micro_usd(), Some(1_500_000));
+        assert_eq!(budget.raw_log_retention_days, 1);
+        assert_eq!(budget.rollup_retention_days, 730);
     }
 }
