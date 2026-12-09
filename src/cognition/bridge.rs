@@ -182,6 +182,27 @@ impl AgentToolExecutor for BridgedToolExecutor {
             .collect()
     }
 
+    fn classify_call(
+        &self,
+        tool_name: &str,
+        arguments: &serde_json::Value,
+        _ctx: &AgentToolContext,
+    ) -> martin_kernel::ToolCallClassification {
+        self.inner.classify_call(tool_name, arguments, &self.call_ctx)
+    }
+
+    fn audit_external_args(
+        &self,
+        classification: &martin_kernel::ToolCallClassification,
+        _ctx: &AgentToolContext,
+    ) -> Result<(), String> {
+        self.inner.audit_external_args(classification, &self.call_ctx)
+    }
+
+    fn extra_observation_taint(&self, tool_name: &str, output: &str) -> martin_kernel::TaintFlags {
+        self.inner.extra_observation_taint(tool_name, output)
+    }
+
     async fn execute(
         &self,
         tool_name: &str,
@@ -311,6 +332,8 @@ async fn run_tool_loop_on_runner(
         trigger_event_id: input.trigger_event_id,
         source_event_ids: input.source_event_ids,
         requester_id: input.requester_id,
+        taint: input.initial_taint,
+        sink_envelope: input.sink_envelope,
     };
     let bridged = Arc::new(BridgedToolExecutor {
         inner: input.executor,
@@ -322,17 +345,26 @@ async fn run_tool_loop_on_runner(
         .unwrap_or_else(|| RunController::new(input.cancel));
     let max_steps = input.max_steps.clamp(1, 12);
 
-    let loop_req = AgentLoopRequest::new(role, tool_ctx, initial_messages, input.max_tokens)
+    let mut loop_req = AgentLoopRequest::new(role, tool_ctx, initial_messages, input.max_tokens)
         .with_tools(bridged, max_steps)
         .with_controller(controller)
         .with_streaming(stream_deltas);
+    if let Some(resume) = input.resume_state {
+        loop_req = loop_req.with_resume_state(resume);
+    }
 
     let out = runner.run(loop_req).await.map_err(ai_error_to_seam)?;
+    let pending_approval = match out.exit {
+        martin_agent::LoopExit::Completed => None,
+        martin_agent::LoopExit::PendingApproval(pause) => Some(pause),
+    };
     Ok(ToolLoopOutput {
         text: out.text,
         steps_used: out.steps_used,
         tools_called: out.tools_called,
         usage: usage_to_seam(out.usage),
+        final_taint: out.final_taint,
+        pending_approval,
     })
 }
 

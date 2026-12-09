@@ -85,6 +85,8 @@ impl LlmSeam for CountingNoopLlm {
             steps_used: 0,
             tools_called: Vec::new(),
             usage: TokenUsage::default(),
+            final_taint: martin_kernel::TaintFlags::CLEAN,
+            pending_approval: None,
         })
     }
 }

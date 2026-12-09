@@ -9,6 +9,7 @@ description = "System 0 security microkernel, capability-based IFC tokens, rever
 hex.workspace = true
 rusqlite.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
 tokio.workspace = true

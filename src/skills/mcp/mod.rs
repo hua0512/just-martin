@@ -155,6 +155,9 @@ pub struct McpToolPolicy {
     pub cache_ttl_secs: Option<u64>,
     #[serde(default)]
     pub aliases: Vec<String>,
+    /// Forces explicit Owner DM / WebUI approval even on clean runs or matching SinkEnvelopes.
+    #[serde(default)]
+    pub always_require_approval: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -255,6 +258,7 @@ pub struct CatalogToolEntry {
     pub scope_policy: McpScopePolicy,
     pub cache_ttl_secs: u64,
     pub aliases: Vec<String>,
+    pub always_require_approval: bool,
 }
 
 impl CatalogToolEntry {
@@ -609,6 +613,7 @@ impl McpGateway {
             scope_policy,
             cache_ttl_secs,
             aliases,
+            always_require_approval: t_pol.is_some_and(|p| p.always_require_approval),
         }
     }
 
@@ -1034,6 +1039,7 @@ impl McpGateway {
                 scope_policy,
                 cache_ttl_secs,
                 aliases,
+                always_require_approval: t_pol.is_some_and(|p| p.always_require_approval),
             });
         }
 

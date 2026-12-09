@@ -310,3 +310,11 @@ kbd {
   z-index: 30;
 }
 .checkbox-label { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted); }
+.artifact-sandbox-frame {
+  width: 100%;
+  min-height: 420px;
+  border: 1px solid #334155;
+  border-radius: 8px;
+  background: #ffffff;
+  margin-top: 12px;
+}

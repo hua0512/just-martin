@@ -49,6 +49,9 @@ pub const DEFAULT_ADDRESSED_SLOW_MAX_ENTROPY: f64 = 0.75;
 pub const DEFAULT_CACHE_WARM_WINDOW_SECS: u64 = 270;
 pub const DEFAULT_ZONE3_COLD_STEP_CAP: usize = 24;
 pub const DEFAULT_DM_DIRECT_TOOLS_ENABLED: bool = false;
+pub const DEFAULT_WORKFLOW_MAX_PER_SCOPE: usize = 4;
+pub const DEFAULT_WORKFLOW_MIN_INTERVAL_SECS: u64 = 1_800;
+pub const DEFAULT_WORKFLOW_DAILY_RUNS_CAP: usize = 24;
 
 pub const HARD_CAP_FORWARD_MAX_DEPTH: usize = 6;
 pub const HARD_CAP_FORWARD_MAX_ITEMS: usize = 200;
@@ -82,6 +85,10 @@ pub const HARD_CAP_ATTACHMENT_MAX_BYTES: usize = 20 * 1024 * 1024;
 pub const HARD_CAP_VIDEO_MAX_DURATION_SECS: u32 = 120;
 pub const HARD_CAP_VIDEO_MAX_BYTES: usize = 25 * 1024 * 1024;
 pub const HARD_CAP_CACHE_WARM_WINDOW_SECS: u64 = 3_600;
+pub const HARD_CAP_WORKFLOW_MAX_PER_SCOPE: usize = 16;
+pub const HARD_MIN_WORKFLOW_INTERVAL_SECS: u64 = 300;
+pub const HARD_CAP_WORKFLOW_INTERVAL_SECS: u64 = 86_400;
+pub const HARD_CAP_WORKFLOW_DAILY_RUNS: usize = 120;
 
 fn default_forward_max_depth() -> usize {
     DEFAULT_FORWARD_MAX_DEPTH
@@ -217,6 +224,36 @@ fn default_zone3_cold_step_cap() -> usize {
 }
 fn default_dm_direct_tools_enabled() -> bool {
     DEFAULT_DM_DIRECT_TOOLS_ENABLED
+}
+fn default_workflow_max_per_scope() -> usize {
+    DEFAULT_WORKFLOW_MAX_PER_SCOPE
+}
+fn default_workflow_min_interval_secs() -> u64 {
+    DEFAULT_WORKFLOW_MIN_INTERVAL_SECS
+}
+fn default_workflow_daily_runs_cap() -> usize {
+    DEFAULT_WORKFLOW_DAILY_RUNS_CAP
+}
+
+/// Validates and normalizes `webuiPublicBaseUrl`, rejecting loopback/private-only defaults so chat
+/// replies NEVER emit dead `http://127.0.0.1:...` URLs (RFC-0005 §4.4).
+pub fn sanitize_public_base_url(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw.map(str::trim).filter(|s| !s.is_empty())?;
+    let parsed = url::Url::parse(trimmed).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return None;
+    }
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    if host == "localhost"
+        || host == "127.0.0.1"
+        || host == "::1"
+        || host == "[::1]"
+        || host == "0.0.0.0"
+        || host.ends_with(".local")
+    {
+        return None;
+    }
+    Some(trimmed.trim_end_matches('/').to_string())
 }
 
 /// How System 0 / Stage 1 handles inbound platform `Poke` nudges directed at the bot.
@@ -439,6 +476,19 @@ pub struct ContentLimits {
     /// Opt-in single-pass native tool loop strictly for `private/*` DMs (never `group/*`; default `false`).
     #[serde(default = "default_dm_direct_tools_enabled")]
     pub dm_direct_tools_enabled: bool,
+    /// Maximum active `AgentWorkflow` cron jobs per scope (RFC-0005 §4.3; default `4`).
+    #[serde(default = "default_workflow_max_per_scope")]
+    pub workflow_max_per_scope: usize,
+    /// Minimum interval between consecutive ticks of an `AgentWorkflow` cron (default `1800`s = 30m).
+    #[serde(default = "default_workflow_min_interval_secs")]
+    pub workflow_min_interval_secs: u64,
+    /// Global rolling 24h cap on `AgentWorkflow` executions (default `24`).
+    #[serde(default = "default_workflow_daily_runs_cap")]
+    pub workflow_daily_runs_cap: usize,
+    /// Optional public HTTPS/HTTP base URL for clickable `/a/:slug` artifact links in chat.
+    /// When `None` (default), chat replies NEVER emit dead loopback `127.0.0.1` URLs!
+    #[serde(default)]
+    pub webui_public_base_url: Option<String>,
 }
 
 impl Default for ContentLimits {
@@ -492,6 +542,10 @@ impl Default for ContentLimits {
             cache_warm_window_secs: DEFAULT_CACHE_WARM_WINDOW_SECS,
             zone3_cold_step_cap: DEFAULT_ZONE3_COLD_STEP_CAP,
             dm_direct_tools_enabled: DEFAULT_DM_DIRECT_TOOLS_ENABLED,
+            workflow_max_per_scope: DEFAULT_WORKFLOW_MAX_PER_SCOPE,
+            workflow_min_interval_secs: DEFAULT_WORKFLOW_MIN_INTERVAL_SECS,
+            workflow_daily_runs_cap: DEFAULT_WORKFLOW_DAILY_RUNS_CAP,
+            webui_public_base_url: None,
         }
     }
 }
@@ -597,6 +651,14 @@ pub struct ContentLimitsOverride {
     pub zone3_cold_step_cap: Option<usize>,
     #[serde(default)]
     pub dm_direct_tools_enabled: Option<bool>,
+    #[serde(default)]
+    pub workflow_max_per_scope: Option<usize>,
+    #[serde(default)]
+    pub workflow_min_interval_secs: Option<u64>,
+    #[serde(default)]
+    pub workflow_daily_runs_cap: Option<usize>,
+    #[serde(default)]
+    pub webui_public_base_url: Option<String>,
 }
 
 impl ContentLimitsOverride {
@@ -746,6 +808,18 @@ impl ContentLimitsOverride {
         if child.dm_direct_tools_enabled.is_some() {
             self.dm_direct_tools_enabled = child.dm_direct_tools_enabled;
         }
+        if child.workflow_max_per_scope.is_some() {
+            self.workflow_max_per_scope = child.workflow_max_per_scope;
+        }
+        if child.workflow_min_interval_secs.is_some() {
+            self.workflow_min_interval_secs = child.workflow_min_interval_secs;
+        }
+        if child.workflow_daily_runs_cap.is_some() {
+            self.workflow_daily_runs_cap = child.workflow_daily_runs_cap;
+        }
+        if child.webui_public_base_url.is_some() {
+            self.webui_public_base_url = child.webui_public_base_url.clone();
+        }
     }
 }
 
@@ -894,6 +968,17 @@ impl ContentLimits {
                 .min(HARD_CAP_CACHE_WARM_WINDOW_SECS),
             zone3_cold_step_cap: self.zone3_cold_step_cap.clamp(8, zone3_step_cap),
             dm_direct_tools_enabled: self.dm_direct_tools_enabled,
+            workflow_max_per_scope: self
+                .workflow_max_per_scope
+                .clamp(1, HARD_CAP_WORKFLOW_MAX_PER_SCOPE),
+            workflow_min_interval_secs: self.workflow_min_interval_secs.clamp(
+                HARD_MIN_WORKFLOW_INTERVAL_SECS,
+                HARD_CAP_WORKFLOW_INTERVAL_SECS,
+            ),
+            workflow_daily_runs_cap: self
+                .workflow_daily_runs_cap
+                .clamp(1, HARD_CAP_WORKFLOW_DAILY_RUNS),
+            webui_public_base_url: sanitize_public_base_url(self.webui_public_base_url.as_deref()),
         }
     }
 
@@ -1043,6 +1128,18 @@ impl ContentLimits {
         if let Some(v) = ov.dm_direct_tools_enabled {
             next.dm_direct_tools_enabled = v;
         }
+        if let Some(v) = ov.workflow_max_per_scope {
+            next.workflow_max_per_scope = v;
+        }
+        if let Some(v) = ov.workflow_min_interval_secs {
+            next.workflow_min_interval_secs = v;
+        }
+        if let Some(v) = ov.workflow_daily_runs_cap {
+            next.workflow_daily_runs_cap = v;
+        }
+        if let Some(ref v) = ov.webui_public_base_url {
+            next.webui_public_base_url = Some(v.clone());
+        }
         next.sanitized()
     }
 
@@ -1153,6 +1250,13 @@ impl ContentLimits {
             cache_warm_window_secs: parse_u64("JUST_MARTIN_CACHE_WARM_WINDOW_SECS"),
             zone3_cold_step_cap: parse_usize("JUST_MARTIN_ZONE3_COLD_STEP_CAP"),
             dm_direct_tools_enabled: parse_bool("JUST_MARTIN_DM_DIRECT_TOOLS_ENABLED"),
+            workflow_max_per_scope: parse_usize("JUST_MARTIN_WORKFLOW_MAX_PER_SCOPE"),
+            workflow_min_interval_secs: parse_u64("JUST_MARTIN_WORKFLOW_MIN_INTERVAL_SECS"),
+            workflow_daily_runs_cap: parse_usize("JUST_MARTIN_WORKFLOW_DAILY_RUNS_CAP"),
+            webui_public_base_url: get_env("JUST_MARTIN_WEBUI_PUBLIC_BASE_URL")
+                .or_else(|| get_env("WEBUI_PUBLIC_BASE_URL"))
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
         };
         self.apply_override(&ov)
     }
@@ -1441,6 +1545,7 @@ pub struct RoleRoutingConfig {
     pub asr: Option<RoleBinding>,
     pub search: Option<RoleBinding>,
     pub embedding: Option<RoleBinding>,
+    pub tts: Option<RoleBinding>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1622,6 +1727,7 @@ pub fn join_protocol_url(base_url: &str, protocol: &str) -> String {
         "/chat/completions",
         "/messages",
         "/audio/transcriptions",
+        "/audio/speech",
         "/embeddings",
         "/decisions",
         "/systemone",
@@ -1639,6 +1745,7 @@ pub fn join_protocol_url(base_url: &str, protocol: &str) -> String {
         "openai-compatible" | "chat-audio" | "llm-as-jev" => format!("{trimmed}/chat/completions"),
         "anthropic-compatible" => format!("{trimmed}/messages"),
         "openai-transcribe" => format!("{trimmed}/audio/transcriptions"),
+        "openai-tts" => format!("{trimmed}/audio/speech"),
         "openai-embeddings" => format!("{trimmed}/embeddings"),
         "openai-decisions" => format!("{trimmed}/decisions"),
         "systemone" => format!("{trimmed}/systemone"),

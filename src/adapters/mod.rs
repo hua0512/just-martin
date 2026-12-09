@@ -5,7 +5,15 @@ pub mod telegram;
 
 use crate::core::seams::AdapterSeam;
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
+
+/// Derives confined `(artifacts_root, tts_cache_root)` siblings next to `stickers_root`
+/// (e.g. `data/stickers` -> `data/artifacts`, `data/tts_cache`).
+pub(crate) fn media_roots_from_stickers(stickers_root: &Path) -> (PathBuf, PathBuf) {
+    let base = stickers_root.parent().unwrap_or(Path::new("data"));
+    (base.join("artifacts"), base.join("tts_cache"))
+}
 
 /// Multi-platform adapter registry keyed by platform name (`"qq"`, `"telegram"`, `"discord"`,
 /// `"webui"`, `"local-sim"`), replacing the legacy single-slot `RwLock<Option<Arc<dyn AdapterSeam>>>`.
@@ -46,13 +54,15 @@ impl AdapterRegistry {
 
     /// Looks up by `platform`, falling back to any single registered adapter (preserving
     /// single-adapter ergonomics in tests/evals where scopes use synthetic platforms).
+    /// Never falls back to a non-`webui` chat adapter for `"webui"` scopes (WebChat persists
+    /// directly to SQLite `events` and must never route `"owner"` to Telegram/Discord/QQ).
     pub fn get_or_default(&self, platform: &str) -> Option<Arc<dyn AdapterSeam>> {
         let map = self.inner.read().unwrap_or_else(|e| e.into_inner());
         let key = platform.to_ascii_lowercase();
         if let Some(found) = map.get(&key) {
             return Some(Arc::clone(found));
         }
-        if map.len() == 1 {
+        if key != "webui" && map.len() == 1 {
             return map.values().next().cloned();
         }
         None

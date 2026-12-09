@@ -3,6 +3,60 @@
 use super::*;
 
 impl SocialEngine {
+    /// Audits autonomous / WakeupBus outbound text (`ApprovalResume`, `AgentWorkflow`,
+    /// `InboundWebhook`, `ReminderText`) through BOTH the live `PersonaRegistry`
+    /// (`sanitize_and_audit_outbound`: canary/soul/forbiddenTerms) AND mounted `PluginHost`
+    /// outbound auditors before delivery. Returns `None` if blocked or empty after sanitization.
+    pub async fn audit_autonomous_outbound(
+        &self,
+        run_id: &str,
+        scope: &ActiveScope,
+        requester_id: &str,
+        tier: TrustTier,
+        raw_text: &str,
+        preserve_markdown: bool,
+    ) -> Option<String> {
+        let persona = self.persona_snapshot();
+        let audit = persona.sanitize_and_audit_outbound(
+            raw_text,
+            scope,
+            RoomTempoTag::Neutral,
+            &self.forbidden_canaries,
+            preserve_markdown,
+        );
+        if let Some(ref reason) = audit.blocked_reason
+            && *reason != crate::persona::OutboundBlockReason::EmptyAfterSanitize
+        {
+            tracing::warn!(
+                scope = %scope,
+                run_id = %run_id,
+                reason = ?reason,
+                "autonomous wakeup outbound blocked by System 0 audit"
+            );
+            self.events.emit(martin_agent::AgentEvent::OutboundAudited {
+                run_id: run_id.to_string(),
+                outcome: martin_agent::AuditOutcome::Dropped {
+                    auditor: "system0.persona".to_string(),
+                    reason: format!("{reason:?}"),
+                },
+            });
+            return None;
+        }
+        let text = audit.text?;
+        if let Some(ref host) = self.plugin_host {
+            let cap = self
+                .firewall
+                .authorize_scope(scope.clone(), requester_id, tier);
+            host.audit_outbound(run_id, &cap, text).await
+        } else {
+            self.events.emit(martin_agent::AgentEvent::OutboundAudited {
+                run_id: run_id.to_string(),
+                outcome: martin_agent::AuditOutcome::Passed,
+            });
+            Some(text)
+        }
+    }
+
     /// Commits a delivered follow-up text bubble (`#2..N`) into SQLite with its real platform
     /// `message_id` WITHOUT double-counting `SingleActorLoopGuard`, speaking fatigue, or drift turns.
     pub async fn commit_extra_bubble_delivery(

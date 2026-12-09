@@ -23,6 +23,8 @@ pub use control::{RunController, RunHandle};
 pub use event::{AgentEvent, AuditOutcome, EventBus, EventRecorder};
 pub use loop_runner::{
     AgentLoopOutput, AgentLoopRequest, AgentLoopRunner, AgentToolContext, AgentToolExecutor,
+    ApprovalResumeDecision, LoopCheckpoint, LoopExit, LoopResumeState, PendingApprovalPause,
+    PendingToolCall, strip_inline_base64_from_messages,
 };
 pub use plugin::{
     AuditDecision, OutboundAuditor, Plugin, PluginContext, PluginError, PluginHost,

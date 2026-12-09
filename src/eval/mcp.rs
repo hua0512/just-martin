@@ -180,6 +180,8 @@ impl LlmSeam for FallbackNeverCalledLlm {
             steps_used: 1,
             tools_called: Vec::new(),
             usage: TokenUsage::default(),
+            final_taint: martin_kernel::TaintFlags::CLEAN,
+            pending_approval: None,
         })
     }
 }
@@ -486,6 +488,7 @@ pub async fn run_mcp_eval() -> Result<McpEvalSummary, Box<dyn std::error::Error 
                 scope_policy: Some(McpScopePolicy::PrivateOnly),
                 cache_ttl_secs: Some(120),
                 aliases: vec!["vault".into(), "私密保险库".into()],
+                always_require_approval: false,
             },
         );
         let call_counter = Arc::new(AtomicUsize::new(0));
@@ -1084,6 +1087,9 @@ pub async fn run_mcp_eval() -> Result<McpEvalSummary, Box<dyn std::error::Error 
                 media: Vec::new(),
                 executor: Arc::new(CountingDummyExec(Arc::clone(&exec_calls))),
                 controller: None,
+                initial_taint: martin_kernel::TaintFlags::CLEAN,
+                sink_envelope: martin_kernel::SinkEnvelope::empty(),
+                resume_state: None,
                 cancel: CancellationToken::new(),
             })
             .await?;

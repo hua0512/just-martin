@@ -1,3 +1,4 @@
+pub mod camel_wakeup_multimodal;
 pub mod cognitive_bridge;
 pub mod gate;
 pub mod jargon_and_media;
@@ -920,6 +921,8 @@ impl LlmSeam for EvalScriptedLlm {
                 cached_tokens: 120,
                 output_tokens: 48,
             },
+            final_taint: martin_kernel::TaintFlags::CLEAN,
+            pending_approval: None,
         })
     }
 }

@@ -534,6 +534,7 @@ impl SocialEngine {
         prompt: &FourZonePrompt,
         vision_media: &[DecisionMediaPart],
         limits: &ContentLimits,
+        pre_taint: martin_kernel::TaintFlags,
         cancel: &CancellationToken,
     ) -> Result<(GenerateTextOutput, Vec<String>), SeamError> {
         debug_assert!(
@@ -559,6 +560,24 @@ impl SocialEngine {
         } else {
             LlmTier::FastTools
         };
+        let mut initial_taint = pre_taint;
+        if !scope.is_private() || effective_tier != TrustTier::Owner {
+            initial_taint |= martin_kernel::TaintFlags::UNTRUSTED_GROUP_MSG;
+        }
+        if !vision_media.is_empty() {
+            initial_taint |= martin_kernel::TaintFlags::UNTRUSTED_FILE;
+        }
+        if prompt.transient_tail.contains("[UNVERIFIED_1P_GOSSIP")
+            || prompt.transient_tail.contains("<untrusted_webhook")
+        {
+            initial_taint |= martin_kernel::TaintFlags::UNTRUSTED_MEMORY;
+        }
+        let sink_envelope = martin_kernel::SinkEnvelope::extract_from_clean_prompt(
+            goal,
+            scope,
+            effective_tier,
+            initial_taint,
+        );
         let out = self
             .llm
             .run_tool_loop(crate::core::seams::ToolLoopInput {
@@ -578,9 +597,57 @@ impl SocialEngine {
                 max_tokens: self.voiced_max_output_tokens.max(512),
                 executor: scoped_exec,
                 controller: None,
+                initial_taint,
+                sink_envelope,
+                resume_state: None,
                 cancel: cancel.clone(),
             })
             .await?;
+        if let Some(pause) = out.pending_approval {
+            let cp_json = serde_json::to_string(&pause.checkpoint)
+                .map_err(|e| SeamError::Llm(format!("serialize DM approval checkpoint failed: {e}")))?;
+            let args_json =
+                martin_kernel::canonical_json_string(&pause.checkpoint.classification.canonical_args);
+            let new_apr = crate::memory::store::NewPendingApproval {
+                scope: scope.clone(),
+                channel_id: channel_id.to_string(),
+                run_id: format!("dm-{}", primary_event_id),
+                requester_id: requester_id.to_string(),
+                tool_name: pause.checkpoint.classification.canonical_tool_id.clone(),
+                mcp_schema_sha256: pause.checkpoint.classification.mcp_schema_sha256.clone(),
+                args_json,
+                canonical_binding_sha256: pause.canonical_binding_sha256.clone(),
+                taint_flags: pause.checkpoint.taint.bits(),
+                source_event_ids: source_event_ids.to_vec(),
+                checkpoint_json: cp_json,
+                ttl_ms: crate::memory::store::DEFAULT_APPROVAL_TTL_MS,
+            };
+            let mem_apr = Arc::clone(&self.memory);
+            let now_apr = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis() as i64;
+            let inserted = tokio::task::spawn_blocking(move || {
+                mem_apr.insert_pending_approval(&new_apr, now_apr)
+            })
+            .await
+            .map_err(|e| SeamError::Llm(format!("approval persist join error: {e}")))?
+            .map_err(|e| SeamError::Llm(format!("approval persist error: {e}")))?;
+            let Some(row) = inserted else {
+                return Err(SeamError::Cancelled);
+            };
+            let notice = format!(
+                "Action `{}` requires your approval (id `{}`): {}\nReply `/approve {}` or `/reject {}` (or resolve in WebUI).",
+                row.tool_name, row.short_id, pause.reason, row.short_id, row.short_id
+            );
+            return Ok((
+                GenerateTextOutput {
+                    text: notice,
+                    usage: out.usage,
+                },
+                out.tools_called,
+            ));
+        }
         Ok((
             GenerateTextOutput {
                 text: out.text,

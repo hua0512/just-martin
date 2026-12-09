@@ -436,6 +436,7 @@ impl HarnessBuilder {
         .with_content_limits(limits)
         .with_search_seam(models.search.clone())
         .with_embedding_seam(models.embedding.clone())
+        .with_tts_seam(models.tts.clone())
         .with_mcp_gateway(mcp_gateway)
         .with_sticker_engine(sticker_engine)
         .with_outbound_review(outbound_review)

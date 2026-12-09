@@ -99,6 +99,8 @@ impl LlmSeam for MeteredStubLlm {
                 cached_tokens: self.cached_tokens,
                 output_tokens: self.output_tokens,
             },
+            final_taint: martin_kernel::TaintFlags::CLEAN,
+            pending_approval: None,
         })
     }
 }

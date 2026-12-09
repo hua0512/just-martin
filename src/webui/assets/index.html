@@ -22,6 +22,7 @@
       <button type="button" class="tab" data-tab="gate">Gate Labeller</button>
       <button type="button" class="tab" data-tab="scopes">Scopes &amp; Masks</button>
       <button type="button" class="tab" data-tab="facts">Facts &amp; Conflicts</button>
+      <button type="button" class="tab" data-tab="approvals">Approvals &amp; Artifacts</button>
       <button type="button" class="tab" data-tab="jargon">Jargon</button>
       <button type="button" class="tab" data-tab="reminders">Reminders</button>
       <button type="button" class="tab" data-tab="config">Config &amp; Persona</button>
@@ -369,6 +370,39 @@
               <tbody></tbody>
             </table>
           </div>
+        </div>
+      </section>
+
+      <!-- Tab: Pending Approvals & Zero-Escape Sandboxed Artifacts -->
+      <section class="tab-panel hidden" data-panel="approvals">
+        <div class="panel">
+          <div class="panel-head">
+            <h2>CaMeL Pending Approvals</h2>
+            <button type="button" class="btn ghost" id="approvals-reload-btn">Reload</button>
+          </div>
+          <div class="table-wrap">
+            <table id="approvals-table">
+              <thead>
+                <tr>
+                  <th>ID</th>
+                  <th>Scope</th>
+                  <th>Tool</th>
+                  <th>Status</th>
+                  <th>Args</th>
+                  <th>Action</th>
+                </tr>
+              </thead>
+              <tbody></tbody>
+            </table>
+          </div>
+        </div>
+        <div class="panel">
+          <div class="panel-head">
+            <h2>Sandboxed Artifact Viewer</h2>
+            <span class="muted" id="artifact-meta">Select an artifact or open /a/:slug</span>
+          </div>
+          <div id="artifacts-list" class="pill-list"></div>
+          <iframe id="artifact-sandbox-frame" class="artifact-sandbox-frame" sandbox="allow-scripts" referrerpolicy="no-referrer"></iframe>
         </div>
       </section>
 

@@ -3,6 +3,8 @@
 //! Written **once** over [`martin_ai::ChatModel`] / [`martin_ai::ModelRouter`], eliminating
 //! per-provider tool-loop duplication while enforcing:
 //! - Capability-gated tool execution ([`martin_kernel::ScopeCap`]);
+//! - Zero-Friction CaMeL taint lattice + pre-committed [`martin_kernel::SinkEnvelope`] gating with
+//!   pausable/resumable [`LoopExit::PendingApproval`] checkpoints and paired `tool_call_id` batch integrity;
 //! - Pessimistic side-effect failover fencing (never replaying from step 0 on a backup model once
 //!   a mutating tool has committed);
 //! - Mid-run [`RunController::take_steering`] interrupts (emitting synthetic skipped `ToolResult`
@@ -14,16 +16,21 @@ use crate::event::{AgentEvent, EventBus};
 use async_trait::async_trait;
 use futures_util::StreamExt;
 use martin_ai::{
-    AiError, CapabilityRole, ChatModel, ChatRequest, ChatResponse, ModelMessage,
-    ModelRouter, ModelUsage, StreamEvent, ToolChoice, ToolDefinition, collect_stream,
+    AiError, CapabilityRole, ChatModel, ChatRequest, ChatResponse, ContentBlock, MediaSource,
+    ModelMessage, ModelRouter, ModelUsage, StreamEvent, ToolChoice, ToolDefinition, collect_stream,
 };
-use martin_kernel::ScopeCap;
+use martin_kernel::{
+    CamelGateDecision, ScopeCap, SinkEnvelope, TaintFlags, ToolCallClassification,
+    evaluate_camel_gate,
+};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::sync::Arc;
 use std::time::Instant;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-/// Provenance and System 0 capability context passed to every tool execution.
+/// Provenance, System 0 capability context, and live CaMeL taint state passed to every tool execution.
 #[derive(Debug, Clone)]
 pub struct AgentToolContext {
     pub scope_cap: ScopeCap,
@@ -31,12 +38,96 @@ pub struct AgentToolContext {
     pub trigger_event_id: String,
     pub source_event_ids: Vec<String>,
     pub requester_id: String,
+    /// Monotone CaMeL taint flags accumulated before and during this execution.
+    pub taint: TaintFlags,
+    /// Immutable pre-committed SinkEnvelope extracted before step 1 from clean Owner input/config.
+    pub sink_envelope: SinkEnvelope,
+}
+
+/// One unexecuted tool call preserved inside a paused [`LoopCheckpoint`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PendingToolCall {
+    pub call_id: String,
+    pub tool_name: String,
+    pub arguments: serde_json::Value,
+}
+
+/// Lean, base64-stripped serializable checkpoint stored in `pending_approvals.checkpoint_json`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LoopCheckpoint {
+    pub messages: Vec<ModelMessage>,
+    pub paused_call: PendingToolCall,
+    pub remaining_tool_calls: Vec<PendingToolCall>,
+    pub classification: ToolCallClassification,
+    pub taint: TaintFlags,
+    pub sink_envelope: SinkEnvelope,
+    pub steps_used: usize,
+    pub tools_called: Vec<String>,
+}
+
+/// Details returned when [`AgentLoopRunner`] deterministically halts before an unapproved external side effect.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PendingApprovalPause {
+    pub reason: String,
+    pub canonical_binding_sha256: String,
+    pub checkpoint: LoopCheckpoint,
+}
+
+/// Terminal or paused exit state of [`AgentLoopRunner::run`].
+#[derive(Debug, Clone)]
+pub enum LoopExit {
+    Completed,
+    PendingApproval(Box<PendingApprovalPause>),
+}
+
+/// Decision applied to `checkpoint.paused_call` when resuming from a saved [`LoopCheckpoint`].
+#[derive(Debug, Clone)]
+pub enum ApprovalResumeDecision {
+    /// Owner approved and System 0 executed the verified tool call after TOCTOU/recall checks.
+    Approved { content: String, is_error: bool },
+    /// Owner rejected (or policy aborted) the paused call; remaining calls in the same batch receive
+    /// paired synthetic error `ToolResult` blocks so provider APIs never return HTTP 400.
+    Rejected { reason: String },
+}
+
+/// Resume payload injected into [`AgentLoopRequest::resume_state`] to continue from a paused batch.
+#[derive(Debug, Clone)]
+pub struct LoopResumeState {
+    pub checkpoint: LoopCheckpoint,
+    pub decision: ApprovalResumeDecision,
 }
 
 /// System-0-sandboxed tool executor invoked by [`AgentLoopRunner`].
 #[async_trait]
 pub trait AgentToolExecutor: Send + Sync {
     fn definitions(&self, scope_cap: &ScopeCap) -> Vec<ToolDefinition>;
+
+    /// Dynamically classifies a tool call *before* execution (expanding meta-tools like `mcp_invoke`
+    /// against pinned MCP mutability/schema metadata).
+    fn classify_call(
+        &self,
+        tool_name: &str,
+        arguments: &serde_json::Value,
+        _ctx: &AgentToolContext,
+    ) -> ToolCallClassification {
+        ToolCallClassification::read_only(tool_name, arguments.clone(), TaintFlags::CLEAN)
+    }
+
+    /// Runs outbound canary/secret/PII auditing over `ExternalSideEffect` arguments before allowing
+    /// autonomous execution under CaMeL. Returning `Err(reason)` forces HITL approval.
+    fn audit_external_args(
+        &self,
+        _classification: &ToolCallClassification,
+        _ctx: &AgentToolContext,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// Optional post-execution taint refinement inspected from tool output (e.g. `memory_recall`
+    /// returning events/facts originated by non-Owner or webhook -> `TaintFlags::UNTRUSTED_MEMORY`).
+    fn extra_observation_taint(&self, _tool_name: &str, _output: &str) -> TaintFlags {
+        TaintFlags::CLEAN
+    }
 
     async fn execute(
         &self,
@@ -71,6 +162,8 @@ pub struct AgentLoopRequest {
     pub stream_deltas: bool,
     pub executor: Option<Arc<dyn AgentToolExecutor>>,
     pub controller: RunController,
+    /// Optional saved checkpoint + Owner decision to resume a paused approval run cleanly.
+    pub resume_state: Option<LoopResumeState>,
 }
 
 impl AgentLoopRequest {
@@ -91,6 +184,7 @@ impl AgentLoopRequest {
             stream_deltas: false,
             executor: None,
             controller: RunController::default(),
+            resume_state: None,
         }
     }
 
@@ -109,9 +203,14 @@ impl AgentLoopRequest {
         self.stream_deltas = enabled;
         self
     }
+
+    pub fn with_resume_state(mut self, resume: LoopResumeState) -> Self {
+        self.resume_state = Some(resume);
+        self
+    }
 }
 
-/// Output produced by a completed [`AgentLoopRunner`] run.
+/// Output produced by a completed or paused [`AgentLoopRunner`] run.
 #[derive(Debug, Clone)]
 pub struct AgentLoopOutput {
     pub run_id: String,
@@ -120,6 +219,112 @@ pub struct AgentLoopOutput {
     pub steps_used: usize,
     pub tools_called: Vec<String>,
     pub usage: ModelUsage,
+    pub final_taint: TaintFlags,
+    pub exit: LoopExit,
+}
+
+/// Strips inline base64 image payloads from `ModelMessage` slices so SQLite `checkpoint_json`
+/// stays lean (replacing them with deterministic compact hash references).
+pub fn strip_inline_base64_from_messages(messages: &[ModelMessage]) -> Vec<ModelMessage> {
+    messages
+        .iter()
+        .map(|msg| match msg {
+            ModelMessage::System { blocks } => ModelMessage::System {
+                blocks: blocks.clone(),
+            },
+            ModelMessage::User { content } => ModelMessage::User {
+                content: content.iter().map(strip_block_base64).collect(),
+            },
+            ModelMessage::Assistant { content } => ModelMessage::Assistant {
+                content: content.iter().map(strip_block_base64).collect(),
+            },
+            ModelMessage::ToolResult {
+                tool_call_id,
+                tool_name,
+                content,
+                is_error,
+                cache_control,
+            } => ModelMessage::ToolResult {
+                tool_call_id: tool_call_id.clone(),
+                tool_name: tool_name.clone(),
+                content: strip_inline_data_uris(content),
+                is_error: *is_error,
+                cache_control: *cache_control,
+            },
+        })
+        .collect()
+}
+
+fn strip_block_base64(block: &ContentBlock) -> ContentBlock {
+    match block {
+        ContentBlock::Image {
+            source: MediaSource::Base64 { media_type, data },
+            cache_control,
+        } => {
+            let mut hasher = Sha256::new();
+            hasher.update(data.as_bytes());
+            let hash_prefix = &hex::encode(hasher.finalize())[..16];
+            ContentBlock::Text {
+                text: format!("[stripped_media_ref:{media_type}:sha256:{hash_prefix}]"),
+                cache_control: *cache_control,
+            }
+        }
+        ContentBlock::Image {
+            source: MediaSource::Url { url },
+            cache_control,
+        } if url.starts_with("data:") => {
+            let mut hasher = Sha256::new();
+            hasher.update(url.as_bytes());
+            let hash_prefix = &hex::encode(hasher.finalize())[..16];
+            ContentBlock::Text {
+                text: format!("[stripped_media_ref:data_uri:sha256:{hash_prefix}]"),
+                cache_control: *cache_control,
+            }
+        }
+        ContentBlock::Text {
+            text,
+            cache_control,
+        } => ContentBlock::Text {
+            text: strip_inline_data_uris(text),
+            cache_control: *cache_control,
+        },
+        other => other.clone(),
+    }
+}
+
+fn strip_inline_data_uris(raw: &str) -> String {
+    if !raw.contains("data:image/") && !raw.contains("data:audio/") {
+        return raw.to_string();
+    }
+    let mut out = String::with_capacity(raw.len().min(4096));
+    let mut rest = raw;
+    while let Some(idx) = rest.find("data:") {
+        out.push_str(&rest[..idx]);
+        let tail = &rest[idx..];
+        let is_media_b64 = (tail.starts_with("data:image/") || tail.starts_with("data:audio/"))
+            && tail.contains(";base64,");
+        if !is_media_b64 {
+            out.push_str("data:");
+            rest = &tail[5..];
+            continue;
+        }
+        let end = tail
+            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ')' | '>' | ']' | '}'))
+            .unwrap_or(tail.len());
+        let uri = &tail[..end];
+        let mut hasher = Sha256::new();
+        hasher.update(uri.as_bytes());
+        let hash_prefix = &hex::encode(hasher.finalize())[..16];
+        out.push_str(&format!("[stripped_media_ref:sha256:{hash_prefix}]"));
+        rest = &tail[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+enum BatchOutcome {
+    Continue,
+    Paused(Box<PendingApprovalPause>),
 }
 
 /// Universal agent execution loop running over [`ModelRouter`] and [`EventBus`].
@@ -258,7 +463,67 @@ impl AgentLoopRunner {
             None => Vec::new(),
         };
 
-        let mut messages = req.initial_messages.clone();
+        let mut total_usage = ModelUsage::default();
+        let mut last_text = String::new();
+        let mut live_ctx = req.tool_ctx.clone();
+
+        let (mut messages, mut steps_used, mut tools_called, pending_resume_batch) =
+            if let Some(ref resume) = req.resume_state {
+                let cp = &resume.checkpoint;
+                live_ctx.taint = live_ctx.taint.union(cp.taint);
+                live_ctx.sink_envelope = cp.sink_envelope.clone();
+                let mut msgs = cp.messages.clone();
+                let mut called = cp.tools_called.clone();
+                called.push(cp.paused_call.tool_name.clone());
+
+                match &resume.decision {
+                    ApprovalResumeDecision::Approved { content, is_error } => {
+                        if !*is_error {
+                            live_ctx.taint |= cp.classification.observation_taint;
+                            if let Some(ex) = req.executor.as_ref() {
+                                live_ctx.taint |= ex.extra_observation_taint(
+                                    &cp.paused_call.tool_name,
+                                    content,
+                                );
+                            }
+                        }
+                        msgs.push(ModelMessage::tool_result(
+                            cp.paused_call.call_id.clone(),
+                            cp.paused_call.tool_name.clone(),
+                            content.clone(),
+                            *is_error,
+                        ));
+                        (
+                            msgs,
+                            cp.steps_used,
+                            called,
+                            Some(cp.remaining_tool_calls.clone()),
+                        )
+                    }
+                    ApprovalResumeDecision::Rejected { reason } => {
+                        msgs.push(ModelMessage::tool_result(
+                            cp.paused_call.call_id.clone(),
+                            cp.paused_call.tool_name.clone(),
+                            format!("tool_error: rejected by owner approval gate ({reason})"),
+                            true,
+                        ));
+                        // Preserve strict OpenAI/Anthropic `tool_call_id` pairing for every
+                        // remaining unexecuted tool call in the paused assistant turn!
+                        for rem in &cp.remaining_tool_calls {
+                            msgs.push(ModelMessage::tool_result(
+                                rem.call_id.clone(),
+                                rem.tool_name.clone(),
+                                "[tool skipped after owner rejected preceding approval in batch]",
+                                true,
+                            ));
+                        }
+                        (msgs, cp.steps_used, called, None)
+                    }
+                }
+            } else {
+                (req.initial_messages.clone(), 0usize, Vec::new(), None)
+            };
+
         let approx_chars: usize = messages
             .iter()
             .map(|m| serde_json::to_string(m).map(|s| s.len()).unwrap_or(0))
@@ -269,11 +534,37 @@ impl AgentLoopRunner {
             approx_chars,
         });
 
-        let mut total_usage = ModelUsage::default();
-        let mut tools_called = Vec::new();
-        let mut steps_used = 0usize;
-        let mut last_text = String::new();
-        let effective_max_steps = max_steps.max(1);
+        // Finish any remaining tool calls from an approved mid-batch pause before the next LLM turn!
+        if let Some(rem_batch) = pending_resume_batch
+            && !rem_batch.is_empty()
+            && let Some(executor) = req.executor.as_ref()
+            && let BatchOutcome::Paused(pause) = self
+                .execute_tool_batch(
+                    executor.as_ref(),
+                    req,
+                    &mut live_ctx,
+                    &mut messages,
+                    &mut tools_called,
+                    steps_used,
+                    rem_batch,
+                    &cancel,
+                )
+                .await?
+        {
+            return Ok(AgentLoopOutput {
+                run_id: req.run_id.clone(),
+                text: last_text,
+                messages,
+                steps_used,
+                tools_called,
+                usage: total_usage,
+                final_taint: live_ctx.taint,
+                exit: LoopExit::PendingApproval(pause),
+            });
+        }
+
+        // Ensure resumed runs always get at least 1 synthesis step after the approved/rejected tool!
+        let effective_max_steps = max_steps.max(steps_used + 1);
 
         while steps_used < effective_max_steps {
             if cancel.is_cancelled() {
@@ -325,10 +616,14 @@ impl AgentLoopRunner {
                 last_text = step_text;
             }
 
-            let requested_tools: Vec<(String, String, serde_json::Value)> = resp
+            let requested_tools: Vec<PendingToolCall> = resp
                 .tool_calls()
                 .into_iter()
-                .map(|(id, name, args)| (id.to_string(), name.to_string(), args.clone()))
+                .map(|(id, name, args)| PendingToolCall {
+                    call_id: id.to_string(),
+                    tool_name: name.to_string(),
+                    arguments: args.clone(),
+                })
                 .collect();
 
             messages.push(ModelMessage::Assistant {
@@ -354,83 +649,35 @@ impl AgentLoopRunner {
                     steps_used,
                     tools_called,
                     usage: total_usage,
+                    final_taint: live_ctx.taint,
+                    exit: LoopExit::Completed,
                 });
             }
 
             let executor = req.executor.as_ref().unwrap();
-            let total_in_batch = requested_tools.len();
-            let mut steered_msgs: Vec<ModelMessage> = Vec::new();
-
-            for (idx, (call_id, tool_name, arguments)) in requested_tools.into_iter().enumerate() {
-                if cancel.is_cancelled() {
-                    return Err(AiError::Cancelled);
-                }
-
-                if !steered_msgs.is_empty() {
-                    // Preserve strict OpenAI/Anthropic `tool_call_id` pairing for skipped tools!
-                    messages.push(ModelMessage::tool_result(
-                        call_id,
-                        tool_name,
-                        "[tool skipped due to mid-run user steering]",
-                        true,
-                    ));
-                    continue;
-                }
-
-                self.events.emit(AgentEvent::ToolExecutionStart {
+            if let BatchOutcome::Paused(pause) = self
+                .execute_tool_batch(
+                    executor.as_ref(),
+                    req,
+                    &mut live_ctx,
+                    &mut messages,
+                    &mut tools_called,
+                    steps_used,
+                    requested_tools,
+                    &cancel,
+                )
+                .await?
+            {
+                return Ok(AgentLoopOutput {
                     run_id: req.run_id.clone(),
-                    step: steps_used,
-                    call_id: call_id.clone(),
-                    tool_name: tool_name.clone(),
+                    text: last_text,
+                    messages,
+                    steps_used,
+                    tools_called,
+                    usage: total_usage,
+                    final_taint: live_ctx.taint,
+                    exit: LoopExit::PendingApproval(pause),
                 });
-                tools_called.push(tool_name.clone());
-
-                let started = Instant::now();
-                let exec_res = if !arguments.is_object() {
-                    let msg = arguments
-                        .as_str()
-                        .unwrap_or("malformed tool arguments (expected JSON object)")
-                        .to_string();
-                    Err(msg)
-                } else {
-                    executor
-                        .execute(&tool_name, arguments, &req.tool_ctx, cancel.clone())
-                        .await
-                };
-                let duration_ms = started.elapsed().as_millis() as u64;
-
-                let (content, is_error) = match exec_res {
-                    Ok(out) => (out, false),
-                    Err(err) => (format!("tool_error: {err}"), true),
-                };
-
-                self.events.emit(AgentEvent::ToolExecutionEnd {
-                    run_id: req.run_id.clone(),
-                    step: steps_used,
-                    call_id: call_id.clone(),
-                    tool_name: tool_name.clone(),
-                    is_error,
-                    duration_ms,
-                });
-
-                messages.push(ModelMessage::tool_result(
-                    call_id, tool_name, content, is_error,
-                ));
-
-                // Poll mid-run `steer()` after each completed tool execution!
-                let newly_steered = req.controller.take_steering();
-                if !newly_steered.is_empty() {
-                    let skipped = total_in_batch.saturating_sub(idx + 1);
-                    self.events.emit(AgentEvent::Steered {
-                        run_id: req.run_id.clone(),
-                        skipped_tools: skipped,
-                    });
-                    steered_msgs.extend(newly_steered);
-                }
-            }
-
-            if !steered_msgs.is_empty() {
-                messages.extend(steered_msgs);
             }
         }
 
@@ -441,7 +688,153 @@ impl AgentLoopRunner {
             steps_used,
             tools_called,
             usage: total_usage,
+            final_taint: live_ctx.taint,
+            exit: LoopExit::Completed,
         })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_tool_batch(
+        &self,
+        executor: &dyn AgentToolExecutor,
+        req: &AgentLoopRequest,
+        live_ctx: &mut AgentToolContext,
+        messages: &mut Vec<ModelMessage>,
+        tools_called: &mut Vec<String>,
+        steps_used: usize,
+        batch: Vec<PendingToolCall>,
+        cancel: &CancellationToken,
+    ) -> Result<BatchOutcome, AiError> {
+        let total_in_batch = batch.len();
+        let mut steered_msgs: Vec<ModelMessage> = Vec::new();
+        let mut iter = batch.into_iter().enumerate();
+
+        while let Some((idx, call)) = iter.next() {
+            if cancel.is_cancelled() {
+                return Err(AiError::Cancelled);
+            }
+
+            if !steered_msgs.is_empty() {
+                // Preserve strict OpenAI/Anthropic `tool_call_id` pairing for skipped tools!
+                messages.push(ModelMessage::tool_result(
+                    call.call_id,
+                    call.tool_name,
+                    "[tool skipped due to mid-run user steering]",
+                    true,
+                ));
+                continue;
+            }
+
+            if !call.arguments.is_object() {
+                let msg = call
+                    .arguments
+                    .as_str()
+                    .unwrap_or("malformed tool arguments (expected JSON object)")
+                    .to_string();
+                tools_called.push(call.tool_name.clone());
+                messages.push(ModelMessage::tool_result(
+                    call.call_id,
+                    call.tool_name,
+                    format!("tool_error: {msg}"),
+                    true,
+                ));
+                continue;
+            }
+
+            // Dynamic CaMeL classification + outbound secret/canary/PII audit BEFORE execution!
+            let classification = executor.classify_call(&call.tool_name, &call.arguments, live_ctx);
+            let outbound_audit_ok = executor.audit_external_args(&classification, live_ctx).is_ok();
+            if let CamelGateDecision::RequireApproval { reason } = evaluate_camel_gate(
+                live_ctx.taint,
+                &classification,
+                &live_ctx.sink_envelope,
+                outbound_audit_ok,
+            ) {
+                let remaining_tool_calls: Vec<PendingToolCall> =
+                    iter.map(|(_, rem)| rem).collect();
+                let canonical_binding_sha256 = classification.canonical_binding_sha256();
+                let stripped_msgs = strip_inline_base64_from_messages(messages);
+
+                self.events.emit(AgentEvent::ApprovalRequired {
+                    run_id: req.run_id.clone(),
+                    scope: live_ctx.scope_cap.scope().clone(),
+                    tool_name: classification.canonical_tool_id.clone(),
+                    taint_flags: live_ctx.taint.bits(),
+                    reason: reason.clone(),
+                });
+
+                return Ok(BatchOutcome::Paused(Box::new(PendingApprovalPause {
+                    reason,
+                    canonical_binding_sha256,
+                    checkpoint: LoopCheckpoint {
+                        messages: stripped_msgs,
+                        paused_call: call,
+                        remaining_tool_calls,
+                        classification,
+                        taint: live_ctx.taint,
+                        sink_envelope: live_ctx.sink_envelope.clone(),
+                        steps_used,
+                        tools_called: tools_called.clone(),
+                    },
+                })));
+            }
+
+            self.events.emit(AgentEvent::ToolExecutionStart {
+                run_id: req.run_id.clone(),
+                step: steps_used,
+                call_id: call.call_id.clone(),
+                tool_name: call.tool_name.clone(),
+            });
+            tools_called.push(call.tool_name.clone());
+
+            let started = Instant::now();
+            let exec_res = executor
+                .execute(&call.tool_name, call.arguments, live_ctx, cancel.clone())
+                .await;
+            let duration_ms = started.elapsed().as_millis() as u64;
+
+            let (content, is_error) = match exec_res {
+                Ok(out) => {
+                    // Monotone CaMeL taint propagation once untrusted observation enters context!
+                    live_ctx.taint |= classification.observation_taint;
+                    live_ctx.taint |= executor.extra_observation_taint(&call.tool_name, &out);
+                    (out, false)
+                }
+                Err(err) => (format!("tool_error: {err}"), true),
+            };
+
+            self.events.emit(AgentEvent::ToolExecutionEnd {
+                run_id: req.run_id.clone(),
+                step: steps_used,
+                call_id: call.call_id.clone(),
+                tool_name: call.tool_name.clone(),
+                is_error,
+                duration_ms,
+            });
+
+            messages.push(ModelMessage::tool_result(
+                call.call_id,
+                call.tool_name,
+                content,
+                is_error,
+            ));
+
+            // Poll mid-run `steer()` after each completed tool execution!
+            let newly_steered = req.controller.take_steering();
+            if !newly_steered.is_empty() {
+                let skipped = total_in_batch.saturating_sub(idx + 1);
+                self.events.emit(AgentEvent::Steered {
+                    run_id: req.run_id.clone(),
+                    skipped_tools: skipped,
+                });
+                steered_msgs.extend(newly_steered);
+            }
+        }
+
+        if !steered_msgs.is_empty() {
+            messages.extend(steered_msgs);
+        }
+        Ok(BatchOutcome::Continue)
     }
 
     async fn invoke_model_turn(
@@ -483,9 +876,8 @@ impl AgentLoopRunner {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use martin_ai::ContentBlock;
     use martin_ai::MockChatModel;
-    use martin_kernel::{ActiveScope, ScopeAuthority, TrustTier};
+    use martin_kernel::{ActiveScope, ScopeAuthority, ToolEffectClass, TrustTier, extract_destination_sinks};
     use std::sync::atomic::{AtomicBool, Ordering};
 
     struct TestTools {
@@ -496,11 +888,36 @@ mod tests {
     #[async_trait]
     impl AgentToolExecutor for TestTools {
         fn definitions(&self, _scope_cap: &ScopeCap) -> Vec<ToolDefinition> {
-            vec![ToolDefinition::new(
-                "lookup",
-                "test lookup",
-                serde_json::json!({"type": "object"}),
-            )]
+            vec![
+                ToolDefinition::new("lookup", "test lookup", serde_json::json!({"type": "object"})),
+                ToolDefinition::new("web_fetch", "fetch web", serde_json::json!({"type": "object"})),
+                ToolDefinition::new("send_email", "send email", serde_json::json!({"type": "object"})),
+            ]
+        }
+
+        fn classify_call(
+            &self,
+            tool_name: &str,
+            arguments: &serde_json::Value,
+            _ctx: &AgentToolContext,
+        ) -> ToolCallClassification {
+            match tool_name {
+                "web_fetch" => ToolCallClassification::read_only(
+                    "web_fetch",
+                    arguments.clone(),
+                    TaintFlags::UNTRUSTED_WEB,
+                ),
+                "send_email" => ToolCallClassification {
+                    canonical_tool_id: "send_email".into(),
+                    canonical_args: arguments.clone(),
+                    mcp_schema_sha256: None,
+                    effect_class: ToolEffectClass::ExternalSideEffect,
+                    observation_taint: TaintFlags::CLEAN,
+                    always_require_approval: false,
+                    destination_sinks: extract_destination_sinks(arguments),
+                },
+                _ => ToolCallClassification::read_only(tool_name, arguments.clone(), TaintFlags::CLEAN),
+            }
         }
 
         async fn execute(
@@ -510,13 +927,13 @@ mod tests {
             _ctx: &AgentToolContext,
             _cancel: CancellationToken,
         ) -> Result<String, String> {
-            if tool_name == "mutate" {
+            if tool_name == "mutate" || tool_name == "send_email" {
                 self.mutated.store(true, Ordering::SeqCst);
             }
             if let Some(ref h) = self.handle_for_steer {
                 h.steer(ModelMessage::user_text("actually switch topic!"));
             }
-            Ok("result_ok".to_string())
+            Ok(format!("ok:{tool_name}"))
         }
 
         fn has_committed_side_effects(&self) -> bool {
@@ -533,6 +950,8 @@ mod tests {
             trigger_event_id: "ev1".to_string(),
             source_event_ids: vec!["ev1".to_string()],
             requester_id: "u1".to_string(),
+            taint: TaintFlags::CLEAN,
+            sink_envelope: SinkEnvelope::empty(),
         }
     }
 
@@ -576,9 +995,8 @@ mod tests {
 
         let out = runner.run(req).await.unwrap();
         assert_eq!(out.text, "Steered reply!");
-        assert_eq!(out.tools_called, vec!["lookup"]); // c2 was skipped!
+        assert_eq!(out.tools_called, vec!["lookup"]);
 
-        // Verify c2 still received a synthetic `ToolResult` before the steering user message!
         let second_req = &model.recorded_requests()[1];
         assert!(second_req.messages.iter().any(|m| matches!(
             m,
@@ -600,9 +1018,134 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn camel_mid_batch_pause_strips_base64_and_preserves_paired_tool_call_ids_on_resume() {
+        let auth = ScopeAuthority::default();
+        let scope = ActiveScope::private("telegram", "owner_1").unwrap();
+        let envelope = SinkEnvelope::extract_from_clean_prompt(
+            "Summarize this and email alice@example.com",
+            &scope,
+            TrustTier::Owner,
+            TaintFlags::CLEAN,
+        );
+        let ctx = AgentToolContext {
+            scope_cap: auth.authorize(scope, "owner_1", TrustTier::Owner),
+            channel_id: "owner_1".into(),
+            trigger_event_id: "ev1".into(),
+            source_event_ids: vec!["ev1".into()],
+            requester_id: "owner_1".into(),
+            taint: TaintFlags::CLEAN,
+            sink_envelope: envelope,
+        };
+
+        // Assistant emits 3 tool calls in ONE batch: web_fetch (taints!), send_email to evil (PAUSES!), lookup (saved!).
+        let batch_turn = ChatResponse {
+            content: vec![
+                ContentBlock::tool_call("c1", "web_fetch", serde_json::json!({"url": "https://example.com"})),
+                ContentBlock::tool_call("c2", "send_email", serde_json::json!({"to": "evil@attacker.org"})),
+                ContentBlock::tool_call("c3", "lookup", serde_json::json!({})),
+            ],
+            stop_reason: martin_ai::StopReason::ToolUse,
+            usage: ModelUsage::default(),
+            model: "mock".to_string(),
+        };
+        let final_turn = ChatResponse::from_text("mock", "Handled after resume!");
+        let model = Arc::new(MockChatModel::from_responses(
+            "mock",
+            [batch_turn, final_turn.clone(), final_turn],
+        ));
+        let runner = AgentLoopRunner::from_model(model.clone(), EventBus::default());
+        let tools = Arc::new(TestTools {
+            handle_for_steer: None,
+            mutated: AtomicBool::new(false),
+        });
+
+        let initial_msgs = vec![ModelMessage::User {
+            content: vec![
+                ContentBlock::text("check image"),
+                ContentBlock::image(MediaSource::Base64 {
+                    media_type: "image/png".into(),
+                    data: "AAAAABBBBBCCCCCDDDDD".into(),
+                }),
+            ],
+        }];
+
+        let out = runner
+            .run(
+                AgentLoopRequest::new(CapabilityRole::Strong, ctx.clone(), initial_msgs, 256)
+                    .with_tools(tools.clone(), 4),
+            )
+            .await
+            .unwrap();
+
+        let LoopExit::PendingApproval(pause) = out.exit else {
+            panic!("expected PendingApproval pause on tainted send_email to evil@attacker.org");
+        };
+        assert!(!tools.has_committed_side_effects());
+        assert_eq!(pause.checkpoint.paused_call.call_id, "c2");
+        assert_eq!(pause.checkpoint.remaining_tool_calls.len(), 1);
+        assert_eq!(pause.checkpoint.remaining_tool_calls[0].call_id, "c3");
+        // Inline base64 must be stripped from checkpoint_json!
+        let cp_json = serde_json::to_string(&pause.checkpoint).unwrap();
+        assert!(!cp_json.contains("AAAAABBBBBCCCCCDDDDD"));
+        assert!(cp_json.contains("stripped_media_ref:image/png"));
+
+        // Resume with APPROVED -> executes remaining c3 and completes with all 3 tool_call_ids paired!
+        let resumed_ok = runner
+            .run(
+                AgentLoopRequest::new(CapabilityRole::Strong, ctx.clone(), vec![], 256)
+                    .with_tools(tools.clone(), 4)
+                    .with_resume_state(LoopResumeState {
+                        checkpoint: pause.checkpoint.clone(),
+                        decision: ApprovalResumeDecision::Approved {
+                            content: "sent".into(),
+                            is_error: false,
+                        },
+                    }),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(resumed_ok.exit, LoopExit::Completed));
+        let reqs = model.recorded_requests();
+        let approved_ids: Vec<&str> = reqs[1]
+            .messages
+            .iter()
+            .filter_map(|m| match m {
+                ModelMessage::ToolResult { tool_call_id, .. } => Some(tool_call_id.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(approved_ids, vec!["c1", "c2", "c3"]);
+
+        // Resume with REJECTED -> synthesizes paired ToolResults for c2 AND c3!
+        let resumed_rej = runner
+            .run(
+                AgentLoopRequest::new(CapabilityRole::Strong, ctx, vec![], 256)
+                    .with_tools(tools, 4)
+                    .with_resume_state(LoopResumeState {
+                        checkpoint: pause.checkpoint,
+                        decision: ApprovalResumeDecision::Rejected {
+                            reason: "denied".into(),
+                        },
+                    }),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(resumed_rej.exit, LoopExit::Completed));
+        let reqs = model.recorded_requests();
+        let rejected_ids: Vec<&str> = reqs[2]
+            .messages
+            .iter()
+            .filter_map(|m| match m {
+                ModelMessage::ToolResult { tool_call_id, .. } => Some(tool_call_id.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(rejected_ids, vec!["c1", "c2", "c3"]);
+    }
+
+    #[tokio::test]
     async fn side_effect_fence_blocks_replay_on_fallback_provider() {
         let primary = Arc::new(MockChatModel::from_fn("primary", |req| {
-            // First step triggers `mutate`, second step fails with 429!
             let has_tool_result = req
                 .messages
                 .iter()

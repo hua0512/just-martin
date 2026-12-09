@@ -388,7 +388,7 @@ impl ScopedMemoryStore {
             Vec::new()
         } else {
             let mut ev_stmt = conn.prepare(
-                "SELECT e.seq, e.event_id, e.ts, e.actor_id, COALESCE(e.actor_name, e.actor_id), e.text_content, e.payload_json, e.reply_to_id,
+                "SELECT e.seq, e.event_id, e.ts, e.actor_id, COALESCE(e.actor_name, e.actor_id), e.trust_tier, e.text_content, e.payload_json, e.reply_to_id,
                         CASE WHEN e.reply_to_id IS NOT NULL AND (
                             EXISTS(SELECT 1 FROM events r WHERE r.scope = e.scope AND r.event_id = e.reply_to_id AND r.recalled_at IS NOT NULL)
                             OR EXISTS(SELECT 1 FROM recall_tombstones rt WHERE rt.scope = e.scope AND rt.event_id = e.reply_to_id)
@@ -414,11 +414,12 @@ impl ScopedMemoryStore {
                         r.get::<_, i64>(2)?,
                         r.get::<_, String>(3)?,
                         r.get::<_, String>(4)?,
-                        r.get::<_, Option<String>>(5)?,
-                        r.get::<_, String>(6)?,
-                        r.get::<_, Option<String>>(7)?,
-                        r.get::<_, i64>(8)?,
-                        r.get::<_, f64>(9)?,
+                        r.get::<_, String>(5)?,
+                        r.get::<_, Option<String>>(6)?,
+                        r.get::<_, String>(7)?,
+                        r.get::<_, Option<String>>(8)?,
+                        r.get::<_, i64>(9)?,
+                        r.get::<_, f64>(10)?,
                     ))
                 })?;
             for row in rows {
@@ -428,6 +429,7 @@ impl ScopedMemoryStore {
                     ts,
                     actor_id,
                     actor_name,
+                    trust_tier,
                     text_opt,
                     payload_json,
                     reply_to_id,
@@ -445,6 +447,7 @@ impl ScopedMemoryStore {
                     continue;
                 }
                 let (atts, mut rc, fc, _) = parse_rich_payload(&payload_json);
+                let is_forwarded = fc.is_some();
                 if reply_recalled != 0
                     && let Some(rid) = reply_to_id.as_deref()
                 {
@@ -476,6 +479,8 @@ impl ScopedMemoryStore {
                         ts,
                         actor_id,
                         actor_name,
+                        trust_tier,
+                        is_forwarded,
                         text,
                     },
                 ));

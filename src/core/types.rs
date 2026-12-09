@@ -537,6 +537,34 @@ pub enum OutboundAction {
         channel_id: String,
         target_actor_id: String,
     },
+    /// Confined outbound image (`data/artifacts/<scope_hash>/`, `<= 8 MiB`, magic-byte verified).
+    Image {
+        scope: ActiveScope,
+        channel_id: String,
+        artifact_scope: String,
+        file_path: String,
+        caption: Option<String>,
+        reply_to_event_id: Option<String>,
+    },
+    /// Confined outbound document/file (`data/artifacts/<scope_hash>/`, `<= 16 MiB`).
+    File {
+        scope: ActiveScope,
+        channel_id: String,
+        artifact_scope: String,
+        file_path: String,
+        file_name: String,
+        caption: Option<String>,
+        reply_to_event_id: Option<String>,
+    },
+    /// Confined outbound voice message (`data/tts_cache/<scope_hash>/` or `data/artifacts/<scope_hash>/`, `<= 8 MiB`).
+    Voice {
+        scope: ActiveScope,
+        channel_id: String,
+        artifact_scope: String,
+        file_path: String,
+        duration_secs: Option<u32>,
+        reply_to_event_id: Option<String>,
+    },
 }
 
 // ============================================================================
@@ -781,6 +809,10 @@ pub struct TranscriptHit {
     #[serde(default)]
     pub actor_id: String,
     pub actor_name: String,
+    #[serde(default)]
+    pub trust_tier: String,
+    #[serde(default)]
+    pub is_forwarded: bool,
     pub text: String,
 }
 

@@ -928,6 +928,253 @@ impl AdapterSeam for TelegramAdapter {
                 })
             }
             OutboundAction::Poke { .. } => Ok(SendReceipt::default()),
+            OutboundAction::Image {
+                scope,
+                channel_id,
+                artifact_scope,
+                file_path,
+                caption,
+                reply_to_event_id,
+            } => {
+                if artifact_scope != scope.to_key() {
+                    return Err(SeamError::Adapter(format!(
+                        "blocked cross-scope outbound image `{artifact_scope}` in `{}`",
+                        scope.to_key()
+                    )));
+                }
+                let (artifacts_root, _) =
+                    crate::adapters::media_roots_from_stickers(&self.cfg.stickers_root);
+                let fp = PathBuf::from(&file_path);
+                let sk = scope.to_key();
+                let (bytes, mime) = tokio::task::spawn_blocking(move || {
+                    crate::memory::store::read_confined_outbound_bytes(
+                        &fp,
+                        &[artifacts_root],
+                        &sk,
+                        crate::memory::store::ArtifactKind::Image,
+                        crate::memory::store::MAX_OUTBOUND_IMAGE_BYTES,
+                    )
+                })
+                .await
+                .map_err(|e| SeamError::Adapter(format!("telegram image read join error: {e}")))?
+                .map_err(SeamError::Adapter)?;
+
+                let ext = match mime.as_str() {
+                    "image/png" => "png",
+                    "image/gif" => "gif",
+                    "image/webp" => "webp",
+                    _ => "jpg",
+                };
+                let (method, field) = if mime == "image/gif" {
+                    ("sendAnimation", "animation")
+                } else {
+                    ("sendPhoto", "photo")
+                };
+                let part = reqwest::multipart::Part::bytes(bytes)
+                    .file_name(format!("image.{ext}"))
+                    .mime_str(&mime)
+                    .map_err(|e| SeamError::Adapter(format!("invalid image mime: {e}")))?;
+                let mut form = reqwest::multipart::Form::new()
+                    .text("chat_id", channel_id.clone())
+                    .part(field, part);
+                if let Some(cap) = caption.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    form = form.text("caption", cap.chars().take(1_000).collect::<String>());
+                }
+                if let Some(rid) = reply_to_event_id
+                    .as_deref()
+                    .and_then(|s| s.trim().parse::<i64>().ok())
+                {
+                    form = form.text(
+                        "reply_parameters",
+                        serde_json::json!({ "message_id": rid }).to_string(),
+                    );
+                }
+                let resp = self
+                    .client
+                    .post(self.endpoint(method))
+                    .multipart(form)
+                    .send()
+                    .await
+                    .map_err(|e| SeamError::Adapter(e.to_string()))?;
+                if !resp.status().is_success() {
+                    return Err(SeamError::Adapter(format!(
+                        "Telegram {method} HTTP {}",
+                        resp.status()
+                    )));
+                }
+                let body = resp.json::<serde_json::Value>().await.ok();
+                Ok(SendReceipt {
+                    message_id: body
+                        .as_ref()
+                        .and_then(|v| v["result"]["message_id"].as_i64())
+                        .map(|id| id.to_string()),
+                    new_platform_ref: body.as_ref().and_then(extract_telegram_media_file_id),
+                    new_media_kind: Some("photo".to_string()),
+                })
+            }
+            OutboundAction::File {
+                scope,
+                channel_id,
+                artifact_scope,
+                file_path,
+                file_name,
+                caption,
+                reply_to_event_id,
+            } => {
+                if artifact_scope != scope.to_key() {
+                    return Err(SeamError::Adapter(format!(
+                        "blocked cross-scope outbound file `{artifact_scope}` in `{}`",
+                        scope.to_key()
+                    )));
+                }
+                let (artifacts_root, _) =
+                    crate::adapters::media_roots_from_stickers(&self.cfg.stickers_root);
+                let fp = PathBuf::from(&file_path);
+                let sk = scope.to_key();
+                let (bytes, mime) = tokio::task::spawn_blocking(move || {
+                    crate::memory::store::read_confined_outbound_bytes(
+                        &fp,
+                        &[artifacts_root],
+                        &sk,
+                        crate::memory::store::ArtifactKind::File,
+                        crate::memory::store::MAX_OUTBOUND_FILE_BYTES,
+                    )
+                })
+                .await
+                .map_err(|e| SeamError::Adapter(format!("telegram file read join error: {e}")))?
+                .map_err(SeamError::Adapter)?;
+
+                let safe_name = if file_name.trim().is_empty() {
+                    "artifact.bin".to_string()
+                } else {
+                    file_name.trim().chars().take(128).collect()
+                };
+                let part = reqwest::multipart::Part::bytes(bytes.clone())
+                    .file_name(safe_name.clone())
+                    .mime_str(&mime)
+                    .unwrap_or_else(|_| {
+                        reqwest::multipart::Part::bytes(bytes)
+                            .file_name(safe_name)
+                            .mime_str("application/octet-stream")
+                            .expect("static MIME")
+                    });
+                let mut form = reqwest::multipart::Form::new()
+                    .text("chat_id", channel_id.clone())
+                    .part("document", part);
+                if let Some(cap) = caption.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    form = form.text("caption", cap.chars().take(1_000).collect::<String>());
+                }
+                if let Some(rid) = reply_to_event_id
+                    .as_deref()
+                    .and_then(|s| s.trim().parse::<i64>().ok())
+                {
+                    form = form.text(
+                        "reply_parameters",
+                        serde_json::json!({ "message_id": rid }).to_string(),
+                    );
+                }
+                let resp = self
+                    .client
+                    .post(self.endpoint("sendDocument"))
+                    .multipart(form)
+                    .send()
+                    .await
+                    .map_err(|e| SeamError::Adapter(e.to_string()))?;
+                if !resp.status().is_success() {
+                    return Err(SeamError::Adapter(format!(
+                        "Telegram sendDocument HTTP {}",
+                        resp.status()
+                    )));
+                }
+                let body = resp.json::<serde_json::Value>().await.ok();
+                Ok(SendReceipt {
+                    message_id: body
+                        .as_ref()
+                        .and_then(|v| v["result"]["message_id"].as_i64())
+                        .map(|id| id.to_string()),
+                    new_platform_ref: None,
+                    new_media_kind: None,
+                })
+            }
+            OutboundAction::Voice {
+                scope,
+                channel_id,
+                artifact_scope,
+                file_path,
+                duration_secs,
+                reply_to_event_id,
+            } => {
+                if artifact_scope != scope.to_key() {
+                    return Err(SeamError::Adapter(format!(
+                        "blocked cross-scope outbound voice `{artifact_scope}` in `{}`",
+                        scope.to_key()
+                    )));
+                }
+                let (artifacts_root, tts_root) =
+                    crate::adapters::media_roots_from_stickers(&self.cfg.stickers_root);
+                let fp = PathBuf::from(&file_path);
+                let sk = scope.to_key();
+                let (bytes, mime) = tokio::task::spawn_blocking(move || {
+                    crate::memory::store::read_confined_outbound_bytes(
+                        &fp,
+                        &[tts_root, artifacts_root],
+                        &sk,
+                        crate::memory::store::ArtifactKind::Voice,
+                        crate::memory::store::MAX_OUTBOUND_VOICE_BYTES,
+                    )
+                })
+                .await
+                .map_err(|e| SeamError::Adapter(format!("telegram voice read join error: {e}")))?
+                .map_err(SeamError::Adapter)?;
+
+                // Telegram `sendVoice` consumes OGG/Opus directly; fall back to `sendAudio` for MP3/WAV.
+                let (method, field, fname) = if mime == "audio/ogg" {
+                    ("sendVoice", "voice", "voice.ogg")
+                } else {
+                    ("sendAudio", "audio", "voice.mp3")
+                };
+                let part = reqwest::multipart::Part::bytes(bytes)
+                    .file_name(fname)
+                    .mime_str(&mime)
+                    .map_err(|e| SeamError::Adapter(format!("invalid voice mime: {e}")))?;
+                let mut form = reqwest::multipart::Form::new()
+                    .text("chat_id", channel_id.clone())
+                    .part(field, part);
+                if let Some(d) = duration_secs {
+                    form = form.text("duration", d.to_string());
+                }
+                if let Some(rid) = reply_to_event_id
+                    .as_deref()
+                    .and_then(|s| s.trim().parse::<i64>().ok())
+                {
+                    form = form.text(
+                        "reply_parameters",
+                        serde_json::json!({ "message_id": rid }).to_string(),
+                    );
+                }
+                let resp = self
+                    .client
+                    .post(self.endpoint(method))
+                    .multipart(form)
+                    .send()
+                    .await
+                    .map_err(|e| SeamError::Adapter(e.to_string()))?;
+                if !resp.status().is_success() {
+                    return Err(SeamError::Adapter(format!(
+                        "Telegram {method} HTTP {}",
+                        resp.status()
+                    )));
+                }
+                let body = resp.json::<serde_json::Value>().await.ok();
+                Ok(SendReceipt {
+                    message_id: body
+                        .as_ref()
+                        .and_then(|v| v["result"]["message_id"].as_i64())
+                        .map(|id| id.to_string()),
+                    new_platform_ref: None,
+                    new_media_kind: None,
+                })
+            }
         }
     }
 

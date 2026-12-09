@@ -107,6 +107,7 @@ pub struct ModelSuite {
     pub role_router: Option<Arc<RoleLlmRouter>>,
     pub live_llm: bool,
     pub asr: Option<Arc<dyn AsrSeam>>,
+    pub tts: Option<Arc<dyn crate::core::seams::TtsSeam>>,
     pub search: Option<Arc<dyn SearchSeam>>,
     pub embedding: Option<Arc<dyn EmbeddingSeam>>,
     pub telemetry_config: TelemetryBudgetConfig,
@@ -140,6 +141,7 @@ impl ModelSuite {
             role_router: None,
             live_llm: false,
             asr: None,
+            tts: None,
             search: None,
             embedding: None,
             telemetry_config: TelemetryBudgetConfig::default().sanitized(),
@@ -173,6 +175,7 @@ impl ModelSuite {
             role_router: None,
             live_llm: true,
             asr: None,
+            tts: None,
             search: None,
             embedding: None,
             telemetry_config: TelemetryBudgetConfig::default().sanitized(),
@@ -192,6 +195,7 @@ impl ModelSuite {
             live_llm,
         } = build_llm(cfg_ref, is_example_fallback);
         let asr = build_asr(cfg_ref, is_example_fallback);
+        let tts = build_tts(cfg_ref, is_example_fallback);
         let search = build_search(cfg_ref);
         let embedding = build_embedding(cfg_ref, is_example_fallback);
         let telemetry_config = quirks_config
@@ -208,11 +212,24 @@ impl ModelSuite {
             role_router,
             live_llm,
             asr,
+            tts,
             search,
             embedding,
             telemetry_config,
         }
     }
+}
+
+/// Builds opt-in [`crate::core::seams::TtsSeam`] from `roles.tts` in `model-quirks.json` (default OFF).
+pub fn build_tts(
+    cfg: Option<&ModelQuirksConfig>,
+    is_example_fallback: bool,
+) -> Option<Arc<dyn crate::core::seams::TtsSeam>> {
+    if is_example_fallback {
+        return None;
+    }
+    let cfg = cfg?;
+    crate::skills::tts::build_tts_seam_from_quirks(cfg, env_non_empty)
 }
 
 /// Builds [`DecisionRouter`] from `model-quirks.json` and environment variables.
@@ -942,6 +959,8 @@ impl HotReloader {
                     role_chains_updated = true;
                 }
             }
+            let new_tts = build_tts(Some(&cfg), is_example);
+            self.engine.swap_tts_seam(new_tts);
         }
 
         let fresh_persona = crate::persona::PersonaRegistry::load_or_fallback(

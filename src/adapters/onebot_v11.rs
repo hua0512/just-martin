@@ -1705,6 +1705,192 @@ impl AdapterSeam for OneBotV11Adapter {
                 }
                 Ok(None)
             }
+            OutboundAction::Image {
+                scope,
+                channel_id,
+                artifact_scope,
+                file_path,
+                caption,
+                reply_to_event_id,
+            } => {
+                if artifact_scope != scope.to_key() {
+                    return Err(SeamError::Adapter(
+                        "outbound image scope isolation violation".to_string(),
+                    ));
+                }
+                let (artifacts_root, _) =
+                    crate::adapters::media_roots_from_stickers(&self.cfg.stickers_root);
+                let fp = PathBuf::from(&file_path);
+                let sk = scope.to_key();
+                let (bytes, _mime) = tokio::task::spawn_blocking(move || {
+                    crate::memory::store::read_confined_outbound_bytes(
+                        &fp,
+                        &[artifacts_root],
+                        &sk,
+                        crate::memory::store::ArtifactKind::Image,
+                        crate::memory::store::MAX_OUTBOUND_IMAGE_BYTES,
+                    )
+                })
+                .await
+                .map_err(|e| SeamError::Adapter(format!("onebot image read join error: {e}")))?
+                .map_err(SeamError::Adapter)?;
+                let b64_uri = format!("base64://{}", encode_base64(&bytes));
+                let mut segments = Vec::with_capacity(3);
+                if let Some(rid) = reply_to_event_id.as_deref().map(str::trim)
+                    && is_valid_onebot_reply_id(rid)
+                {
+                    segments.push(serde_json::json!({ "type": "reply", "data": { "id": rid } }));
+                }
+                if let Some(cap) = caption.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    segments.push(serde_json::json!({ "type": "text", "data": { "text": format!("{cap}\n") } }));
+                }
+                segments.push(serde_json::json!({
+                    "type": "image",
+                    "data": { "file": b64_uri }
+                }));
+                let (action, params) = if scope.is_group() {
+                    (
+                        "send_group_msg",
+                        serde_json::json!({ "group_id": parse_qq_id(&channel_id), "message": segments }),
+                    )
+                } else {
+                    (
+                        "send_private_msg",
+                        serde_json::json!({ "user_id": parse_qq_id(&channel_id), "message": segments }),
+                    )
+                };
+                let resp = self.call_action(action, params).await?;
+                let msg_id = resp["data"]["message_id"]
+                    .as_i64()
+                    .map(|i| i.to_string())
+                    .or_else(|| resp["data"]["message_id"].as_str().map(str::to_string));
+                self.remember_own_sent_msg_id(msg_id.as_deref());
+                Ok(msg_id)
+            }
+            OutboundAction::File {
+                scope,
+                channel_id,
+                artifact_scope,
+                file_path,
+                file_name,
+                ..
+            } => {
+                if artifact_scope != scope.to_key() {
+                    return Err(SeamError::Adapter(
+                        "outbound file scope isolation violation".to_string(),
+                    ));
+                }
+                let (artifacts_root, _) =
+                    crate::adapters::media_roots_from_stickers(&self.cfg.stickers_root);
+                let fp = PathBuf::from(&file_path);
+                let sk = scope.to_key();
+                let (bytes, _mime) = tokio::task::spawn_blocking(move || {
+                    crate::memory::store::read_confined_outbound_bytes(
+                        &fp,
+                        &[artifacts_root],
+                        &sk,
+                        crate::memory::store::ArtifactKind::File,
+                        crate::memory::store::MAX_OUTBOUND_FILE_BYTES,
+                    )
+                })
+                .await
+                .map_err(|e| SeamError::Adapter(format!("onebot file read join error: {e}")))?
+                .map_err(SeamError::Adapter)?;
+                let safe_name = if file_name.trim().is_empty() {
+                    "artifact.bin".to_string()
+                } else {
+                    file_name.trim().chars().take(128).collect()
+                };
+                let b64_uri = format!("base64://{}", encode_base64(&bytes));
+                let (action, params) = if scope.is_group() {
+                    (
+                        "upload_group_file",
+                        serde_json::json!({
+                            "group_id": parse_qq_id(&channel_id),
+                            "file": b64_uri,
+                            "name": safe_name,
+                        }),
+                    )
+                } else {
+                    (
+                        "upload_private_file",
+                        serde_json::json!({
+                            "user_id": parse_qq_id(&channel_id),
+                            "file": b64_uri,
+                            "name": safe_name,
+                        }),
+                    )
+                };
+                let _ = self.call_action(action, params).await?;
+                Ok(None)
+            }
+            OutboundAction::Voice {
+                scope,
+                channel_id,
+                artifact_scope,
+                file_path,
+                reply_to_event_id,
+                ..
+            } => {
+                if artifact_scope != scope.to_key() {
+                    return Err(SeamError::Adapter(
+                        "outbound voice scope isolation violation".to_string(),
+                    ));
+                }
+                let (artifacts_root, tts_root) =
+                    crate::adapters::media_roots_from_stickers(&self.cfg.stickers_root);
+                let fp = PathBuf::from(&file_path);
+                let sk = scope.to_key();
+                let (bytes, mime) = tokio::task::spawn_blocking(move || {
+                    crate::memory::store::read_confined_outbound_bytes(
+                        &fp,
+                        &[tts_root, artifacts_root],
+                        &sk,
+                        crate::memory::store::ArtifactKind::Voice,
+                        crate::memory::store::MAX_OUTBOUND_VOICE_BYTES,
+                    )
+                })
+                .await
+                .map_err(|e| SeamError::Adapter(format!("onebot voice read join error: {e}")))?
+                .map_err(SeamError::Adapter)?;
+                let napcat_transcodes = std::env::var("JUST_MARTIN_ONEBOT_ALLOW_NON_SILK_VOICE")
+                    .ok()
+                    .is_some_and(|v| matches!(v.trim(), "1" | "true" | "yes"));
+                if !crate::memory::store::is_silk_v3(&bytes) && !napcat_transcodes {
+                    return Err(SeamError::Adapter(format!(
+                        "QQ OneBot v11 voice bubble requires SILK v3 audio (got `{mime}`); configure external SILK transcoder or set JUST_MARTIN_ONEBOT_ALLOW_NON_SILK_VOICE=1 if NapCat handles transcoding"
+                    )));
+                }
+                let b64_uri = format!("base64://{}", encode_base64(&bytes));
+                let mut segments = Vec::with_capacity(2);
+                if let Some(rid) = reply_to_event_id.as_deref().map(str::trim)
+                    && is_valid_onebot_reply_id(rid)
+                {
+                    segments.push(serde_json::json!({ "type": "reply", "data": { "id": rid } }));
+                }
+                segments.push(serde_json::json!({
+                    "type": "record",
+                    "data": { "file": b64_uri }
+                }));
+                let (action, params) = if scope.is_group() {
+                    (
+                        "send_group_msg",
+                        serde_json::json!({ "group_id": parse_qq_id(&channel_id), "message": segments }),
+                    )
+                } else {
+                    (
+                        "send_private_msg",
+                        serde_json::json!({ "user_id": parse_qq_id(&channel_id), "message": segments }),
+                    )
+                };
+                let resp = self.call_action(action, params).await?;
+                let msg_id = resp["data"]["message_id"]
+                    .as_i64()
+                    .map(|i| i.to_string())
+                    .or_else(|| resp["data"]["message_id"].as_str().map(str::to_string));
+                self.remember_own_sent_msg_id(msg_id.as_deref());
+                Ok(msg_id)
+            }
         }
     }
 

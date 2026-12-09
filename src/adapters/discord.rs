@@ -650,6 +650,247 @@ impl AdapterSeam for DiscordAdapter {
                 })
             }
             OutboundAction::Poke { .. } => Ok(SendReceipt::default()),
+            OutboundAction::Image {
+                scope,
+                channel_id,
+                artifact_scope,
+                file_path,
+                caption,
+                reply_to_event_id,
+            } => {
+                if artifact_scope != scope.to_key() {
+                    return Err(SeamError::Adapter(format!(
+                        "blocked cross-scope discord image `{artifact_scope}` in `{}`",
+                        scope.to_key()
+                    )));
+                }
+                let (artifacts_root, _) =
+                    crate::adapters::media_roots_from_stickers(&self.cfg.stickers_root);
+                let fp = PathBuf::from(&file_path);
+                let sk = scope.to_key();
+                let (bytes, mime) = tokio::task::spawn_blocking(move || {
+                    crate::memory::store::read_confined_outbound_bytes(
+                        &fp,
+                        &[artifacts_root],
+                        &sk,
+                        crate::memory::store::ArtifactKind::Image,
+                        crate::memory::store::MAX_OUTBOUND_IMAGE_BYTES,
+                    )
+                })
+                .await
+                .map_err(|e| SeamError::Adapter(format!("discord image join error: {e}")))?
+                .map_err(SeamError::Adapter)?;
+                let ext = match mime.as_str() {
+                    "image/gif" => "gif",
+                    "image/webp" => "webp",
+                    "image/jpeg" => "jpg",
+                    _ => "png",
+                };
+                let file_part = reqwest::multipart::Part::bytes(bytes)
+                    .file_name(format!("image.{ext}"))
+                    .mime_str(&mime)
+                    .map_err(|e| SeamError::Adapter(format!("invalid image mime: {e}")))?;
+                let mut payload = json!({});
+                if let Some(cap) = caption.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    payload["content"] = json!(cap.chars().take(1_800).collect::<String>());
+                }
+                if let Some(rid) = reply_to_event_id
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    payload["message_reference"] = json!({
+                        "message_id": rid,
+                        "fail_if_not_exists": false
+                    });
+                }
+                let form = reqwest::multipart::Form::new()
+                    .text("payload_json", payload.to_string())
+                    .part("files[0]", file_part);
+                let url = format!("{base}/channels/{channel_id}/messages");
+                let resp = self
+                    .client
+                    .post(&url)
+                    .header("Authorization", &auth_header)
+                    .multipart(form)
+                    .send()
+                    .await
+                    .map_err(|e| SeamError::Adapter(format!("discord image upload failed: {e}")))?;
+                let status = resp.status();
+                let val: Value = resp.json().await.unwrap_or_else(|_| json!({}));
+                if !status.is_success() {
+                    return Err(SeamError::Adapter(format!(
+                        "discord HTTP {} uploading image: {}",
+                        status.as_u16(),
+                        val
+                    )));
+                }
+                Ok(SendReceipt {
+                    message_id: val["id"].as_str().map(str::to_string),
+                    new_platform_ref: None,
+                    new_media_kind: None,
+                })
+            }
+            OutboundAction::File {
+                scope,
+                channel_id,
+                artifact_scope,
+                file_path,
+                file_name,
+                caption,
+                reply_to_event_id,
+            } => {
+                if artifact_scope != scope.to_key() {
+                    return Err(SeamError::Adapter(format!(
+                        "blocked cross-scope discord file `{artifact_scope}` in `{}`",
+                        scope.to_key()
+                    )));
+                }
+                let (artifacts_root, _) =
+                    crate::adapters::media_roots_from_stickers(&self.cfg.stickers_root);
+                let fp = PathBuf::from(&file_path);
+                let sk = scope.to_key();
+                let (bytes, mime) = tokio::task::spawn_blocking(move || {
+                    crate::memory::store::read_confined_outbound_bytes(
+                        &fp,
+                        &[artifacts_root],
+                        &sk,
+                        crate::memory::store::ArtifactKind::File,
+                        crate::memory::store::MAX_OUTBOUND_FILE_BYTES,
+                    )
+                })
+                .await
+                .map_err(|e| SeamError::Adapter(format!("discord file join error: {e}")))?
+                .map_err(SeamError::Adapter)?;
+                let safe_name = if file_name.trim().is_empty() {
+                    "artifact.bin".to_string()
+                } else {
+                    file_name.trim().chars().take(128).collect()
+                };
+                let file_part = reqwest::multipart::Part::bytes(bytes.clone())
+                    .file_name(safe_name.clone())
+                    .mime_str(&mime)
+                    .unwrap_or_else(|_| {
+                        reqwest::multipart::Part::bytes(bytes)
+                            .file_name(safe_name)
+                            .mime_str("application/octet-stream")
+                            .expect("static MIME")
+                    });
+                let mut payload = json!({});
+                if let Some(cap) = caption.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    payload["content"] = json!(cap.chars().take(1_800).collect::<String>());
+                }
+                if let Some(rid) = reply_to_event_id
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    payload["message_reference"] = json!({
+                        "message_id": rid,
+                        "fail_if_not_exists": false
+                    });
+                }
+                let form = reqwest::multipart::Form::new()
+                    .text("payload_json", payload.to_string())
+                    .part("files[0]", file_part);
+                let url = format!("{base}/channels/{channel_id}/messages");
+                let resp = self
+                    .client
+                    .post(&url)
+                    .header("Authorization", &auth_header)
+                    .multipart(form)
+                    .send()
+                    .await
+                    .map_err(|e| SeamError::Adapter(format!("discord file upload failed: {e}")))?;
+                let status = resp.status();
+                let val: Value = resp.json().await.unwrap_or_else(|_| json!({}));
+                if !status.is_success() {
+                    return Err(SeamError::Adapter(format!(
+                        "discord HTTP {} uploading file: {}",
+                        status.as_u16(),
+                        val
+                    )));
+                }
+                Ok(SendReceipt {
+                    message_id: val["id"].as_str().map(str::to_string),
+                    new_platform_ref: None,
+                    new_media_kind: None,
+                })
+            }
+            OutboundAction::Voice {
+                scope,
+                channel_id,
+                artifact_scope,
+                file_path,
+                reply_to_event_id,
+                ..
+            } => {
+                if artifact_scope != scope.to_key() {
+                    return Err(SeamError::Adapter(format!(
+                        "blocked cross-scope discord voice `{artifact_scope}` in `{}`",
+                        scope.to_key()
+                    )));
+                }
+                let (artifacts_root, tts_root) =
+                    crate::adapters::media_roots_from_stickers(&self.cfg.stickers_root);
+                let fp = PathBuf::from(&file_path);
+                let sk = scope.to_key();
+                let (bytes, mime) = tokio::task::spawn_blocking(move || {
+                    crate::memory::store::read_confined_outbound_bytes(
+                        &fp,
+                        &[tts_root, artifacts_root],
+                        &sk,
+                        crate::memory::store::ArtifactKind::Voice,
+                        crate::memory::store::MAX_OUTBOUND_VOICE_BYTES,
+                    )
+                })
+                .await
+                .map_err(|e| SeamError::Adapter(format!("discord voice join error: {e}")))?
+                .map_err(SeamError::Adapter)?;
+                let fname = if mime == "audio/ogg" {
+                    "voice-message.ogg"
+                } else {
+                    "voice-message.mp3"
+                };
+                let file_part = reqwest::multipart::Part::bytes(bytes)
+                    .file_name(fname)
+                    .mime_str(&mime)
+                    .map_err(|e| SeamError::Adapter(format!("invalid voice mime: {e}")))?;
+                let mut payload = json!({});
+                if let Some(rid) = reply_to_event_id
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    payload["message_reference"] = json!({
+                        "message_id": rid,
+                        "fail_if_not_exists": false
+                    });
+                }
+                let form = reqwest::multipart::Form::new()
+                    .text("payload_json", payload.to_string())
+                    .part("files[0]", file_part);
+                let url = format!("{base}/channels/{channel_id}/messages");
+                let resp = self
+                    .client
+                    .post(&url)
+                    .header("Authorization", &auth_header)
+                    .multipart(form)
+                    .send()
+                    .await
+                    .map_err(|e| SeamError::Adapter(format!("discord voice upload failed: {e}")))?;
+                let status = resp.status();
+                let val: Value = resp.json().await.unwrap_or_else(|_| json!({}));
+                if !status.is_success() {
+                    return Err(SeamError::Adapter(format!(
+                        "discord HTTP {} uploading voice: {}",
+                        status.as_u16(),
+                        val
+                    )));
+                }
+                Ok(SendReceipt {
+                    message_id: val["id"].as_str().map(str::to_string),
+                    new_platform_ref: None,
+                    new_media_kind: None,
+                })
+            }
         }
     }
 

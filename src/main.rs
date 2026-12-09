@@ -7,6 +7,7 @@ use just_martin::bootstrap::{
     build_sticker_config_from_env, build_telegram_adapter_from_env,
 };
 use just_martin::core::types::WikiFilename;
+use just_martin::eval::camel_wakeup_multimodal::run_camel_wakeup_multimodal_eval;
 use just_martin::eval::cognitive_bridge::run_cognitive_bridge_eval;
 use just_martin::eval::gate::{GateCalibrationFit, GateReport};
 use just_martin::eval::jargon_and_media::run_jargon_and_media_eval;
@@ -160,6 +161,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             println!("{}", cognitive_bridge_summary.format_report());
             let temporal_memory_summary = run_temporal_memory_eval().await?;
             println!("{}", temporal_memory_summary.format_report());
+            let camel_wakeup_summary = run_camel_wakeup_multimodal_eval().await?;
+            println!("{}", camel_wakeup_summary.format_report());
             harness.shutdown().await;
             if summary.passed != summary.total
                 || summary.privacy_leaks > 0
@@ -176,6 +179,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 || jargon_media_summary.passed != jargon_media_summary.total
                 || cognitive_bridge_summary.passed != cognitive_bridge_summary.total
                 || temporal_memory_summary.passed != temporal_memory_summary.total
+                || camel_wakeup_summary.passed != camel_wakeup_summary.total
             {
                 std::process::exit(1);
             }
@@ -905,8 +909,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             run_local_sim(engine).await?;
         }
         "dashboard" => {
-            println!("Dashboard running. Press Ctrl-C to stop.");
+            println!("Dashboard running (with unified WakeupBus poller). Press Ctrl-C to stop.");
+            let dash_cancel = CancellationToken::new();
+            let wakeup_handle = tokio::spawn(just_martin::runtime::wakeup::run_standalone_wakeup_loop(
+                Arc::clone(engine),
+                runtime_cfg.live_allow_scopes.clone(),
+                std::time::Duration::from_secs(2),
+                dash_cancel.clone(),
+            ));
             let _ = tokio::signal::ctrl_c().await;
+            dash_cancel.cancel();
+            let _ = wakeup_handle.await;
         }
         "serve" => {
             let platform = {

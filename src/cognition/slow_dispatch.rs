@@ -6,7 +6,7 @@ impl SocialEngine {
     /// Reserves slow-brain capacity: one global semaphore permit plus the per-scope / per-actor
     /// budget (which also rejects tiers below `Member`). Replays (`persist_events = false`) only
     /// check the budget and never hold a slot.
-    pub(super) fn reserve_slow_slot(
+    pub(crate) fn reserve_slow_slot(
         &self,
         scope: &ActiveScope,
         actor_id: &str,
@@ -97,10 +97,11 @@ impl SocialEngine {
         }
 
         let (raw_output_text, preserve_markdown, artifact_placeholder, total_usage) = match Box::pin(
-            self.slow_worker.execute_with_controller_and_sources(
+            self.slow_worker.execute_with_camel_and_sources(
                 pending.task_input.clone(),
                 controller,
                 pending.live_source_event_ids.clone(),
+                pending.pre_taint,
             ),
         )
         .await?
@@ -110,6 +111,27 @@ impl SocialEngine {
                 compact_summary,
                 usage,
             } => (content, true, Some(compact_summary), usage),
+            SlowTaskOutput::PendingApproval {
+                short_id,
+                tool_name,
+                reason,
+                usage,
+                ..
+            } => {
+                // Immediately release SlowSlotGuard upon return (zero Slow-Slot DoS while awaiting Owner!).
+                let notice = if pending.scope.is_private()
+                    && pending.primary_tier == TrustTier::Owner
+                {
+                    format!(
+                        "Action `{tool_name}` requires your approval (id `{short_id}`): {reason}\nReply `/approve {short_id}` or `/reject {short_id}` (or resolve in WebUI)."
+                    )
+                } else {
+                    format!(
+                        "This external action (`{tool_name}`) requires Owner approval in private DM or WebUI (ref `{short_id}`)."
+                    )
+                };
+                (notice, true, None, usage)
+            }
             SlowTaskOutput::FoldedTask { folded, usage } => {
                 let mem4 = Arc::clone(&self.memory);
                 let scope_c = pending.scope.clone();

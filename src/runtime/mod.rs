@@ -5,6 +5,8 @@
 //! - Sanitized periodic `worker_tasks(SCHEDULED)` reminder poller, offline `DreamingRunner` daemon,
 //!   and graceful shutdown task draining.
 
+pub mod wakeup;
+
 use crate::cognition::{DispatchOptions, SocialEngine};
 use crate::core::seams::{AdapterSeam, SeamError};
 use crate::core::types::{
@@ -12,7 +14,6 @@ use crate::core::types::{
 };
 use crate::harness::firewall::ScopeFirewall;
 use crate::harness::scheduler::{ChannelScheduler, DebounceConfig, ScheduledFrame};
-use crate::memory::dreaming::DreamingRunner;
 use crate::memory::embedding::EmbeddingIndexer;
 use crate::memory::store::{ReplyLookup, ScopedMemoryStore};
 use async_trait::async_trait;
@@ -104,14 +105,60 @@ struct ActiveSlowRun {
     registered_keys: Mutex<Vec<(String, String)>>,
 }
 
-struct ActiveSlowEntry {
+pub(crate) struct ActiveSlowEntry {
     requester_id: String,
     requester_tier: TrustTier,
     cancel: CancellationToken,
     run: Arc<ActiveSlowRun>,
 }
 
-type ActiveSlowMap = Arc<Mutex<HashMap<(String, String), ActiveSlowEntry>>>;
+pub(crate) type ActiveSlowMap = Arc<Mutex<HashMap<(String, String), ActiveSlowEntry>>>;
+
+/// Registers a running slow/resumed task into `ActiveSlowMap` and returns an RAII guard that
+/// unregisters all keys on drop (ensuring mid-flight `Recall` cancels immediately).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn register_active_slow_run(
+    map: &ActiveSlowMap,
+    task_id: String,
+    scope_key: String,
+    requester_id: String,
+    requester_tier: TrustTier,
+    source_event_ids: Vec<String>,
+    handle: martin_agent::RunHandle,
+    cancel: CancellationToken,
+) -> SlowCancelMapGuard {
+    let keys: Vec<(String, String)> = source_event_ids
+        .iter()
+        .map(|eid| (scope_key.clone(), eid.clone()))
+        .collect();
+    let run = Arc::new(ActiveSlowRun {
+        task_id,
+        scope_key,
+        requester_id: requester_id.clone(),
+        handle,
+        cancel: cancel.clone(),
+        tracked_source_ids: Arc::new(Mutex::new(source_event_ids)),
+        registered_keys: Mutex::new(keys.clone()),
+    });
+    {
+        let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+        for key in keys {
+            guard.insert(
+                key,
+                ActiveSlowEntry {
+                    requester_id: requester_id.clone(),
+                    requester_tier,
+                    cancel: cancel.clone(),
+                    run: Arc::clone(&run),
+                },
+            );
+        }
+    }
+    SlowCancelMapGuard {
+        map: Arc::clone(map),
+        run,
+    }
+}
 
 /// RAII guard keeping active in-flight frame scopes tracked so background proactive check-ins
 /// never interleave with live inbound conversation handling.
@@ -146,7 +193,7 @@ impl Drop for InFlightScopeGuard {
 /// RAII guard keeping slow-task recall cancellation keys registered across the ENTIRE
 /// detached slow lifecycle (worker execution, voice folding, text delivery, extra bubbles,
 /// and delayed follow-up sticker delivery) so a Recall during delivery/delay always cancels!
-struct SlowCancelMapGuard {
+pub(crate) struct SlowCancelMapGuard {
     map: ActiveSlowMap,
     run: Arc<ActiveSlowRun>,
 }
@@ -503,70 +550,150 @@ impl AgentRuntime {
     /// Runs the event dispatch loop alongside optional background reminder and Dreaming daemons,
     /// draining active tasks gracefully on `shutdown` before exiting.
     pub async fn run(mut self, shutdown: CancellationToken) {
-        // 1. Background Reminder Poller (`worker_tasks` where `status = 'SCHEDULED' AND run_at <= now`)
-        // A shadow runtime must stay silent, so due reminders are left untouched for a live run.
+        // 1. Unified `WakeupBus` Poller (`wakeup_jobs`: ApprovalResume, AgentWorkflow, InboundWebhook,
+        // Track scopes with active inbound frames so proactive check-ins never collide with live turns.
+        let in_flight_scopes: Arc<Mutex<HashMap<String, usize>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+
+        // 1. Unified Durable `WakeupBus` Driver (`wakeup_jobs`: ApprovalResume, AgentWorkflow,
+        //    InboundWebhook, ReminderText, ProactiveCheckin, OfflineMaintenance) + legacy
+        //    `worker_tasks` reminders. Replaces separate reminder/proactive/dreaming pollers!
+        //    A shadow runtime stays silent for chat deliveries while still allowing offline dreaming.
         let reminder_interval = self.cfg.reminder_poll_interval.filter(|_| !self.cfg.shadow);
-        let reminder_handle = reminder_interval.map(|period| {
+        let dream_interval = self.cfg.dream_interval.filter(|p| !p.is_zero());
+        let proactive_interval = self
+            .cfg
+            .proactive
+            .poll_interval
+            .filter(|p| !p.is_zero() && !self.cfg.shadow);
+        let unified_tick_period = [reminder_interval, dream_interval, proactive_interval]
+            .into_iter()
+            .flatten()
+            .min();
+        let wakeup_bus_handle = unified_tick_period.map(|base_period| {
             let engine = Arc::clone(&self.engine);
             let adapter = Arc::clone(&self.adapter);
+            let active_slow = Arc::clone(&self.active_slow_cancels);
             let cancel = shutdown.clone();
             let retries = self.cfg.send_max_retries;
             let live_allow = Arc::clone(&self.live_allow_scopes);
+            let proactive_cfg = self.cfg.proactive.clone();
+            let in_flight = Arc::clone(&in_flight_scopes);
+            let shadow = self.cfg.shadow;
+            let run_reminders = reminder_interval.is_some();
             tokio::spawn(async move {
-                let mut ticker = tokio::time::interval(period);
+                let mut ticker = tokio::time::interval(base_period);
                 ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                let mut next_dream_at = dream_interval.map(|p| now_ms() + p.as_millis() as i64);
+                let mut next_proactive_at =
+                    proactive_interval.map(|p| now_ms() + p.as_millis() as i64);
                 loop {
                     tokio::select! {
                         _ = cancel.cancelled() => break,
                         _ = ticker.tick() => {
+                            let now = now_ms();
+                            // Enqueue durable `OfflineMaintenance` wakeup job when dreaming cadence elapses.
+                            if let (Some(period), Some(due_at)) = (dream_interval, next_dream_at)
+                                && now >= due_at
+                            {
+                                next_dream_at = Some(now + period.as_millis() as i64);
+                                let mem_d = Arc::clone(&engine.memory);
+                                let _ = tokio::task::spawn_blocking(move || {
+                                    let existing = mem_d
+                                        .list_wakeup_jobs(
+                                            None,
+                                            Some(crate::memory::store::WakeupJobKind::OfflineMaintenance),
+                                            Some("SCHEDULED"),
+                                            1,
+                                        )
+                                        .unwrap_or_default();
+                                    if existing.is_empty() {
+                                        let _ = mem_d.insert_wakeup_job(
+                                            &crate::memory::store::NewWakeupJob {
+                                                kind: crate::memory::store::WakeupJobKind::OfflineMaintenance,
+                                                scope: "self/maintenance".to_string(),
+                                                channel_id: "maintenance".to_string(),
+                                                requester_id: "system".to_string(),
+                                                effective_tier: TrustTier::Owner,
+                                                schedule_kind: "once".to_string(),
+                                                cron_expr: None,
+                                                tz_spec: "UTC+00:00".to_string(),
+                                                run_at: now,
+                                                payload_json: "{}".to_string(),
+                                                source_event_ids: Vec::new(),
+                                                deliver_if_changed: false,
+                                                max_fires: 1,
+                                            },
+                                            now,
+                                        );
+                                    }
+                                })
+                                .await;
+                            }
+                            // Enqueue durable `ProactiveCheckin` wakeup job when proactive cadence elapses.
+                            if let (Some(period), Some(due_at)) = (proactive_interval, next_proactive_at)
+                                && now >= due_at
+                            {
+                                next_proactive_at = Some(now + period.as_millis() as i64);
+                                let mem_p = Arc::clone(&engine.memory);
+                                let _ = tokio::task::spawn_blocking(move || {
+                                    let existing = mem_p
+                                        .list_wakeup_jobs(
+                                            None,
+                                            Some(crate::memory::store::WakeupJobKind::ProactiveCheckin),
+                                            Some("SCHEDULED"),
+                                            1,
+                                        )
+                                        .unwrap_or_default();
+                                    if existing.is_empty() {
+                                        let _ = mem_p.insert_wakeup_job(
+                                            &crate::memory::store::NewWakeupJob {
+                                                kind: crate::memory::store::WakeupJobKind::ProactiveCheckin,
+                                                scope: "self/proactive".to_string(),
+                                                channel_id: "proactive".to_string(),
+                                                requester_id: "system".to_string(),
+                                                effective_tier: TrustTier::Trusted,
+                                                schedule_kind: "once".to_string(),
+                                                cron_expr: None,
+                                                tz_spec: "UTC+00:00".to_string(),
+                                                run_at: now,
+                                                payload_json: "{}".to_string(),
+                                                source_event_ids: Vec::new(),
+                                                deliver_if_changed: false,
+                                                max_fires: 1,
+                                            },
+                                            now,
+                                        );
+                                    }
+                                })
+                                .await;
+                            }
+
                             let allow_snap = live_allow
                                 .read()
                                 .unwrap_or_else(|e| e.into_inner())
                                 .clone();
-                            if let Err(e) = dispatch_due_reminders(&engine, &adapter, retries, allow_snap.as_ref(), &cancel).await {
-                                tracing::warn!(error = %e, "reminder poll tick failed");
+                            let empty_allow = HashSet::new();
+                            let effective_allow = if shadow {
+                                Some(&empty_allow)
+                            } else {
+                                allow_snap.as_ref()
+                            };
+                            let ctx = wakeup::WakeupDispatchCtx {
+                                adapters: engine.adapter_registry(),
+                                active_slow: &active_slow,
+                                max_retries: retries,
+                                live_allow_scopes: effective_allow,
+                                proactive: &proactive_cfg,
+                                in_flight_scopes: &in_flight,
+                            };
+                            if let Err(e) = wakeup::process_due_wakeup_jobs_with_ctx(&engine, &ctx, &cancel).await {
+                                tracing::warn!(error = %e, "wakeup_bus tick failed");
                             }
-                        }
-                    }
-                }
-            })
-        });
-
-        // 2. Background Offline Dreaming Scheduler
-        let dream_handle = self.cfg.dream_interval.map(|period| {
-            let engine = Arc::clone(&self.engine);
-            let cancel = shutdown.clone();
-            tokio::spawn(async move {
-                let mut ticker = tokio::time::interval(period);
-                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-                ticker.tick().await;
-                loop {
-                    tokio::select! {
-                        _ = cancel.cancelled() => break,
-                        _ = ticker.tick() => {
-                            let runner = DreamingRunner::new(
-                                Arc::clone(&engine.memory),
-                                Arc::clone(&engine.llm),
-                            )
-                            .with_persona(Some(engine.persona_snapshot()))
-                            .with_telemetry(engine.telemetry());
-                            match runner.run_once(None, cancel.clone()).await {
-                                Ok(out) => {
-                                    tracing::info!(
-                                        run_id = %out.run_id,
-                                        scopes_updated = out.scopes_updated.len(),
-                                        cas_conflicts = out.cas_conflicts.len(),
-                                        archived = out.archived_members,
-                                        forgotten = out.forgotten_entries,
-                                        jargon_accepted = out.jargon_accepted,
-                                        jargon_promoted = out.jargon_promoted,
-                                        rejected = out.scope_errors.len(),
-                                        "scheduled dreaming run complete"
-                                    );
-                                }
-                                Err(e) => {
-                                    tracing::warn!(error = %e, "scheduled dreaming run failed");
-                                }
+                            if run_reminders
+                                && let Err(e) = dispatch_due_reminders(&engine, &adapter, retries, allow_snap.as_ref(), &cancel).await
+                            {
+                                tracing::warn!(error = %e, "reminder poll tick failed");
                             }
                         }
                     }
@@ -609,55 +736,6 @@ impl AgentRuntime {
                 st_eng.run_background_loop(rx, cancel).await;
             })
         });
-
-        // Track scopes with active inbound frames so proactive check-ins never collide with live turns.
-        let in_flight_scopes: Arc<Mutex<HashMap<String, usize>>> =
-            Arc::new(Mutex::new(HashMap::new()));
-
-        // 2e. Controlled Low-Frequency Proactive Engagement Poller (opt-in global or per-scope mask)
-        let proactive_handle = self
-            .cfg
-            .proactive
-            .poll_interval
-            .filter(|p| !p.is_zero() && !self.cfg.shadow)
-            .map(|period| {
-                let engine = Arc::clone(&self.engine);
-                let adapter = Arc::clone(&self.adapter);
-                let cancel = shutdown.clone();
-                let retries = self.cfg.send_max_retries;
-                let live_allow = Arc::clone(&self.live_allow_scopes);
-                let proactive_cfg = self.cfg.proactive.clone();
-                let in_flight = Arc::clone(&in_flight_scopes);
-                tokio::spawn(async move {
-                    let mut ticker = tokio::time::interval(period);
-                    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-                    ticker.tick().await;
-                    loop {
-                        tokio::select! {
-                            _ = cancel.cancelled() => break,
-                            _ = ticker.tick() => {
-                                let allow_snap = live_allow
-                                    .read()
-                                    .unwrap_or_else(|e| e.into_inner())
-                                    .clone();
-                                if let Err(e) = dispatch_proactive_checkins(
-                                    &engine,
-                                    &adapter,
-                                    &proactive_cfg,
-                                    retries,
-                                    allow_snap.as_ref(),
-                                    &in_flight,
-                                    &cancel,
-                                )
-                                .await
-                                {
-                                    tracing::warn!(error = %e, "proactive checkin poll tick failed");
-                                }
-                            }
-                        }
-                    }
-                })
-            });
 
         // 3. Main Per-Scope Frame Dispatch Loop (tracked in JoinSet for clean bounded drain on shutdown)
         let mut active_tasks: JoinSet<()> = JoinSet::new();
@@ -808,6 +886,9 @@ impl AgentRuntime {
                         OutboundAction::Reaction { .. } => "reaction",
                         OutboundAction::Sticker { .. } => "sticker",
                         OutboundAction::Poke { .. } => "poke",
+                        OutboundAction::Image { .. } => "image",
+                        OutboundAction::File { .. } => "file",
+                        OutboundAction::Voice { .. } => "voice",
                     };
                     if let Some(receipt) =
                         deliver_outbound(&adapter, action, retries, &child_cancel).await
@@ -1130,10 +1211,7 @@ impl AgentRuntime {
         let engine_for_shutdown = Arc::clone(&self.engine);
         let drain_fut = async {
             while active_tasks.join_next().await.is_some() {}
-            if let Some(h) = reminder_handle {
-                let _ = h.await;
-            }
-            if let Some(h) = dream_handle {
+            if let Some(h) = wakeup_bus_handle {
                 let _ = h.await;
             }
             if let Some(h) = embed_handle {
@@ -1143,9 +1221,6 @@ impl AgentRuntime {
                 let _ = h.await;
             }
             if let Some(h) = sticker_handle {
-                let _ = h.await;
-            }
-            if let Some(h) = proactive_handle {
                 let _ = h.await;
             }
             engine_for_shutdown
@@ -1165,7 +1240,7 @@ impl AgentRuntime {
 /// Evaluates at most one eligible idle scope per tick for a controlled low-frequency proactive
 /// check-in, respecting `proactiveEnabled` (global + per-scope mask), `live_allow_scopes`,
 /// active in-flight frames, quiet hours, somber tempo, and Stage 1 `should_initiate` gating.
-async fn dispatch_proactive_checkins(
+pub(crate) async fn dispatch_proactive_checkins(
     engine: &Arc<SocialEngine>,
     adapter: &Arc<dyn AdapterSeam>,
     cfg: &ProactiveConfig,
@@ -1436,7 +1511,7 @@ async fn apply_dynamic_quote_policy(
     }
 }
 
-async fn deliver_outbound(
+pub(crate) async fn deliver_outbound(
     adapter: &Arc<dyn AdapterSeam>,
     action: OutboundAction,
     max_retries: usize,
@@ -1918,7 +1993,9 @@ mod tests {
         }
     }
 
-    struct DelayedSlowLlm;
+    struct DelayedSlowLlm {
+        slow_started: Arc<tokio::sync::Notify>,
+    }
 
     #[async_trait]
     impl LlmSeam for DelayedSlowLlm {
@@ -1927,9 +2004,10 @@ mod tests {
             input: GenerateTextInput,
         ) -> Result<GenerateTextOutput, SeamError> {
             if input.tier == LlmTier::Strong {
+                self.slow_started.notify_one();
                 tokio::select! {
                     _ = input.cancel.cancelled() => return Err(SeamError::Cancelled),
-                    _ = tokio::time::sleep(Duration::from_millis(120)) => {}
+                    _ = tokio::time::sleep(Duration::from_millis(200)) => {}
                 }
                 return Ok(GenerateTextOutput {
                     text: r#"{"conclusion":"调研完毕","exact_anchors":["ANCHOR-99"]}"#.into(),
@@ -1953,6 +2031,7 @@ mod tests {
         let dir = tempdir().unwrap();
         let fw = ScopeFirewall::default();
         let store = Arc::new(ScopedMemoryStore::open_in_memory(dir.path(), fw.clone()).unwrap());
+        let slow_started = Arc::new(tokio::sync::Notify::new());
         let engine = Arc::new(SocialEngine::new(
             fw,
             store,
@@ -1960,7 +2039,9 @@ mod tests {
                 vec![Arc::new(SlowOrFastDecision)],
                 Duration::from_millis(200),
             )),
-            Arc::new(DelayedSlowLlm),
+            Arc::new(DelayedSlowLlm {
+                slow_started: Arc::clone(&slow_started),
+            }),
             "persona".into(),
         ));
         let sent = Arc::new(Mutex::new(Vec::new()));
@@ -2007,7 +2088,7 @@ mod tests {
             forward_context: None,
             media_group_id: None,
         });
-        tokio::time::sleep(Duration::from_millis(40)).await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), slow_started.notified()).await;
 
         handle.ingest(InboundEvent {
             event_id: "fast-2".into(),
@@ -2030,7 +2111,7 @@ mod tests {
             media_group_id: None,
         });
 
-        let deadline = tokio::time::Instant::now() + Duration::from_millis(1200);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
         while tokio::time::Instant::now() < deadline {
             if sent.lock().unwrap().len() >= 2 {
                 break;

@@ -72,11 +72,24 @@ fn err_json(status: StatusCode, msg: impl Into<String>) -> Response {
 }
 
 pub fn build_router(state: Arc<WebAppState>) -> Router {
+    build_router_with_webhooks(state, None)
+}
+
+/// Builds the full Axum router with WebUI console routes protected by `security_envelope_middleware`
+/// AND an optional dedicated `/api/hooks/{hook_id}` ingress sub-router governed strictly by
+/// `WebhookIngressPolicy` (decoupled from WebUI's `127.0.0.1` Host allowlist, RFC-0005 §4.3).
+pub fn build_router_with_webhooks(
+    state: Arc<WebAppState>,
+    webhook_ingress: Option<Arc<crate::webui::webhooks::WebhookIngressState>>,
+) -> Router {
     let auth_state = Arc::clone(&state.auth);
 
-    // Static SPA assets + minimal unauthenticated health + login endpoint.
+    // Static SPA assets + `/a/{slug}` public SPA shell + minimal unauthenticated health + login.
+    // Serving `/a/{slug}` as the SPA shell lets chat links work seamlessly with `SameSite=Strict`
+    // cookies when `app.js` performs same-origin `fetch('/api/v1/read/artifacts/{slug}')`.
     let public_routes = Router::new()
         .route("/", get(serve_index))
+        .route("/a/{slug}", get(serve_index))
         .route("/app.js", get(serve_app_js))
         .route("/styles.css", get(serve_styles_css))
         .route("/api/v1/read/health", get(handle_health))
@@ -101,6 +114,14 @@ pub fn build_router(state: Arc<WebAppState>) -> Router {
         .route("/api/v1/read/gate/samples", get(handle_gate_samples))
         .route("/api/v1/read/jargon", get(handle_jargon_list))
         .route("/api/v1/read/facts", get(handle_facts_list))
+        .route("/api/v1/read/approvals", get(handle_approvals_list))
+        .route("/api/v1/read/workflows", get(handle_workflows_list))
+        .route("/api/v1/read/artifacts", get(handle_artifacts_list))
+        .route("/api/v1/read/artifacts/{slug}", get(handle_artifact_get))
+        .route(
+            "/api/v1/read/artifacts/{slug}/raw",
+            get(handle_artifact_raw_iframe),
+        )
         .route("/api/v1/read/config/safe", get(handle_safe_config))
         .route("/api/v1/read/persona/readonly", get(handle_persona_readonly))
         .route("/api/v1/read/traces", get(handle_read_traces))
@@ -132,6 +153,10 @@ pub fn build_router(state: Arc<WebAppState>) -> Router {
             "/api/v1/admin/facts/{fact_id}/action",
             post(handle_admin_fact_action),
         )
+        .route(
+            "/api/v1/admin/approvals/{short_id}/resolve",
+            post(handle_admin_resolve_approval),
+        )
         .route("/api/v1/admin/reload", post(handle_admin_reload))
         .route("/api/admin/reload", post(handle_admin_reload))
         .route(
@@ -148,7 +173,7 @@ pub fn build_router(state: Arc<WebAppState>) -> Router {
             require_auth_middleware,
         ));
 
-    Router::new()
+    let webui_router = Router::new()
         .merge(public_routes)
         .merge(logout_routes)
         .merge(read_routes)
@@ -157,7 +182,19 @@ pub fn build_router(state: Arc<WebAppState>) -> Router {
         .layer(middleware::from_fn_with_state(
             auth_state,
             security_envelope_middleware,
-        ))
+        ));
+
+    if let Some(wh) = webhook_ingress {
+        let hook_router = Router::new()
+            .route(
+                "/api/hooks/{hook_id}",
+                post(crate::webui::webhooks::handle_inbound_webhook),
+            )
+            .with_state(wh);
+        webui_router.merge(hook_router)
+    } else {
+        webui_router
+    }
 }
 
 async fn serve_index() -> impl IntoResponse {
@@ -715,6 +752,24 @@ fn agent_event_to_sse(ev: AgentEvent) -> Option<Event> {
                 "steps": steps,
                 "usage": usage,
                 "cancelled": cancelled,
+            }),
+        ),
+        AgentEvent::ApprovalRequired {
+            run_id,
+            scope,
+            tool_name,
+            taint_flags,
+            reason,
+        } => (
+            "approval_required",
+            serde_json::json!({
+                "type": "approval_required",
+                "ts": now_epoch_ms(),
+                "runId": run_id,
+                "scope": scope.to_key(),
+                "toolName": tool_name,
+                "taintFlags": taint_flags,
+                "reason": reason,
             }),
         ),
         // Intentionally skip streaming raw delta text so sensitive/recalled draft tokens never sit in SSE buffers.
@@ -1362,4 +1417,255 @@ async fn handle_admin_webchat_send(
                 .text("keepalive"),
         )
         .into_response()
+}
+
+// =============================================================================
+// Phase 2: CaMeL Approvals, Unified Workflows & Zero-Escape Sandboxed Artifacts
+// =============================================================================
+
+const ARTIFACT_RAW_SANDBOX_CSP: &str = "sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; frame-ancestors 'self'";
+
+#[derive(Deserialize)]
+struct ApprovalsQuery {
+    scope: Option<String>,
+    status: Option<String>,
+    #[serde(default = "default_approvals_limit")]
+    limit: usize,
+}
+
+fn default_approvals_limit() -> usize {
+    50
+}
+
+async fn handle_approvals_list(
+    State(state): State<Arc<WebAppState>>,
+    Query(q): Query<ApprovalsQuery>,
+) -> Response {
+    let pool = Arc::clone(&state.read_pool);
+    let scope = q.scope.filter(|s| !s.trim().is_empty());
+    let status = q.status.filter(|s| !s.trim().is_empty());
+    let limit = q.limit.clamp(1, 200);
+    match tokio::task::spawn_blocking(move || {
+        pool.query_pending_approvals(scope.as_deref(), status.as_deref(), limit)
+    })
+    .await
+    {
+        Ok(Ok(approvals)) => Json(serde_json::json!({ "approvals": approvals })).into_response(),
+        Ok(Err(e)) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ResolveApprovalBody {
+    approve: bool,
+}
+
+async fn handle_admin_resolve_approval(
+    State(state): State<Arc<WebAppState>>,
+    Path(short_id): Path<String>,
+    Json(body): Json<ResolveApprovalBody>,
+) -> Response {
+    if !state.auth.allow_mutations {
+        return err_json(
+            StatusCode::FORBIDDEN,
+            "WebUI is running in read-only mode (allow_mutations=false)",
+        );
+    }
+    let mem = Arc::clone(&state.memory);
+    let now = now_epoch_ms();
+    match tokio::task::spawn_blocking(move || {
+        crate::runtime::wakeup::claim_and_enqueue_approval_resolution(
+            &mem,
+            &short_id,
+            "webui:owner",
+            body.approve,
+            now,
+        )
+    })
+    .await
+    {
+        Ok(Ok(res)) if res.ok => Json(res).into_response(),
+        Ok(Ok(res)) => {
+            let status = match res.status.as_str() {
+                "NOT_FOUND" => StatusCode::NOT_FOUND,
+                "EXPIRED" | "CANCELLED" => StatusCode::GONE,
+                _ => StatusCode::CONFLICT,
+            };
+            (status, Json(res)).into_response()
+        }
+        Ok(Err(e)) => err_json(StatusCode::BAD_REQUEST, e),
+        Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+struct WorkflowsQuery {
+    scope: Option<String>,
+    #[serde(default = "default_approvals_limit")]
+    limit: usize,
+}
+
+async fn handle_workflows_list(
+    State(state): State<Arc<WebAppState>>,
+    Query(q): Query<WorkflowsQuery>,
+) -> Response {
+    let pool = Arc::clone(&state.read_pool);
+    let scope = q.scope.filter(|s| !s.trim().is_empty());
+    let limit = q.limit.clamp(1, 200);
+    match tokio::task::spawn_blocking(move || {
+        pool.query_wakeup_jobs(
+            scope.as_deref(),
+            Some(crate::memory::store::WakeupJobKind::AgentWorkflow),
+            None,
+            limit,
+        )
+    })
+    .await
+    {
+        Ok(Ok(workflows)) => Json(serde_json::json!({ "workflows": workflows })).into_response(),
+        Ok(Err(e)) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+async fn handle_artifacts_list(
+    State(state): State<Arc<WebAppState>>,
+    Query(q): Query<WorkflowsQuery>,
+) -> Response {
+    let pool = Arc::clone(&state.read_pool);
+    let scope = q.scope.filter(|s| !s.trim().is_empty());
+    let limit = q.limit.clamp(1, 200);
+    match tokio::task::spawn_blocking(move || pool.query_artifacts(scope.as_deref(), limit)).await {
+        Ok(Ok(artifacts)) => Json(serde_json::json!({ "artifacts": artifacts })).into_response(),
+        Ok(Err(e)) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+async fn handle_artifact_get(
+    State(state): State<Arc<WebAppState>>,
+    Path(slug): Path<String>,
+) -> Response {
+    let pool = Arc::clone(&state.read_pool);
+    let artifacts_root = state.memory.artifacts_root();
+    let tts_root = state.memory.tts_cache_root();
+    let slug_c = slug.clone();
+    let res = tokio::task::spawn_blocking(move || -> Result<Option<(crate::memory::store::ArtifactRow, Option<String>)>, String> {
+        let row = pool
+            .query_artifact_by_slug(&slug_c)
+            .map_err(|e| e.to_string())?;
+        let Some(art) = row else {
+            return Ok(None);
+        };
+        let html_content = if art.kind == crate::memory::store::ArtifactKind::HtmlSandbox {
+            let (bytes, _) = crate::memory::store::read_confined_outbound_bytes(
+                std::path::Path::new(&art.file_path),
+                &[artifacts_root, tts_root],
+                &art.scope,
+                crate::memory::store::ArtifactKind::HtmlSandbox,
+                crate::memory::store::MAX_HTML_ARTIFACT_BYTES,
+            )?;
+            Some(String::from_utf8_lossy(&bytes).into_owned())
+        } else {
+            None
+        };
+        Ok(Some((art, html_content)))
+    })
+    .await;
+
+    match res {
+        Ok(Ok(Some((art, html_content)))) => Json(serde_json::json!({
+            "slug": art.slug,
+            "scope": art.scope,
+            "kind": art.kind,
+            "title": art.title,
+            "mimeType": art.mime_type,
+            "sizeBytes": art.size_bytes,
+            "sha256": art.sha256,
+            "createdAt": art.created_at,
+            "htmlContent": html_content,
+        }))
+        .into_response(),
+        Ok(Ok(None)) => err_json(StatusCode::NOT_FOUND, "artifact not found"),
+        Ok(Err(e)) => err_json(StatusCode::FORBIDDEN, e),
+        Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+/// Defense-in-depth raw artifact endpoint:
+/// 1. Rejects any direct top-level navigation (`Sec-Fetch-Dest != "iframe"` -> `403 Forbidden`).
+/// 2. Mandates `Content-Security-Policy: sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:`
+///    so even if navigated directly, the browser forces an opaque `null` origin with zero cookie/API access.
+async fn handle_artifact_raw_iframe(
+    State(state): State<Arc<WebAppState>>,
+    Path(slug): Path<String>,
+    headers: axum::http::HeaderMap,
+) -> Response {
+    let fetch_dest = headers
+        .get("sec-fetch-dest")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().to_ascii_lowercase());
+    if fetch_dest.as_deref() != Some("iframe") {
+        return err_json(
+            StatusCode::FORBIDDEN,
+            "raw artifact endpoint requires Sec-Fetch-Dest: iframe; open /a/{slug} instead",
+        );
+    }
+
+    let pool = Arc::clone(&state.read_pool);
+    let artifacts_root = state.memory.artifacts_root();
+    let res = tokio::task::spawn_blocking(move || -> Result<Option<Vec<u8>>, String> {
+        let Some(art) = pool
+            .query_artifact_by_slug(&slug)
+            .map_err(|e| e.to_string())?
+        else {
+            return Ok(None);
+        };
+        if art.kind != crate::memory::store::ArtifactKind::HtmlSandbox {
+            return Err("raw iframe endpoint serves html_sandbox artifacts only".to_string());
+        }
+        let (bytes, _) = crate::memory::store::read_confined_outbound_bytes(
+            std::path::Path::new(&art.file_path),
+            &[artifacts_root],
+            &art.scope,
+            crate::memory::store::ArtifactKind::HtmlSandbox,
+            crate::memory::store::MAX_HTML_ARTIFACT_BYTES,
+        )?;
+        Ok(Some(bytes))
+    })
+    .await;
+
+    match res {
+        Ok(Ok(Some(bytes))) => {
+            let mut resp = (
+                StatusCode::OK,
+                [
+                    (
+                        CONTENT_TYPE,
+                        HeaderValue::from_static("text/html; charset=utf-8"),
+                    ),
+                    (
+                        axum::http::HeaderName::from_static("content-security-policy"),
+                        HeaderValue::from_static(ARTIFACT_RAW_SANDBOX_CSP),
+                    ),
+                    (
+                        axum::http::HeaderName::from_static("x-frame-options"),
+                        HeaderValue::from_static("SAMEORIGIN"),
+                    ),
+                ],
+                bytes,
+            )
+                .into_response();
+            resp.headers_mut().insert(
+                axum::http::HeaderName::from_static("referrer-policy"),
+                HeaderValue::from_static("no-referrer"),
+            );
+            resp
+        }
+        Ok(Ok(None)) => err_json(StatusCode::NOT_FOUND, "artifact not found"),
+        Ok(Err(e)) => err_json(StatusCode::FORBIDDEN, e),
+        Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
 }

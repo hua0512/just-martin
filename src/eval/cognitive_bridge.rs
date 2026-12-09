@@ -372,6 +372,8 @@ impl LlmSeam for RecordingBridgeLlm {
             },
             tools_called: vec!["memory_recall".to_string()],
             steps_used: 1,
+            final_taint: martin_kernel::TaintFlags::CLEAN,
+            pending_approval: None,
         })
     }
 }
@@ -1472,6 +1474,8 @@ async fn case_r1_p0_regressions()
                     steps_used: 1,
                     tools_called: vec!["schedule_reminder".to_string()],
                     usage: TokenUsage::default(),
+                    final_taint: martin_kernel::TaintFlags::CLEAN,
+                    pending_approval: None,
                 })
             }
         }

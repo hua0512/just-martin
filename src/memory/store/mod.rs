@@ -1,10 +1,27 @@
+mod approvals;
+mod artifacts;
 mod events;
 mod facts;
 mod recall;
 mod tasks;
 #[cfg(test)]
 mod tests;
+mod wakeup;
 mod wiki;
+
+pub use approvals::{
+    ApprovalClaimOutcome, DEFAULT_APPROVAL_TTL_MS, NewPendingApproval, PendingApprovalRow,
+    PendingApprovalSummary, generate_short_id_8hex,
+};
+pub(in crate::memory) use approvals::list_pending_approvals_conn;
+pub use artifacts::{
+    ArtifactKind, ArtifactRow, MAX_HTML_ARTIFACT_BYTES, MAX_OUTBOUND_FILE_BYTES,
+    MAX_OUTBOUND_IMAGE_BYTES, MAX_OUTBOUND_VOICE_BYTES, is_silk_v3, read_confined_outbound_bytes,
+    scope_artifact_hash, scoped_media_dir, sniff_audio_mime,
+};
+pub(in crate::memory) use artifacts::{get_artifact_by_slug_conn, list_artifacts_conn};
+pub use wakeup::{NewWakeupJob, WakeupJobKind, WakeupJobRow, normalized_output_sha256};
+pub(in crate::memory) use wakeup::list_wakeup_jobs_conn;
 
 pub use facts::{
     EntityAliasInput, EpistemicBadge, FactAdminAction, FactAdminMutationResult, FactBatchSummary,
@@ -277,6 +294,10 @@ pub struct ScopedMemoryStore {
 }
 
 impl ScopedMemoryStore {
+    pub(super) fn lock_conn(&self) -> std::sync::MutexGuard<'_, Connection> {
+        self.conn.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// Applies modular per-plugin SQLite schema migrations registered in `registry`.
     pub fn apply_plugin_migrations(
         &self,

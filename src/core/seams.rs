@@ -177,6 +177,35 @@ pub struct ToolCallContext {
 pub trait ToolExecutor: Send + Sync {
     fn definitions(&self, effective_tier: TrustTier) -> Vec<ToolSpec>;
 
+    /// Dynamically classifies a tool call BEFORE execution (expanding meta-tools like `mcp_invoke`
+    /// against pinned MCP mutability/schema metadata) for CaMeL taint & SinkEnvelope enforcement.
+    fn classify_call(
+        &self,
+        tool_name: &str,
+        arguments: &serde_json::Value,
+        _ctx: &ToolCallContext,
+    ) -> martin_kernel::ToolCallClassification {
+        martin_kernel::ToolCallClassification::read_only(
+            tool_name,
+            arguments.clone(),
+            martin_kernel::TaintFlags::CLEAN,
+        )
+    }
+
+    /// Outbound canary/secret/PII audit over `ExternalSideEffect` arguments before autonomous execution.
+    fn audit_external_args(
+        &self,
+        _classification: &martin_kernel::ToolCallClassification,
+        _ctx: &ToolCallContext,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// Optional post-execution taint refinement inspected from tool output (e.g. non-Owner `memory_recall`).
+    fn extra_observation_taint(&self, _tool_name: &str, _output: &str) -> martin_kernel::TaintFlags {
+        martin_kernel::TaintFlags::CLEAN
+    }
+
     async fn execute(
         &self,
         tool_name: &str,
@@ -221,6 +250,12 @@ pub struct ToolLoopInput {
     pub executor: Arc<dyn ToolExecutor>,
     /// Optional duplex `RunController` enabling mid-flight `steer()` / `follow_up()` / `abort()`.
     pub controller: Option<martin_agent::RunController>,
+    /// Pre-loop monotone CaMeL taint flags seeded by System 0 before step 1.
+    pub initial_taint: martin_kernel::TaintFlags,
+    /// Immutable pre-committed SinkEnvelope extracted before step 1 from clean Owner prompt/config.
+    pub sink_envelope: martin_kernel::SinkEnvelope,
+    /// Optional saved checkpoint + Owner decision to resume a paused CaMeL approval run.
+    pub resume_state: Option<martin_agent::LoopResumeState>,
     pub cancel: CancellationToken,
 }
 
@@ -230,6 +265,8 @@ pub struct ToolLoopOutput {
     pub steps_used: usize,
     pub tools_called: Vec<String>,
     pub usage: TokenUsage,
+    pub final_taint: martin_kernel::TaintFlags,
+    pub pending_approval: Option<Box<martin_agent::PendingApprovalPause>>,
 }
 
 /// Seam 3: System 2 Generation & Sandboxed Slow-Brain Tool Loop.
@@ -457,4 +494,35 @@ pub trait EmbeddingSeam: Send + Sync {
         timeout: Duration,
         cancel: CancellationToken,
     ) -> Result<EmbeddingOutput, String>;
+}
+
+/// Request payload for optional Text-to-Speech synthesis (`TtsSeam`, RFC-0005 §4.4).
+#[derive(Debug, Clone)]
+pub struct TtsRequest {
+    pub scope: ActiveScope,
+    pub text: String,
+    pub voice: Option<String>,
+    /// Desired wire format (`"opus"` / `"ogg"` default; `"mp3"` or `"silk"` when requested).
+    pub format: String,
+    pub timeout: Duration,
+    pub cancel: CancellationToken,
+}
+
+/// Synthesized audio payload returned by `TtsSeam`.
+#[derive(Debug, Clone)]
+pub struct TtsOutput {
+    pub provider_used: String,
+    pub audio_bytes: Vec<u8>,
+    pub mime_type: String,
+    pub file_ext: String,
+    pub duration_secs: Option<u32>,
+}
+
+/// Seam 7: Opt-in Pluggable Text-to-Speech (`roles.tts`: `openai-tts`, `elevenlabs`, `gpt-sovits`;
+/// default OFF). Keeps core Rust binary pure while enabling natural voice replies on Telegram,
+/// Discord, and (via optional external SILK v3 seam) QQ OneBot v11.
+#[async_trait]
+pub trait TtsSeam: Send + Sync {
+    fn provider_id(&self) -> &str;
+    async fn synthesize(&self, req: TtsRequest) -> Result<TtsOutput, SeamError>;
 }

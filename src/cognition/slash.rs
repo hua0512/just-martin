@@ -160,7 +160,24 @@ impl SocialEngine {
                     Err(err) => format!("Approval error: {err}"),
                 }
             } else {
-                format!("No pending approval found for `{id}`.")
+                let mem = Arc::clone(&self.memory);
+                let id_owned = id.clone();
+                let actor_owned = actor_id.to_string();
+                match tokio::task::spawn_blocking(move || {
+                    crate::runtime::wakeup::claim_and_enqueue_approval_resolution(
+                        &mem,
+                        &id_owned,
+                        &actor_owned,
+                        approve,
+                        now_ts,
+                    )
+                })
+                .await
+                {
+                    Ok(Ok(res)) => res.message,
+                    Ok(Err(err)) => format!("Approval error: {err}"),
+                    Err(err) => format!("Approval error: {err}"),
+                }
             };
             return Ok(Some(OutboundAction::Text {
                 scope: scope.clone(),

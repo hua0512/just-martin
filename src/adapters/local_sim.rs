@@ -44,6 +44,30 @@ impl AdapterSeam for LocalSimAdapter {
             OutboundAction::Poke {
                 target_actor_id, ..
             } => println!("  Martin poked: {target_actor_id}"),
+            OutboundAction::Image {
+                file_path, caption, ..
+            } => println!(
+                "  Martin sent image: {file_path}{}",
+                caption
+                    .as_deref()
+                    .map(|c| format!(" ({c})"))
+                    .unwrap_or_default()
+            ),
+            OutboundAction::File {
+                file_name,
+                file_path,
+                ..
+            } => println!("  Martin sent file: {file_name} ({file_path})"),
+            OutboundAction::Voice {
+                file_path,
+                duration_secs,
+                ..
+            } => println!(
+                "  Martin sent voice: {file_path}{}",
+                duration_secs
+                    .map(|d| format!(" ({d}s)"))
+                    .unwrap_or_default()
+            ),
         }
         Ok(Some(format!(
             "sim-out-{}",

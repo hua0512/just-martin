@@ -308,18 +308,18 @@ fn json_error_response(status: StatusCode, msg: &str) -> Response {
 
 fn apply_security_headers(resp: &mut Response, is_api_path: bool) {
     let headers = resp.headers_mut();
-    headers.insert(
-        HeaderName::from_static("content-security-policy"),
-        HeaderValue::from_static(CSP_POLICY),
-    );
+    let csp_name = HeaderName::from_static("content-security-policy");
+    if !headers.contains_key(&csp_name) {
+        headers.insert(csp_name, HeaderValue::from_static(CSP_POLICY));
+    }
     headers.insert(
         HeaderName::from_static("x-content-type-options"),
         HeaderValue::from_static("nosniff"),
     );
-    headers.insert(
-        HeaderName::from_static("x-frame-options"),
-        HeaderValue::from_static("DENY"),
-    );
+    let xfo_name = HeaderName::from_static("x-frame-options");
+    if !headers.contains_key(&xfo_name) {
+        headers.insert(xfo_name, HeaderValue::from_static("DENY"));
+    }
     headers.insert(
         HeaderName::from_static("referrer-policy"),
         HeaderValue::from_static("no-referrer"),

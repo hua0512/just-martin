@@ -832,6 +832,7 @@ async function refreshActiveTab() {
   if (state.activeTab === "gate") return loadGate();
   if (state.activeTab === "scopes") return loadScopes();
   if (state.activeTab === "facts") return loadFacts();
+  if (state.activeTab === "approvals") return loadApprovalsAndArtifacts();
   if (state.activeTab === "jargon") return loadJargon();
   if (state.activeTab === "reminders") return loadReminders();
   if (state.activeTab === "config") return loadConfigAndPersona();
@@ -911,6 +912,12 @@ function bindEvents() {
   $("facts-status-filter").addEventListener("change", () => {
     loadFacts().catch((e) => showToast(e.message));
   });
+  const aprReload = $("approvals-reload-btn");
+  if (aprReload) {
+    aprReload.addEventListener("click", () => {
+      loadApprovalsAndArtifacts().catch((e) => showToast(e.message));
+    });
+  }
 
   $("login-form").addEventListener("submit", async (e) => {
     e.preventDefault();
@@ -974,14 +981,112 @@ function bindEvents() {
   });
 }
 
+async function loadApprovalsAndArtifacts(focusSlug) {
+  const [aprData, artData] = await Promise.all([
+    apiGet("/api/v1/read/approvals?limit=50"),
+    apiGet("/api/v1/read/artifacts?limit=50"),
+  ]);
+  const tbody = document.querySelector("#approvals-table tbody");
+  if (tbody) {
+    clearEl(tbody);
+    for (const a of aprData.approvals || []) {
+      const tr = document.createElement("tr");
+
+      const idTd = document.createElement("td");
+      const idCode = document.createElement("code");
+      idCode.textContent = a.shortId || "";
+      idTd.appendChild(idCode);
+
+      const scopeTd = cell(a.scope || "");
+
+      const toolTd = document.createElement("td");
+      const toolCode = document.createElement("code");
+      toolCode.textContent = a.toolName || "";
+      toolTd.appendChild(toolCode);
+
+      const statusTd = document.createElement("td");
+      const badge = document.createElement("span");
+      badge.className = "badge";
+      badge.textContent = a.status || "";
+      statusTd.appendChild(badge);
+
+      const argsTd = document.createElement("td");
+      const argsCode = document.createElement("code");
+      argsCode.textContent = (a.argsJson || "").slice(0, 140);
+      argsTd.appendChild(argsCode);
+
+      const actTd = document.createElement("td");
+      if (a.status === "PENDING") {
+        const okBtn = document.createElement("button");
+        okBtn.className = "btn primary";
+        okBtn.textContent = "Approve";
+        okBtn.onclick = async () => {
+          const r = await apiPost(`/api/v1/admin/approvals/${encodeURIComponent(a.shortId)}/resolve`, { approve: true });
+          showToast(r.message || "Approved");
+          loadApprovalsAndArtifacts().catch(() => {});
+        };
+        const noBtn = document.createElement("button");
+        noBtn.className = "btn ghost";
+        noBtn.textContent = "Reject";
+        noBtn.onclick = async () => {
+          const r = await apiPost(`/api/v1/admin/approvals/${encodeURIComponent(a.shortId)}/resolve`, { approve: false });
+          showToast(r.message || "Rejected");
+          loadApprovalsAndArtifacts().catch(() => {});
+        };
+        actTd.append(okBtn, " ", noBtn);
+      }
+
+      tr.append(idTd, scopeTd, toolTd, statusTd, argsTd, actTd);
+      tbody.appendChild(tr);
+    }
+  }
+  const listEl = $("artifacts-list");
+  if (listEl) {
+    clearEl(listEl);
+    for (const art of artData.artifacts || []) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "btn ghost";
+      btn.textContent = `${art.title || art.slug} (${art.slug})`;
+      btn.onclick = () => renderSandboxedArtifact(art.slug);
+      listEl.appendChild(btn);
+    }
+  }
+  if (focusSlug) {
+    await renderSandboxedArtifact(focusSlug);
+  }
+}
+
+async function renderSandboxedArtifact(slug) {
+  const data = await apiGet(`/api/v1/read/artifacts/${encodeURIComponent(slug)}`);
+  const meta = $("artifact-meta");
+  if (meta) meta.textContent = `${data.title || data.slug} · ${data.scope} · ${data.sizeBytes} bytes`;
+  const frame = $("artifact-sandbox-frame");
+  if (frame && data.kind === "html_sandbox") {
+    frame.setAttribute("sandbox", "allow-scripts");
+    frame.setAttribute("referrerpolicy", "no-referrer");
+    frame.removeAttribute("srcdoc");
+    frame.src = `/api/v1/read/artifacts/${encodeURIComponent(data.slug || slug)}/raw`;
+  }
+}
+
 async function boot() {
   bindEvents();
+  const artMatch = /^\/a\/([A-Za-z0-9_-]{1,64})$/.exec(window.location.pathname || "");
   try {
     await loadOverview();
     showApp();
     connectSse();
-  } catch {
-    showLogin();
+    if (artMatch) {
+      setActiveTab("approvals");
+      await loadApprovalsAndArtifacts(artMatch[1]);
+    }
+  } catch (err) {
+    if (err && err.message === "unauthorized") {
+      showLogin();
+    } else {
+      showToast(`Load error: ${err && err.message ? err.message : "unknown"}`);
+    }
   }
 }
 

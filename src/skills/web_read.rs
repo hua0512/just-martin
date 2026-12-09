@@ -391,7 +391,42 @@ pub async fn fetch_public_url_sandboxed(
 
         let raw_str = String::from_utf8_lossy(&buf);
         let plain = if content_type.contains("html") {
-            strip_html_to_text(&raw_str)
+            let mut body = strip_html_to_text(&raw_str);
+            let mut card_opt = unfurl_html_metadata(&resolved.url, &raw_str);
+            let needs_oembed = card_opt
+                .as_ref()
+                .is_none_or(|c| c.title.is_none() || c.author.is_none());
+            if needs_oembed && oembed_endpoint_for_url(&resolved.url).is_some() {
+                let oembed_deadline = deadline.min(Duration::from_secs(3));
+                if let Ok(Some(oembed_card)) =
+                    fetch_pinned_oembed_card(firewall, &resolved.url, oembed_deadline, cancel.clone())
+                        .await
+                {
+                    match card_opt.as_mut() {
+                        Some(existing) => {
+                            if existing.title.is_none() {
+                                existing.title = oembed_card.title;
+                            }
+                            if existing.author.is_none() {
+                                existing.author = oembed_card.author;
+                            }
+                        }
+                        None => card_opt = Some(oembed_card),
+                    }
+                }
+            }
+            if let Some(card) = card_opt {
+                let header = card.format_summary();
+                if !header.is_empty() {
+                    body = format!("{header}\n\n{body}");
+                }
+            } else if is_js_heavy_social_host(&resolved.url) && body.chars().count() < 240 {
+                body = format!(
+                    "[Unfurl Note] JS-heavy social link ({}); delegate to a user-configured Playwright/Unfurler MCP if fuller content is needed.\n\n{body}",
+                    resolved.url.host_str().unwrap_or("social")
+                );
+            }
+            body
         } else {
             raw_str.into_owned()
         };
@@ -538,6 +573,469 @@ pub fn strip_html_to_text(html: &str) -> String {
     }
 
     out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Structured metadata card extracted deterministically from HTML JSON-LD, OpenGraph, academic
+/// citation tags, or SSRF-pinned oEmbed endpoints (RFC-0005 §4.4).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UnfurledLinkCard {
+    pub site: String,
+    pub title: Option<String>,
+    pub author: Option<String>,
+    pub published: Option<String>,
+    pub description: Option<String>,
+    pub identifier: Option<String>,
+}
+
+impl UnfurledLinkCard {
+    pub fn is_meaningful(&self) -> bool {
+        self.title.as_deref().is_some_and(|s| !s.trim().is_empty())
+            || self
+                .description
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+    }
+
+    pub fn format_summary(&self) -> String {
+        if !self.is_meaningful() {
+            return String::new();
+        }
+        let mut lines = Vec::new();
+        let site_label = if self.site.is_empty() {
+            "Web"
+        } else {
+            self.site.as_str()
+        };
+        if let Some(ref title) = self.title {
+            if let Some(ref id) = self.identifier {
+                lines.push(format!("[Unfurled {site_label} | {id}] {title}"));
+            } else {
+                lines.push(format!("[Unfurled {site_label}] {title}"));
+            }
+        } else if let Some(ref id) = self.identifier {
+            lines.push(format!("[Unfurled {site_label} | {id}]"));
+        }
+        let mut meta = Vec::new();
+        if let Some(ref author) = self.author {
+            meta.push(format!("author: {author}"));
+        }
+        if let Some(ref published) = self.published {
+            meta.push(format!("date: {published}"));
+        }
+        if !meta.is_empty() {
+            lines.push(meta.join(" | "));
+        }
+        if let Some(ref desc) = self.description {
+            let clipped: String = desc.chars().take(420).collect();
+            lines.push(format!("summary: {clipped}"));
+        }
+        lines.join("\n")
+    }
+}
+
+/// Returns true for JS-heavy social domains where static HTML often lacks full post content and
+/// optional user-configured Playwright/Unfurler MCP delegation should be hinted.
+pub fn is_js_heavy_social_host(url: &url::Url) -> bool {
+    let host = url.host_str().unwrap_or("").to_ascii_lowercase();
+    matches!(
+        host.as_str(),
+        "douyin.com"
+            | "www.douyin.com"
+            | "v.douyin.com"
+            | "xiaohongshu.com"
+            | "www.xiaohongshu.com"
+            | "xhslink.com"
+            | "x.com"
+            | "www.x.com"
+            | "twitter.com"
+            | "www.twitter.com"
+    )
+}
+
+/// Returns the public oEmbed JSON URL for supported video hosts (`YouTube`) to be fetched
+/// strictly through `ScopeFirewall` IP-pinned anti-SSRF clients.
+pub fn oembed_endpoint_for_url(url: &url::Url) -> Option<String> {
+    let host = url.host_str()?.to_ascii_lowercase();
+    if matches!(
+        host.as_str(),
+        "youtube.com" | "www.youtube.com" | "m.youtube.com" | "youtu.be"
+    ) {
+        let mut encoded = url::Url::parse("https://www.youtube.com/oembed").ok()?;
+        encoded
+            .query_pairs_mut()
+            .append_pair("url", url.as_str())
+            .append_pair("format", "json");
+        return Some(encoded.to_string());
+    }
+    None
+}
+
+/// Extracts an [`UnfurledLinkCard`] deterministically from HTML `<meta>` (OpenGraph / arXiv
+/// citation) and `<script type="application/ld+json">` JSON-LD blocks, with platform-aware
+/// handling for GitHub, arXiv, Bilibili, and YouTube.
+pub fn unfurl_html_metadata(url: &url::Url, html: &str) -> Option<UnfurledLinkCard> {
+    let host = url.host_str().unwrap_or("").to_ascii_lowercase();
+    let mut card = UnfurledLinkCard::default();
+
+    // 1. Platform identifier & site label hints from URL structure.
+    if host == "github.com" || host == "www.github.com" {
+        card.site = "GitHub".to_string();
+        let segs: Vec<&str> = url
+            .path_segments()
+            .map(|s| s.filter(|p| !p.is_empty()).collect())
+            .unwrap_or_default();
+        if segs.len() >= 2 {
+            card.identifier = Some(format!("{}/{}", segs[0], segs[1]));
+        }
+    } else if host == "arxiv.org" || host == "www.arxiv.org" {
+        card.site = "arXiv".to_string();
+        let segs: Vec<&str> = url
+            .path_segments()
+            .map(|s| s.filter(|p| !p.is_empty()).collect())
+            .unwrap_or_default();
+        if segs.len() >= 2 && (segs[0] == "abs" || segs[0] == "pdf") {
+            card.identifier = Some(format!("arXiv:{}", segs[1].trim_end_matches(".pdf")));
+        }
+    } else if host.ends_with("bilibili.com") {
+        card.site = "Bilibili".to_string();
+        let segs: Vec<&str> = url
+            .path_segments()
+            .map(|s| s.filter(|p| !p.is_empty()).collect())
+            .unwrap_or_default();
+        if let Some(bv) = segs
+            .iter()
+            .find(|s| s.starts_with("BV") || s.starts_with("bv") || s.starts_with("av"))
+        {
+            card.identifier = Some((*bv).to_string());
+        }
+    } else if matches!(
+        host.as_str(),
+        "youtube.com" | "www.youtube.com" | "m.youtube.com" | "youtu.be"
+    ) {
+        card.site = "YouTube".to_string();
+        if host == "youtu.be" {
+            if let Some(vid) = url.path_segments().and_then(|mut s| s.next())
+                && !vid.is_empty()
+            {
+                card.identifier = Some(vid.to_string());
+            }
+        } else if let Some((_, v)) = url.query_pairs().find(|(k, _)| k == "v")
+            && !v.is_empty()
+        {
+            card.identifier = Some(v.into_owned());
+        }
+    }
+
+    // 2. Parse `<meta ...>` tags (OpenGraph, academic citation_*, standard description/author).
+    let mut citation_authors: Vec<String> = Vec::new();
+    for tag in extract_meta_tags(html) {
+        let key = tag
+            .get("property")
+            .or_else(|| tag.get("name"))
+            .map(|s| s.trim().to_ascii_lowercase())
+            .unwrap_or_default();
+        let Some(raw_val) = tag.get("content").map(|s| decode_basic_html_entities(s)) else {
+            continue;
+        };
+        let val = raw_val.split_whitespace().collect::<Vec<_>>().join(" ");
+        if val.is_empty() {
+            continue;
+        }
+        match key.as_str() {
+            "og:site_name" if card.site.is_empty() => card.site = val,
+            "og:title" | "twitter:title" | "citation_title" => {
+                if card.title.is_none() || key == "citation_title" {
+                    card.title = Some(val);
+                }
+            }
+            "og:description" | "twitter:description" | "description" => {
+                if card.description.is_none() || key == "og:description" {
+                    card.description = Some(val);
+                }
+            }
+            "article:published_time" | "citation_date" | "citation_online_date" => {
+                if card.published.is_none() {
+                    card.published = Some(val);
+                }
+            }
+            "author" | "article:author" => {
+                if card.author.is_none() {
+                    card.author = Some(val);
+                }
+            }
+            "citation_author" => {
+                if citation_authors.len() < 4 {
+                    citation_authors.push(val);
+                }
+            }
+            "citation_arxiv_id" if card.identifier.is_none() => {
+                card.identifier = Some(format!("arXiv:{val}"));
+            }
+            _ => {}
+        }
+    }
+    if !citation_authors.is_empty() {
+        card.author = Some(citation_authors.join(", "));
+    }
+
+    // 3. Parse `<script type="application/ld+json">` JSON-LD structured payloads.
+    for json_blob in extract_json_ld_blocks(html) {
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&json_blob) {
+            merge_json_ld_into_card(&val, &mut card);
+        }
+    }
+
+    if card.is_meaningful() {
+        Some(card)
+    } else {
+        None
+    }
+}
+
+/// Optionally fetches and parses an SSRF-pinned oEmbed JSON card (e.g. YouTube).
+pub async fn fetch_pinned_oembed_card(
+    firewall: &ScopeFirewall,
+    target_url: &url::Url,
+    deadline: Duration,
+    cancel: CancellationToken,
+) -> Result<Option<UnfurledLinkCard>, WebReadError> {
+    let Some(oembed_url) = oembed_endpoint_for_url(target_url) else {
+        return Ok(None);
+    };
+    let page = Box::pin(fetch_public_url_sandboxed(
+        firewall,
+        &oembed_url,
+        deadline,
+        cancel,
+    ))
+    .await?;
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&page.text) else {
+        return Ok(None);
+    };
+    let card = UnfurledLinkCard {
+        site: val["provider_name"]
+            .as_str()
+            .unwrap_or("oEmbed")
+            .to_string(),
+        title: val["title"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string),
+        author: val["author_name"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+        published: None,
+        description: None,
+        identifier: None,
+    };
+    Ok(if card.is_meaningful() { Some(card) } else { None })
+}
+
+fn extract_meta_tags(html: &str) -> Vec<std::collections::HashMap<String, String>> {
+    let mut out = Vec::new();
+    let lower = html.to_ascii_lowercase();
+    let bytes = html.as_bytes();
+    let mut pos = 0;
+    while let Some(rel) = lower[pos..].find("<meta") {
+        let start = pos + rel;
+        if !matches_open_tag(&lower[start..], "meta") {
+            pos = start + 5;
+            continue;
+        }
+        let Some(end) = find_tag_end_quote_aware(bytes, start) else {
+            break;
+        };
+        let tag_str = &html[start..end];
+        out.push(parse_html_attrs(tag_str));
+        pos = end;
+        if out.len() >= 128 {
+            break;
+        }
+    }
+    out
+}
+
+fn parse_html_attrs(tag: &str) -> std::collections::HashMap<String, String> {
+    let mut attrs = std::collections::HashMap::new();
+    let inner = tag
+        .trim_start_matches('<')
+        .trim_end_matches('>')
+        .trim_end_matches('/');
+    let mut chars = inner.char_indices().peekable();
+    // Skip tag name (`meta`)
+    while let Some(&(_, c)) = chars.peek() {
+        if c.is_whitespace() {
+            break;
+        }
+        chars.next();
+    }
+    while let Some(&(i, c)) = chars.peek() {
+        if c.is_whitespace() {
+            chars.next();
+            continue;
+        }
+        let key_start = i;
+        let mut key_end = i;
+        while let Some(&(j, ch)) = chars.peek() {
+            if ch == '=' || ch.is_whitespace() {
+                break;
+            }
+            key_end = j + ch.len_utf8();
+            chars.next();
+        }
+        let key = inner[key_start..key_end].trim().to_ascii_lowercase();
+        while let Some(&(_, ch)) = chars.peek() {
+            if ch.is_whitespace() {
+                chars.next();
+            } else {
+                break;
+            }
+        }
+        if !matches!(chars.peek(), Some(&(_, '='))) {
+            continue;
+        }
+        chars.next(); // consume '='
+        while let Some(&(_, ch)) = chars.peek() {
+            if ch.is_whitespace() {
+                chars.next();
+            } else {
+                break;
+            }
+        }
+        let val = match chars.peek().copied() {
+            Some((_, q @ ('"' | '\''))) => {
+                chars.next();
+                let v_start = chars.peek().map(|(idx, _)| *idx).unwrap_or(inner.len());
+                let mut v_end = v_start;
+                for (j, ch) in chars.by_ref() {
+                    if ch == q {
+                        break;
+                    }
+                    v_end = j + ch.len_utf8();
+                }
+                inner[v_start..v_end].to_string()
+            }
+            Some((v_start, _)) => {
+                let mut v_end = v_start;
+                while let Some(&(j, ch)) = chars.peek() {
+                    if ch.is_whitespace() {
+                        break;
+                    }
+                    v_end = j + ch.len_utf8();
+                    chars.next();
+                }
+                inner[v_start..v_end].to_string()
+            }
+            None => String::new(),
+        };
+        if !key.is_empty() {
+            attrs.insert(key, val);
+        }
+    }
+    attrs
+}
+
+fn extract_json_ld_blocks(html: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let lower = html.to_ascii_lowercase();
+    let bytes = html.as_bytes();
+    let mut pos = 0;
+    while let Some(rel) = lower[pos..].find("<script") {
+        let start = pos + rel;
+        if !matches_open_tag(&lower[start..], "script") {
+            pos = start + 7;
+            continue;
+        }
+        let Some(open_end) = find_tag_end_quote_aware(bytes, start) else {
+            break;
+        };
+        let open_tag_lower = &lower[start..open_end];
+        let Some(close_rel) = lower[open_end..].find("</script") else {
+            break;
+        };
+        let body_end = open_end + close_rel;
+        if open_tag_lower.contains("ld+json") {
+            let blob = html[open_end..body_end].trim();
+            if !blob.is_empty() && blob.len() <= 32_768 {
+                out.push(blob.to_string());
+            }
+        }
+        pos = body_end + 8;
+        if out.len() >= 8 {
+            break;
+        }
+    }
+    out
+}
+
+fn merge_json_ld_into_card(val: &serde_json::Value, card: &mut UnfurledLinkCard) {
+    if let Some(arr) = val.as_array() {
+        for item in arr {
+            merge_json_ld_into_card(item, card);
+        }
+        return;
+    }
+    let Some(obj) = val.as_object() else {
+        return;
+    };
+    if let Some(graph) = obj.get("@graph") {
+        merge_json_ld_into_card(graph, card);
+    }
+    if card.title.is_none() {
+        card.title = obj
+            .get("headline")
+            .or_else(|| obj.get("name"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+    }
+    if card.description.is_none() {
+        card.description = obj
+            .get("description")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+    }
+    if card.published.is_none() {
+        card.published = obj
+            .get("datePublished")
+            .or_else(|| obj.get("uploadDate"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+    }
+    if card.author.is_none()
+        && let Some(a) = obj.get("author")
+    {
+        let name = a
+            .as_str()
+            .map(str::to_string)
+            .or_else(|| a.get("name").and_then(|v| v.as_str()).map(str::to_string))
+            .or_else(|| {
+                a.as_array().map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| {
+                            x.as_str()
+                                .or_else(|| x.get("name").and_then(|v| v.as_str()))
+                        })
+                        .take(4)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                })
+            });
+        card.author = name.filter(|s| !s.trim().is_empty());
+    }
+}
+
+fn decode_basic_html_entities(raw: &str) -> String {
+    raw.replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&apos;", "'")
 }
 
 #[cfg(test)]

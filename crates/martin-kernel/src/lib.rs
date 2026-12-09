@@ -30,8 +30,14 @@ pub mod cap;
 pub mod effect;
 pub mod migration;
 pub mod scope;
+pub mod taint;
 
 pub use cap::{ReadCap, ScopeAuthority, ScopeCap, SecurityError, WriteCap};
 pub use effect::EffectScope;
 pub use migration::{MigrationError, MigrationRegistry, SqlMigration};
 pub use scope::{ActiveScope, MemoryScope, ScopeError, TrustTier, is_safe_segment};
+pub use taint::{
+    CamelGateDecision, SinkEnvelope, TaintFlags, ToolCallClassification, ToolEffectClass,
+    canonical_json_string, compute_canonical_binding_sha256, evaluate_camel_gate,
+    extract_destination_sinks,
+};

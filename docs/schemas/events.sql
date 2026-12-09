@@ -823,3 +823,112 @@ CREATE TABLE IF NOT EXISTS entity_alias_evidence (
 
 CREATE INDEX IF NOT EXISTS idx_entity_alias_ev_event
   ON entity_alias_evidence(scope, event_id);
+
+-- =============================================================================
+-- RFC-0005 Phase 2: CaMeL Pending Approvals, Unified WakeupBus & Artifacts
+-- =============================================================================
+CREATE TABLE IF NOT EXISTS pending_approvals (
+  approval_id              TEXT PRIMARY KEY,
+  short_id                 TEXT NOT NULL,
+  scope                    TEXT NOT NULL CHECK (
+                             scope LIKE 'group/%/%' OR scope LIKE 'private/%/%'
+                           ),
+  channel_id               TEXT NOT NULL DEFAULT '',
+  run_id                   TEXT NOT NULL,
+  requester_id             TEXT NOT NULL,
+  tool_name                TEXT NOT NULL,
+  mcp_schema_sha256        TEXT,
+  args_json                TEXT NOT NULL,
+  canonical_binding_sha256 TEXT NOT NULL,
+  taint_flags              INTEGER NOT NULL DEFAULT 0,
+  source_event_ids_json    TEXT NOT NULL DEFAULT '[]',
+  checkpoint_json          TEXT NOT NULL,
+  status                   TEXT NOT NULL CHECK (
+                             status IN ('PENDING', 'RESUMING', 'APPROVED', 'REJECTED', 'EXPIRED', 'CANCELLED')
+                           ),
+  created_at               INTEGER NOT NULL,
+  expires_at               INTEGER NOT NULL,
+  resolved_by              TEXT,
+  resolved_at              INTEGER
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_pending_approvals_active_short_id
+  ON pending_approvals(short_id) WHERE status IN ('PENDING', 'RESUMING');
+CREATE INDEX IF NOT EXISTS idx_pending_approvals_scope_status
+  ON pending_approvals(scope, status, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS wakeup_jobs (
+  job_id                TEXT PRIMARY KEY,
+  short_id              TEXT NOT NULL DEFAULT '',
+  kind                  TEXT NOT NULL CHECK (
+                          kind IN (
+                            'ReminderText',
+                            'AgentWorkflow',
+                            'InboundWebhook',
+                            'ApprovalResume',
+                            'ProactiveCheckin',
+                            'OfflineMaintenance'
+                          )
+                        ),
+  scope                 TEXT NOT NULL CHECK (
+                          scope = 'self'
+                          OR scope LIKE 'group/%/%'
+                          OR scope LIKE 'private/%/%'
+                        ),
+  channel_id            TEXT NOT NULL DEFAULT '',
+  requester_id          TEXT NOT NULL DEFAULT 'system',
+  effective_tier        TEXT NOT NULL DEFAULT 'MEMBER' CHECK (
+                          effective_tier IN ('OWNER', 'TRUSTED', 'MEMBER', 'UNKNOWN', 'BOT')
+                        ),
+  schedule_kind         TEXT NOT NULL DEFAULT 'once' CHECK (schedule_kind IN ('once', 'cron')),
+  cron_expr             TEXT,
+  tz_spec               TEXT NOT NULL DEFAULT 'UTC+00:00',
+  run_at                INTEGER NOT NULL,
+  status                TEXT NOT NULL CHECK (
+                          status IN ('SCHEDULED', 'RUNNING', 'COMPLETED', 'FAILED', 'CANCELLED')
+                        ),
+  payload_json          TEXT NOT NULL DEFAULT '{}',
+  source_event_ids_json TEXT NOT NULL DEFAULT '[]',
+  deliver_if_changed    INTEGER NOT NULL DEFAULT 0,
+  last_output_sha256    TEXT,
+  fire_count            INTEGER NOT NULL DEFAULT 0,
+  max_fires             INTEGER NOT NULL DEFAULT 1,
+  consecutive_failures  INTEGER NOT NULL DEFAULT 0,
+  last_fired_at         INTEGER,
+  created_at            INTEGER NOT NULL,
+  updated_at            INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_wakeup_due
+  ON wakeup_jobs(status, run_at) WHERE status = 'SCHEDULED';
+CREATE INDEX IF NOT EXISTS idx_wakeup_scope_kind
+  ON wakeup_jobs(scope, kind, status, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS wakeup_job_runs (
+  run_id   INTEGER PRIMARY KEY AUTOINCREMENT,
+  job_id   TEXT NOT NULL,
+  scope    TEXT NOT NULL,
+  kind     TEXT NOT NULL,
+  fired_at INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_wakeup_job_runs_kind_time
+  ON wakeup_job_runs(kind, fired_at DESC);
+
+CREATE TABLE IF NOT EXISTS artifacts (
+  slug                  TEXT PRIMARY KEY,
+  scope                 TEXT NOT NULL CHECK (
+                          scope LIKE 'group/%/%' OR scope LIKE 'private/%/%'
+                        ),
+  kind                  TEXT NOT NULL CHECK (kind IN ('html_sandbox', 'image', 'file', 'voice')),
+  title                 TEXT NOT NULL DEFAULT '',
+  file_path             TEXT NOT NULL,
+  mime_type             TEXT NOT NULL,
+  size_bytes            INTEGER NOT NULL DEFAULT 0,
+  sha256                TEXT NOT NULL,
+  source_event_ids_json TEXT NOT NULL DEFAULT '[]',
+  created_at            INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_artifacts_scope_created
+  ON artifacts(scope, created_at DESC);

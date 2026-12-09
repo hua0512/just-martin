@@ -742,6 +742,55 @@ impl WebReadPool {
     ) -> Result<Vec<MemoryFactRow>, MemoryError> {
         self.with_readonly(|conn| list_memory_facts_conn(conn, scope_filter, status_filter, limit))
     }
+
+    pub fn query_pending_approvals(
+        &self,
+        scope_filter: Option<&str>,
+        status_filter: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<crate::memory::store::PendingApprovalSummary>, MemoryError> {
+        self.with_readonly(|conn| {
+            crate::memory::store::list_pending_approvals_conn(
+                conn,
+                scope_filter,
+                status_filter,
+                limit,
+            )
+        })
+    }
+
+    pub fn query_wakeup_jobs(
+        &self,
+        scope_filter: Option<&str>,
+        kind_filter: Option<crate::memory::store::WakeupJobKind>,
+        status_filter: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<crate::memory::store::WakeupJobRow>, MemoryError> {
+        self.with_readonly(|conn| {
+            crate::memory::store::list_wakeup_jobs_conn(
+                conn,
+                scope_filter,
+                kind_filter,
+                status_filter,
+                limit,
+            )
+        })
+    }
+
+    pub fn query_artifact_by_slug(
+        &self,
+        slug: &str,
+    ) -> Result<Option<crate::memory::store::ArtifactRow>, MemoryError> {
+        self.with_readonly(|conn| crate::memory::store::get_artifact_by_slug_conn(conn, slug))
+    }
+
+    pub fn query_artifacts(
+        &self,
+        scope_filter: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<crate::memory::store::ArtifactRow>, MemoryError> {
+        self.with_readonly(|conn| crate::memory::store::list_artifacts_conn(conn, scope_filter, limit))
+    }
 }
 
 #[cfg(test)]

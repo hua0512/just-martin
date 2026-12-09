@@ -10,13 +10,14 @@
 
 pub mod auth;
 pub mod routes;
+pub mod webhooks;
 
 use crate::bootstrap::{DEFAULT_PERSONA, env_non_empty};
 use crate::memory::read_pool::WebReadPool;
 use crate::persona::PersonaRegistry;
 use crate::plugins::KernelServices;
 use crate::webui::auth::{WebAuthState, generate_random_hex_token_64};
-use crate::webui::routes::{WebAppState, build_router};
+use crate::webui::routes::WebAppState;
 use async_trait::async_trait;
 use martin_agent::{Plugin, PluginContext, PluginError};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -244,7 +245,8 @@ impl Plugin for WebConsolePlugin {
             engine_slot: Arc::clone(&kernel.engine_slot),
             reloader_slot: Arc::clone(&kernel.reloader_slot),
         });
-        let router = build_router(app_state);
+        let webhook_ingress = load_webhook_ingress_from_env(Arc::clone(&kernel.memory));
+        let router = crate::webui::routes::build_router_with_webhooks(app_state, webhook_ingress);
 
         if self.config.print_banner {
             eprintln!(
@@ -285,4 +287,57 @@ impl Plugin for WebConsolePlugin {
 
         Ok(())
     }
+}
+
+fn load_webhook_ingress_from_env(
+    memory: Arc<crate::memory::store::ScopedMemoryStore>,
+) -> Option<Arc<webhooks::WebhookIngressState>> {
+    let raw = env_non_empty("JUST_MARTIN_WEBHOOKS_JSON")?;
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct EnvHookEntry {
+        hook_id: String,
+        secret: String,
+        target_scope: String,
+        target_channel_id: String,
+        #[serde(default)]
+        prompt_prefix: Option<String>,
+    }
+    let parsed: Vec<EnvHookEntry> = match serde_json::from_str(&raw) {
+        Ok(v) => v,
+        Err(err) => {
+            tracing::warn!(error = %err, "failed to parse JUST_MARTIN_WEBHOOKS_JSON; webhook ingress disabled");
+            return None;
+        }
+    };
+    let mut endpoints = Vec::new();
+    for item in parsed {
+        if item.hook_id.trim().is_empty() || item.secret.trim().len() < 16 {
+            continue;
+        }
+        if let Ok(scope) = crate::core::types::ActiveScope::try_from(item.target_scope) {
+            endpoints.push(webhooks::WebhookEndpointConfig {
+                hook_id: item.hook_id.trim().to_string(),
+                secret: item.secret,
+                target_scope: scope,
+                target_channel_id: item.target_channel_id,
+                prompt_prefix: item.prompt_prefix,
+            });
+        }
+    }
+    if endpoints.is_empty() {
+        return None;
+    }
+    let policy = match env_non_empty("JUST_MARTIN_WEBHOOK_ALLOWED_HOSTS") {
+        Some(csv) => webhooks::WebhookIngressPolicy::with_allowed_hosts(
+            csv.split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+        ),
+        None => webhooks::WebhookIngressPolicy::default(),
+    };
+    Some(Arc::new(webhooks::WebhookIngressState::new(
+        memory, policy, endpoints,
+    )))
 }

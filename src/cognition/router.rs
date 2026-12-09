@@ -797,6 +797,8 @@ mod tests {
                     steps_used: 1,
                     tools_called: vec![],
                     usage: TokenUsage::default(),
+                    final_taint: martin_kernel::TaintFlags::CLEAN,
+                    pending_approval: None,
                 })
             }
         }
@@ -949,6 +951,9 @@ mod tests {
                 max_tokens: 128,
                 executor: Arc::new(EmptyTools),
                 controller: None,
+                initial_taint: martin_kernel::TaintFlags::CLEAN,
+                sink_envelope: martin_kernel::SinkEnvelope::empty(),
+                resume_state: None,
                 cancel: CancellationToken::new(),
             })
             .await
@@ -1070,6 +1075,9 @@ mod tests {
                     committed: AtomicBool::new(false),
                 }),
                 controller: None,
+                initial_taint: martin_kernel::TaintFlags::CLEAN,
+                sink_envelope: martin_kernel::SinkEnvelope::empty(),
+                resume_state: None,
                 cancel: CancellationToken::new(),
             })
             .await;

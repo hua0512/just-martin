@@ -140,6 +140,7 @@ impl ScopedMemoryStore {
                 recalled_at,
             ],
         )?;
+        let mut pre_recall_unlink_paths: Vec<String> = Vec::new();
         let seq = if changed > 0 {
             let new_seq = tx.last_insert_rowid();
             if event.kind == crate::core::types::InboundEventKind::Message {
@@ -154,6 +155,27 @@ impl ScopedMemoryStore {
                 }
                 if let Some(rec_ts) = pre_recalled_at {
                     redact_worker_tasks_for_event(&tx, &scope_key, &event.event_id, None, rec_ts)?;
+                    let _ = super::approvals::cancel_approvals_for_recalled_event_in_tx(
+                        &tx,
+                        &scope_key,
+                        &event.event_id,
+                        None,
+                        rec_ts,
+                    )?;
+                    let _ = super::wakeup::cancel_wakeup_jobs_for_recalled_event_in_tx(
+                        &tx,
+                        &scope_key,
+                        &event.event_id,
+                        None,
+                        rec_ts,
+                    )?;
+                    let mut art_paths =
+                        super::artifacts::delete_artifacts_for_recalled_event_in_tx(
+                            &tx,
+                            &scope_key,
+                            &event.event_id,
+                        )?;
+                    pre_recall_unlink_paths.append(&mut art_paths);
                     redact_worker_folds_for_event(&tx, &scope_key, &event.event_id, rec_ts)?;
                     redact_reply_quotes_for_event(&tx, &scope_key, &event.event_id, None)?;
                 }
@@ -172,6 +194,9 @@ impl ScopedMemoryStore {
             )?
         };
         tx.commit()?;
+        for p in pre_recall_unlink_paths {
+            let _ = std::fs::remove_file(&p);
+        }
         Ok(seq)
     }
 
@@ -848,6 +873,27 @@ impl ScopedMemoryStore {
                         target_event_id,
                     )?;
                 unlink_paths.append(&mut media_paths);
+                let mut artifact_paths =
+                    super::artifacts::delete_artifacts_for_recalled_event_in_tx(
+                        &tx,
+                        &scope_key,
+                        target_event_id,
+                    )?;
+                unlink_paths.append(&mut artifact_paths);
+                let _ = super::approvals::cancel_approvals_for_recalled_event_in_tx(
+                    &tx,
+                    &scope_key,
+                    target_event_id,
+                    None,
+                    now_ts,
+                )?;
+                let _ = super::wakeup::cancel_wakeup_jobs_for_recalled_event_in_tx(
+                    &tx,
+                    &scope_key,
+                    target_event_id,
+                    None,
+                    now_ts,
+                )?;
                 tx.execute(
                     "DELETE FROM turn_traces
                      WHERE scope = ?1 AND (
@@ -895,6 +941,27 @@ impl ScopedMemoryStore {
                     requester_filter,
                     now_ts,
                 )?;
+                let _ = super::approvals::cancel_approvals_for_recalled_event_in_tx(
+                    &tx,
+                    &scope_key,
+                    target_event_id,
+                    requester_filter,
+                    now_ts,
+                )?;
+                let _ = super::wakeup::cancel_wakeup_jobs_for_recalled_event_in_tx(
+                    &tx,
+                    &scope_key,
+                    target_event_id,
+                    requester_filter,
+                    now_ts,
+                )?;
+                let mut artifact_paths =
+                    super::artifacts::delete_artifacts_for_recalled_event_in_tx(
+                        &tx,
+                        &scope_key,
+                        target_event_id,
+                    )?;
+                unlink_paths.append(&mut artifact_paths);
                 redact_reply_quotes_for_event(&tx, &scope_key, target_event_id, requester_filter)?;
                 redact_edit_events_for_event(
                     &tx,

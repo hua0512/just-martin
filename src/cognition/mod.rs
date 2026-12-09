@@ -145,6 +145,8 @@ pub struct PendingSlowTask {
     /// Optional shared live source-event list populated by `AgentRuntime` so mid-flight steered
     /// `event_id`s are atomically inherited by `SlowWorker`, `schedule_reminder`, and `worker_fold`.
     pub live_source_event_ids: Option<Arc<Mutex<Vec<String>>>>,
+    /// Pre-loop CaMeL taint seeded by System 0 from frame attachments, forwards, URLs & recalled memory.
+    pub pre_taint: martin_kernel::TaintFlags,
     uncached_vision_for_cache: Vec<UncachedVisionItem>,
     _vision_single_flight_guards: Vec<crate::stickers::VisionSingleFlightGuard>,
     _slow_slot_guard: Option<OwnedSlowSlotGuard>,
@@ -480,6 +482,14 @@ impl SocialEngine {
         self.telemetry.clone()
     }
 
+    pub fn slow_worker(&self) -> &SlowWorker {
+        &self.slow_worker
+    }
+
+    pub fn adapter_registry(&self) -> &crate::adapters::AdapterRegistry {
+        &self.adapters
+    }
+
     pub fn with_event_bus(mut self, events: martin_agent::EventBus) -> Self {
         self.events = events;
         self
@@ -621,6 +631,22 @@ impl SocialEngine {
         self.slow_worker = self.slow_worker.with_embedding_seam(embedding.clone());
         self.embedding = embedding;
         self
+    }
+
+    /// Attaches the opt-in [`crate::core::seams::TtsSeam`] (7th trait seam, `roles.tts`).
+    pub fn with_tts_seam(mut self, tts: Option<Arc<dyn crate::core::seams::TtsSeam>>) -> Self {
+        self.slow_worker = self.slow_worker.with_tts_seam(tts);
+        self
+    }
+
+    /// Atomically swaps the live [`crate::core::seams::TtsSeam`] on hot-reload.
+    pub fn swap_tts_seam(&self, tts: Option<Arc<dyn crate::core::seams::TtsSeam>>) {
+        self.slow_worker.swap_tts_seam(tts);
+    }
+
+    /// Returns the currently active [`crate::core::seams::TtsSeam`], if configured via `roles.tts`.
+    pub fn tts_seam(&self) -> Option<Arc<dyn crate::core::seams::TtsSeam>> {
+        self.slow_worker.tts_seam()
     }
 
     pub fn embedding_seam(&self) -> Option<Arc<dyn EmbeddingSeam>> {
@@ -2291,6 +2317,7 @@ impl SocialEngine {
                     let z1_len = zone1_prefix.chars().count();
                     let z2_len = low_freq_memory_block.chars().count();
                     let z4_len: usize = tail_parts.iter().map(|s| s.chars().count()).sum();
+                    let has_trusted_urls = !trusted_urls.is_empty();
                     let pending = PendingSlowTask {
                         scope: frame.scope.clone(),
                         channel_id: frame.channel_id.clone(),
@@ -2331,6 +2358,12 @@ impl SocialEngine {
                         ack_sent: false,
                         mentions_bot: is_addressed_or_dm,
                         live_source_event_ids: None,
+                        pre_taint: seed_frame_pre_taint(
+                            frame,
+                            primary_tier,
+                            has_trusted_urls,
+                            None,
+                        ),
                         uncached_vision_for_cache: pending_uncached_vision,
                         _vision_single_flight_guards: pending_vision_guards,
                         _slow_slot_guard: slow_slot_guard,
@@ -2627,6 +2660,12 @@ impl SocialEngine {
                             &prompt,
                             &vision_media,
                             &limits,
+                            seed_frame_pre_taint(
+                                frame,
+                                primary_tier,
+                                !trusted_urls.is_empty(),
+                                recalled_facts.as_ref(),
+                            ),
                             &cancel,
                         ),
                     ))
@@ -2860,6 +2899,7 @@ impl SocialEngine {
                                 drop(vision_batch._single_flight_guards);
                                 Vec::new()
                             };
+                            let has_trusted_urls = !trusted_urls.is_empty();
                             let pending = PendingSlowTask {
                                 scope: frame.scope.clone(),
                                 channel_id: frame.channel_id.clone(),
@@ -2900,6 +2940,12 @@ impl SocialEngine {
                                 ack_sent,
                                 mentions_bot: is_addressed_or_dm,
                                 live_source_event_ids: None,
+                                pre_taint: seed_frame_pre_taint(
+                                    frame,
+                                    primary_tier,
+                                    has_trusted_urls,
+                                    recalled_facts.as_ref(),
+                                ),
                                 uncached_vision_for_cache: pending_uncached_vision,
                                 _vision_single_flight_guards: pending_vision_guards,
                                 _slow_slot_guard: del_guard,
@@ -3101,4 +3147,41 @@ impl SocialEngine {
         }
     }
 
+}
+
+/// Deterministic pre-loop CaMeL taint seeding (RFC-0005 §4.1) executed BEFORE step 1 from
+/// scope, attachments, forwarded content, pre-fetched URLs, and recalled fact provenance.
+fn seed_frame_pre_taint(
+    frame: &EventFrame,
+    primary_tier: TrustTier,
+    has_prefetched_urls: bool,
+    recalled_facts: Option<&crate::memory::store::FactRecallResult>,
+) -> martin_kernel::TaintFlags {
+    let mut taint = martin_kernel::TaintFlags::CLEAN;
+    if frame.scope.is_group() || primary_tier != TrustTier::Owner {
+        taint |= martin_kernel::TaintFlags::UNTRUSTED_GROUP_MSG;
+    }
+    if has_prefetched_urls {
+        taint |= martin_kernel::TaintFlags::UNTRUSTED_WEB;
+    }
+    for ev in &frame.events {
+        if !ev.attachments.is_empty() {
+            taint |= martin_kernel::TaintFlags::UNTRUSTED_FILE;
+        }
+        if ev.forward_context.is_some() {
+            taint |= martin_kernel::TaintFlags::UNTRUSTED_GROUP_MSG;
+        }
+        if ev.trust_tier != TrustTier::Owner {
+            taint |= martin_kernel::TaintFlags::UNTRUSTED_GROUP_MSG;
+        }
+    }
+    if let Some(rf) = recalled_facts
+        && rf
+            .facts
+            .iter()
+            .any(|f| !f.fact.origin_tier.eq_ignore_ascii_case("OWNER"))
+    {
+        taint |= martin_kernel::TaintFlags::UNTRUSTED_MEMORY;
+    }
+    taint
 }

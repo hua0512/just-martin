@@ -70,6 +70,15 @@ pub enum AgentEvent {
         is_error: bool,
         duration_ms: u64,
     },
+    /// Emitted when System 0's CaMeL gate pauses an execution before an untrusted or unapproved
+    /// `ExternalSideEffect` tool call, awaiting Owner approval in `private/*` DM or WebUI.
+    ApprovalRequired {
+        run_id: String,
+        scope: ActiveScope,
+        tool_name: String,
+        taint_flags: u16,
+        reason: String,
+    },
     Steered {
         run_id: String,
         skipped_tools: usize,

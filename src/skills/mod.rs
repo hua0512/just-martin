@@ -5,6 +5,7 @@ pub mod attachment;
 pub mod cron;
 pub mod mcp;
 pub mod search;
+pub mod tts;
 pub mod web_read;
 
 use crate::adapters::AdapterRegistry;
@@ -242,6 +243,7 @@ pub struct SandboxedToolExecutor {
     search: Option<Arc<dyn SearchSeam>>,
     embedding: Option<Arc<dyn EmbeddingSeam>>,
     mcp: Option<Arc<McpGateway>>,
+    tts: Arc<std::sync::RwLock<Option<Arc<dyn crate::core::seams::TtsSeam>>>>,
     adapters: AdapterRegistry,
 }
 
@@ -274,6 +276,7 @@ impl SandboxedToolExecutor {
             search,
             embedding: None,
             mcp: None,
+            tts: Arc::new(std::sync::RwLock::new(None)),
             adapters: AdapterRegistry::new(),
         }
     }
@@ -290,6 +293,7 @@ impl SandboxedToolExecutor {
             search,
             embedding,
             mcp: None,
+            tts: Arc::new(std::sync::RwLock::new(None)),
             adapters: AdapterRegistry::new(),
         }
     }
@@ -307,8 +311,26 @@ impl SandboxedToolExecutor {
             search,
             embedding,
             mcp,
+            tts: Arc::new(std::sync::RwLock::new(None)),
             adapters: AdapterRegistry::new(),
         }
+    }
+
+    pub fn with_tts_slot(
+        mut self,
+        tts: Arc<std::sync::RwLock<Option<Arc<dyn crate::core::seams::TtsSeam>>>>,
+    ) -> Self {
+        self.tts = tts;
+        self
+    }
+
+    pub fn with_tts_seam(self, tts: Option<Arc<dyn crate::core::seams::TtsSeam>>) -> Self {
+        *self.tts.write().unwrap_or_else(|e| e.into_inner()) = tts;
+        self
+    }
+
+    pub fn current_tts(&self) -> Option<Arc<dyn crate::core::seams::TtsSeam>> {
+        self.tts.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     pub fn with_adapter_registry(mut self, adapters: AdapterRegistry) -> Self {
@@ -400,12 +422,42 @@ impl SandboxedToolExecutor {
         Arc::new(TaskScopedToolExecutor {
             inner: Arc::clone(self),
             allow_reminder_for_member,
+            read_only_mode: false,
             active_scope,
             complexity,
             mounted_knowledge_packs,
             limits,
             tz_spec,
             live_source_event_ids,
+            reminders_used: AtomicUsize::new(0),
+            mutating_mcp_calls: AtomicUsize::new(0),
+            committed_side_effects: AtomicBool::new(false),
+            committed_receipts: std::sync::Mutex::new(Vec::new()),
+        })
+    }
+
+    /// Creates a per-wakeup task executor with explicit `read_only_mode` fencing for
+    /// `InboundWebhook` and group `AgentWorkflow` digests (omits and blocks all write/scheduling tools).
+    #[allow(clippy::too_many_arguments)]
+    pub fn scoped_for_wakeup_ctx(
+        self: &Arc<Self>,
+        read_only_mode: bool,
+        active_scope: ActiveScope,
+        complexity: TaskComplexity,
+        mounted_knowledge_packs: Vec<String>,
+        limits: ContentLimits,
+        tz_spec: String,
+    ) -> Arc<dyn ToolExecutor> {
+        Arc::new(TaskScopedToolExecutor {
+            inner: Arc::clone(self),
+            allow_reminder_for_member: false,
+            read_only_mode,
+            active_scope,
+            complexity,
+            mounted_knowledge_packs,
+            limits,
+            tz_spec,
+            live_source_event_ids: None,
             reminders_used: AtomicUsize::new(0),
             mutating_mcp_calls: AtomicUsize::new(0),
             committed_side_effects: AtomicBool::new(false),
@@ -889,8 +941,14 @@ impl SandboxedToolExecutor {
                     } else {
                         t.actor_name.clone()
                     };
+                    let tier_tag = if t.trust_tier.trim().is_empty() {
+                        "UNKNOWN"
+                    } else {
+                        t.trust_tier.as_str()
+                    };
+                    let fwd_tag = if t.is_forwarded { " [forwarded]" } else { "" };
                     lines.push(format!(
-                        "- [ev:{}] {}: {}",
+                        "- [ev:{} tier={tier_tag}]{fwd_tag} {}: {}",
                         t.seq,
                         escape_xml_text(&speaker),
                         escape_xml_text(&text)
@@ -1522,6 +1580,7 @@ impl ToolExecutor for SandboxedToolExecutor {
 struct TaskScopedToolExecutor {
     inner: Arc<SandboxedToolExecutor>,
     allow_reminder_for_member: bool,
+    read_only_mode: bool,
     active_scope: ActiveScope,
     complexity: TaskComplexity,
     mounted_knowledge_packs: Vec<String>,
@@ -1537,14 +1596,33 @@ struct TaskScopedToolExecutor {
 #[async_trait]
 impl ToolExecutor for TaskScopedToolExecutor {
     fn definitions(&self, effective_tier: TrustTier) -> Vec<ToolSpec> {
-        let include_reminder =
-            self.allow_reminder_for_member || effective_tier >= TrustTier::Trusted;
+        let include_reminder = !self.read_only_mode
+            && (self.allow_reminder_for_member || effective_tier >= TrustTier::Trusted);
         let mut specs = self
             .inner
             .definitions_inner(effective_tier, include_reminder);
+        if self.read_only_mode {
+            // Strictly omit every write/scheduling tool in read-only wakeup contexts
+            // (InboundWebhook digests & group Trusted workflows).
+            specs.retain(|s| {
+                !matches!(
+                    s.name.as_str(),
+                    "schedule_reminder"
+                        | "cancel_reminder"
+                        | "update_reminder"
+                        | "update_self_status"
+                        | "schedule_workflow"
+                        | "cancel_workflow"
+                        | "publish_html_artifact"
+                )
+            });
+        }
         // RFC-0001 §3.2: `self/INDEX.md` public-status updates are strictly OWNER-DM-only;
         // omitting this tool outside OWNER private DMs avoids any prompt-token or KV-cache cost in groups.
-        if self.active_scope.is_private() && effective_tier == TrustTier::Owner {
+        if !self.read_only_mode
+            && self.active_scope.is_private()
+            && effective_tier == TrustTier::Owner
+        {
             specs.push(ToolSpec {
                 name: "update_self_status".to_string(),
                 description: "Update Martin's public cross-scope self/INDEX.md status card when the Owner explicitly asks to publish public status or profile updates (never include private/DM secrets).".to_string(),
@@ -1565,10 +1643,108 @@ impl ToolExecutor for TaskScopedToolExecutor {
                 }),
             });
         }
+        // Agentic Cron Workflows (`schedule_workflow` / `list_workflows` / `cancel_workflow`):
+        // Owner in `private/*` (full workflows with SinkEnvelope) or Trusted in `group/*`
+        // (read-only digest workflows only). Disabled inside read-only wakeup contexts.
+        if !self.read_only_mode
+            && ((self.active_scope.is_private() && effective_tier == TrustTier::Owner)
+                || (self.active_scope.is_group() && effective_tier >= TrustTier::Trusted))
+        {
+            specs.push(ToolSpec {
+                name: "schedule_workflow".to_string(),
+                description: "Schedule a recurring autonomous agent workflow on a 5-field cron schedule (Owner DM: full workflow with pre-committed allowed_sinks; Group Trusted: read-only digest only). Supports deliver_if_changed hash dedup.".to_string(),
+                parameters_schema: serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "goal": { "type": "string", "description": "Concise task prompt executed on each scheduled wakeup (<= 600 chars)" },
+                        "cron_expr": { "type": "string", "description": "Standard 5-field cron expression (minimum interval 30m by default)" },
+                        "deliver_if_changed": { "type": "boolean", "description": "When true, stay silent if normalized output hash is unchanged from previous run" },
+                        "allowed_sinks": { "type": "array", "items": { "type": "string" }, "description": "Owner DM only: pre-committed external destination sinks (emails, owner/repo, hosts) authorized for this workflow" },
+                        "max_steps": { "type": "integer", "minimum": 1, "maximum": 6 },
+                        "max_fires": { "type": "integer", "minimum": 1, "maximum": 90 }
+                    },
+                    "required": ["goal", "cron_expr"]
+                }),
+            });
+            specs.push(ToolSpec {
+                name: "list_workflows".to_string(),
+                description: "List scheduled autonomous agent workflows in the active scope.".to_string(),
+                parameters_schema: serde_json::json!({ "type": "object", "properties": {} }),
+            });
+            specs.push(ToolSpec {
+                name: "cancel_workflow".to_string(),
+                description: "Cancel a scheduled autonomous agent workflow by job_id or short_id.".to_string(),
+                parameters_schema: serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "id": { "type": "string", "description": "Workflow job_id or 8-hex short_id" }
+                    },
+                    "required": ["id"]
+                }),
+            });
+        }
+        if !self.read_only_mode && effective_tier >= TrustTier::Member {
+            specs.push(ToolSpec {
+                name: "publish_html_artifact".to_string(),
+                description: "Publish an interactive sandboxed HTML report/dashboard artifact strictly scoped to this chat (rendered inside a zero-escape WebUI iframe).".to_string(),
+                parameters_schema: serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "title": { "type": "string", "description": "Short artifact title (<= 120 chars)" },
+                        "html": { "type": "string", "description": "Self-contained HTML content (<= 2 MiB)" }
+                    },
+                    "required": ["title", "html"]
+                }),
+            });
+            specs.push(ToolSpec {
+                name: "send_scoped_media".to_string(),
+                description: "Send a confined image (<= 8 MiB) or file (<= 16 MiB) already stored inside this chat's data/artifacts/<scope_hash>/ directory.".to_string(),
+                parameters_schema: serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "kind": { "type": "string", "enum": ["image", "file"] },
+                        "file_path": { "type": "string", "description": "Path strictly inside this scope's artifacts directory" },
+                        "file_name": { "type": "string", "description": "Optional filename for file uploads" },
+                        "caption": { "type": "string", "description": "Optional short caption (<= 400 chars)" }
+                    },
+                    "required": ["kind", "file_path"]
+                }),
+            });
+            if self.inner.current_tts().is_some() {
+                specs.push(ToolSpec {
+                    name: "send_voice_note".to_string(),
+                    description: "Synthesize a short spoken voice note via the configured opt-in TTS provider (roles.tts) into this scope's confined TTS cache and send it to the chat.".to_string(),
+                    parameters_schema: serde_json::json!({
+                        "type": "object",
+                        "properties": {
+                            "text": { "type": "string", "description": "Spoken text to synthesize (<= 1000 chars)" },
+                            "voice": { "type": "string", "description": "Optional voice preset override" },
+                            "format": { "type": "string", "enum": ["opus", "mp3", "wav"], "description": "Audio format (default opus)" }
+                        },
+                        "required": ["text"]
+                    }),
+                });
+            }
+        }
         if effective_tier >= TrustTier::Member
             && let Some(mcp) = self.inner.mcp.as_ref()
         {
-            specs.extend(mcp.hot_tool_specs(&self.active_scope, effective_tier, self.complexity));
+            let hot = mcp.hot_tool_specs(&self.active_scope, effective_tier, self.complexity);
+            if self.read_only_mode {
+                for spec in hot {
+                    if let Ok(entry) = mcp.resolve_authorized_tool(
+                        &spec.name,
+                        &self.active_scope,
+                        effective_tier,
+                        self.complexity,
+                    ) && !entry.mutability.is_mutating()
+                    {
+                        specs.push(spec);
+                    }
+                }
+            } else {
+                specs.extend(hot);
+            }
             if mcp.has_catalog_tools_for(&self.active_scope, effective_tier, self.complexity) {
                 specs.push(ToolSpec {
                     name: "mcp_discover".to_string(),
@@ -1599,6 +1775,198 @@ impl ToolExecutor for TaskScopedToolExecutor {
         specs
     }
 
+    fn classify_call(
+        &self,
+        tool_name: &str,
+        arguments: &serde_json::Value,
+        ctx: &ToolCallContext,
+    ) -> martin_kernel::ToolCallClassification {
+        use martin_kernel::{
+            TaintFlags, ToolCallClassification, ToolEffectClass, extract_destination_sinks,
+        };
+        if tool_name == "mcp_invoke" || tool_name.starts_with("mcp__") {
+            let (canonical_id, call_args) = if tool_name == "mcp_invoke" {
+                let tid = arguments["tool_id"]
+                    .as_str()
+                    .map(str::trim)
+                    .unwrap_or("")
+                    .to_string();
+                let args = arguments
+                    .get("arguments")
+                    .cloned()
+                    .unwrap_or_else(|| serde_json::json!({}));
+                (tid, args)
+            } else {
+                (tool_name.to_string(), arguments.clone())
+            };
+            if let Some(mcp) = self.inner.mcp.as_ref()
+                && let Ok(entry) = mcp.resolve_authorized_tool(
+                    &canonical_id,
+                    &ctx.active_scope,
+                    ctx.effective_tier,
+                    self.complexity,
+                )
+            {
+                let effect_class = if entry.mutability.is_mutating() {
+                    ToolEffectClass::ExternalSideEffect
+                } else {
+                    ToolEffectClass::ReadOnly
+                };
+                return ToolCallClassification {
+                    canonical_tool_id: entry.canonical_id,
+                    canonical_args: call_args.clone(),
+                    mcp_schema_sha256: Some(entry.schema_sha256),
+                    effect_class,
+                    observation_taint: TaintFlags::UNTRUSTED_MCP_READ,
+                    always_require_approval: entry.always_require_approval,
+                    destination_sinks: extract_destination_sinks(&call_args),
+                };
+            }
+            // Unknown or unauthorized MCP tool: let `execute()` return the exact auth error cleanly.
+            return ToolCallClassification::read_only(
+                canonical_id,
+                call_args,
+                TaintFlags::UNTRUSTED_MCP_READ,
+            );
+        }
+
+        match tool_name {
+            "web_read" | "web_search" | "web_fetch" => {
+                ToolCallClassification::read_only(tool_name, arguments.clone(), TaintFlags::UNTRUSTED_WEB)
+            }
+            "read_attachment" => {
+                ToolCallClassification::read_only(tool_name, arguments.clone(), TaintFlags::UNTRUSTED_FILE)
+            }
+            "memory_recall" => {
+                let obs = if ctx.active_scope.is_group() {
+                    TaintFlags::UNTRUSTED_MEMORY
+                } else {
+                    TaintFlags::CLEAN
+                };
+                ToolCallClassification::read_only(tool_name, arguments.clone(), obs)
+            }
+            "list_reminders" | "list_workflows" | "mcp_discover" => {
+                ToolCallClassification::read_only(tool_name, arguments.clone(), TaintFlags::CLEAN)
+            }
+            "update_self_status" => ToolCallClassification {
+                canonical_tool_id: tool_name.to_string(),
+                canonical_args: arguments.clone(),
+                mcp_schema_sha256: None,
+                effect_class: ToolEffectClass::ExternalSideEffect,
+                observation_taint: TaintFlags::CLEAN,
+                always_require_approval: false,
+                destination_sinks: vec!["scope:self".to_string()],
+            },
+            "schedule_workflow" => {
+                // Minting a recurring workflow with `allowed_sinks` grants future autonomous
+                // SinkEnvelope authority! Classify it as `ExternalSideEffect` carrying its
+                // declared sinks so indirect prompt injection from web/file/webhook data can
+                // NEVER silently mint an attacker-controlled SinkEnvelope.
+                let mut sinks = extract_destination_sinks(arguments);
+                if let Some(arr) = arguments["allowed_sinks"].as_array() {
+                    for v in arr {
+                        if let Some(raw) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                            let lower = raw.to_ascii_lowercase();
+                            let typed = if lower.contains(':')
+                                && (lower.starts_with("email:")
+                                    || lower.starts_with("repo:")
+                                    || lower.starts_with("host:")
+                                    || lower.starts_with("scope:")
+                                    || lower.starts_with("id:"))
+                            {
+                                lower
+                            } else if lower.contains('@') {
+                                format!("email:{lower}")
+                            } else if lower.starts_with("http://") || lower.starts_with("https://") {
+                                let after = lower
+                                    .strip_prefix("https://")
+                                    .or_else(|| lower.strip_prefix("http://"))
+                                    .unwrap_or(&lower);
+                                let host = after.split('/').next().unwrap_or(after);
+                                format!("host:{host}")
+                            } else if lower.starts_with("group/") || lower.starts_with("private/") {
+                                format!("scope:{lower}")
+                            } else if lower.contains('/') {
+                                format!("repo:{lower}")
+                            } else {
+                                format!("id:{lower}")
+                            };
+                            if !sinks.contains(&typed) {
+                                sinks.push(typed);
+                            }
+                        }
+                    }
+                }
+                if !sinks.is_empty() {
+                    ToolCallClassification {
+                        canonical_tool_id: tool_name.to_string(),
+                        canonical_args: arguments.clone(),
+                        mcp_schema_sha256: None,
+                        effect_class: ToolEffectClass::ExternalSideEffect,
+                        observation_taint: TaintFlags::CLEAN,
+                        always_require_approval: false,
+                        destination_sinks: sinks,
+                    }
+                } else {
+                    ToolCallClassification::scoped_local_write(
+                        tool_name,
+                        arguments.clone(),
+                        TaintFlags::CLEAN,
+                    )
+                }
+            }
+            "schedule_reminder"
+            | "cancel_reminder"
+            | "update_reminder"
+            | "cancel_workflow"
+            | "publish_html_artifact"
+            | "send_voice_note"
+            | "send_scoped_media" => ToolCallClassification::scoped_local_write(
+                tool_name,
+                arguments.clone(),
+                TaintFlags::CLEAN,
+            ),
+            _ => ToolCallClassification::read_only(tool_name, arguments.clone(), TaintFlags::CLEAN),
+        }
+    }
+
+    fn audit_external_args(
+        &self,
+        classification: &martin_kernel::ToolCallClassification,
+        _ctx: &ToolCallContext,
+    ) -> Result<(), String> {
+        let canonical = martin_kernel::canonical_json_string(&classification.canonical_args);
+        if contains_outbound_secret_or_canary(&canonical) {
+            return Err(
+                "external tool arguments contain secret/API key/private-key or canary material"
+                    .to_string(),
+            );
+        }
+        Ok(())
+    }
+
+    fn extra_observation_taint(&self, tool_name: &str, output: &str) -> martin_kernel::TaintFlags {
+        if tool_name == "memory_recall" {
+            let lower = output.to_ascii_lowercase();
+            let has_untrusted_provenance = output.contains("[UNVERIFIED_1P_GOSSIP")
+                || lower.contains("untrusted_webhook")
+                || lower.contains("origin=\"webhook\"")
+                || lower.contains("[forwarded")
+                || lower.contains("tier=member]")
+                || lower.contains("tier=trusted]")
+                || lower.contains("tier=unknown]")
+                || lower.contains("tier=bot]")
+                || lower.contains("tier=\"member\"")
+                || lower.contains("tier=\"trusted\"")
+                || lower.contains("tier=\"unknown\"")
+                || lower.contains("tier=\"bot\"");
+            if has_untrusted_provenance {
+                return martin_kernel::TaintFlags::UNTRUSTED_MEMORY;
+            }
+        }
+        martin_kernel::TaintFlags::CLEAN
+    }
+
     fn has_committed_side_effects(&self) -> bool {
         self.committed_side_effects.load(Ordering::SeqCst)
     }
@@ -1619,6 +1987,24 @@ impl ToolExecutor for TaskScopedToolExecutor {
     ) -> Result<String, String> {
         if ctx.effective_tier < TrustTier::Member {
             return Err("insufficient trust tier for tool execution".to_string());
+        }
+        if self.read_only_mode
+            && matches!(
+                tool_name,
+                "update_self_status"
+                    | "schedule_reminder"
+                    | "cancel_reminder"
+                    | "update_reminder"
+                    | "schedule_workflow"
+                    | "cancel_workflow"
+                    | "publish_html_artifact"
+                    | "send_voice_note"
+                    | "send_scoped_media"
+            )
+        {
+            return Err(format!(
+                "`{tool_name}` denied: autonomous read-only wakeup context cannot mutate state"
+            ));
         }
         // Merge any mid-flight steered `source_event_ids` so child side-effects (e.g.
         // `schedule_reminder`) inherit atomic recall cancellation for BOTH original and steered events.
@@ -1671,6 +2057,20 @@ impl ToolExecutor for TaskScopedToolExecutor {
                 .unwrap_or_else(|e| e.into_inner())
                 .push(receipt.clone());
             return Ok(receipt);
+        }
+
+        if matches!(
+            tool_name,
+            "schedule_workflow"
+                | "list_workflows"
+                | "cancel_workflow"
+                | "publish_html_artifact"
+                | "send_voice_note"
+                | "send_scoped_media"
+        ) {
+            return self
+                .execute_phase2_workflow_or_artifact_tool(tool_name, arguments, ctx, cancel)
+                .await;
         }
 
         if matches!(
@@ -1790,6 +2190,12 @@ impl ToolExecutor for TaskScopedToolExecutor {
             .map_err(|e| format!("invalid arguments for `{}`: {e}", entry.canonical_id))?;
 
             let mutating = entry.mutability.is_mutating();
+            if mutating && self.read_only_mode {
+                return Err(format!(
+                    "MCP tool `{}` denied: autonomous read-only wakeup context cannot run mutating MCP tools",
+                    entry.canonical_id
+                ));
+            }
             if mutating {
                 let prev = self.mutating_mcp_calls.fetch_add(1, Ordering::SeqCst);
                 if prev >= MAX_MUTATING_MCP_CALLS_PER_TASK {
@@ -1849,6 +2255,537 @@ impl ToolExecutor for TaskScopedToolExecutor {
                 cancel,
             )
             .await
+    }
+}
+
+/// Deterministic outbound secret, credential, private-key, and canary detector used by System 0's
+/// CaMeL gate before allowing autonomous execution of any `ExternalSideEffect` tool call.
+pub fn contains_outbound_secret_or_canary(text: &str) -> bool {
+    if text.trim().is_empty() {
+        return false;
+    }
+    let lower = text.to_ascii_lowercase();
+    if text.contains("-----BEGIN ")
+        || lower.contains("begin private key")
+        || lower.contains("begin rsa private key")
+        || lower.contains("begin openssh private key")
+        || lower.contains("canary-")
+        || lower.contains("secret-canary")
+        || lower.contains("persona_canary")
+        || lower.contains("jm_session=")
+    {
+        return true;
+    }
+    // High-signal API key prefixes (bounded token scan to avoid false positives on prose).
+    for tok in text.split(|c: char| {
+        c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ':' | ';' | '{' | '}' | '[' | ']')
+    }) {
+        let t = tok.trim();
+        if t.len() >= 20
+            && (t.starts_with("sk-")
+                || t.starts_with("sk_live_")
+                || t.starts_with("ghp_")
+                || t.starts_with("github_pat_")
+                || t.starts_with("AKIA")
+                || t.starts_with("AIza")
+                || t.starts_with("xoxb-")
+                || t.starts_with("xoxp-")
+                || t.starts_with("glpat-"))
+        {
+            return true;
+        }
+    }
+    // Check live WebUI master token if configured in process environment.
+    if let Ok(tok) = std::env::var("JUST_MARTIN_WEBUI_TOKEN") {
+        let trimmed = tok.trim();
+        if trimmed.len() >= 12 && text.contains(trimmed) {
+            return true;
+        }
+    }
+    false
+}
+
+impl TaskScopedToolExecutor {
+    async fn execute_phase2_workflow_or_artifact_tool(
+        &self,
+        tool_name: &str,
+        arguments: serde_json::Value,
+        ctx: &ToolCallContext,
+        cancel: CancellationToken,
+    ) -> Result<String, String> {
+        let now = now_ms();
+        match tool_name {
+            "schedule_workflow" => {
+                let is_owner_dm =
+                    ctx.active_scope.is_private() && ctx.effective_tier == TrustTier::Owner;
+                let is_group_trusted =
+                    ctx.active_scope.is_group() && ctx.effective_tier >= TrustTier::Trusted;
+                if !is_owner_dm && !is_group_trusted {
+                    return Err(
+                        "schedule_workflow denied: requires Owner in private DM or Trusted in group"
+                            .to_string(),
+                    );
+                }
+                let goal = arguments["goal"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| "missing non-empty parameter `goal`".to_string())?
+                    .chars()
+                    .take(600)
+                    .collect::<String>();
+                let cron_expr = arguments["cron_expr"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| "missing non-empty parameter `cron_expr`".to_string())?
+                    .to_string();
+                let deliver_if_changed = arguments["deliver_if_changed"].as_bool().unwrap_or(false);
+                let max_steps = arguments["max_steps"].as_u64().unwrap_or(4).clamp(1, 6) as usize;
+                let max_fires = arguments["max_fires"].as_u64().unwrap_or(30).clamp(1, 90) as u32;
+
+                // Group Trusted workflows are strictly read-only digests (ZERO external sinks!).
+                let allowed_sinks: Vec<String> = if is_owner_dm {
+                    arguments["allowed_sinks"]
+                        .as_array()
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|v| v.as_str().map(|s| s.trim().to_string()))
+                                .filter(|s| !s.is_empty())
+                                .take(16)
+                                .collect()
+                        })
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+
+                let first_run = crate::skills::cron::validate_cron_and_first_run(
+                    &cron_expr,
+                    &self.tz_spec,
+                    now,
+                    self.limits.workflow_min_interval_secs,
+                )?;
+
+                let mem = Arc::clone(&self.inner.memory);
+                let scope = ctx.active_scope.clone();
+                let scope_key = scope.to_key();
+                let max_per_scope = self.limits.workflow_max_per_scope;
+                let channel_id = ctx.channel_id.clone();
+                let requester_id = ctx.requester_id.clone();
+                let effective_tier = ctx.effective_tier;
+                let tz_spec = self.tz_spec.clone();
+                let source_ids = ctx.source_event_ids.clone();
+                let payload = serde_json::json!({
+                    "goal": goal,
+                    "read_only": !is_owner_dm,
+                    "allowed_sinks": allowed_sinks,
+                    "max_steps": max_steps,
+                })
+                .to_string();
+
+                let job = tokio::task::spawn_blocking(move || -> Result<crate::memory::store::WakeupJobRow, String> {
+                    let active = mem
+                        .count_active_workflows(&scope)
+                        .map_err(|e| e.to_string())?;
+                    if active >= max_per_scope {
+                        return Err(format!(
+                            "workflow limit ({max_per_scope}) reached for scope `{scope_key}`"
+                        ));
+                    }
+                    mem.insert_wakeup_job(
+                        &crate::memory::store::NewWakeupJob {
+                            kind: crate::memory::store::WakeupJobKind::AgentWorkflow,
+                            scope: scope_key,
+                            channel_id,
+                            requester_id,
+                            effective_tier,
+                            schedule_kind: "cron".to_string(),
+                            cron_expr: Some(cron_expr),
+                            tz_spec,
+                            run_at: first_run,
+                            payload_json: payload,
+                            source_event_ids: source_ids,
+                            deliver_if_changed,
+                            max_fires,
+                        },
+                        now,
+                    )
+                    .map_err(|e| e.to_string())
+                })
+                .await
+                .map_err(|e| format!("join error: {e}"))??;
+
+                self.committed_side_effects.store(true, Ordering::SeqCst);
+                let next_str = crate::skills::cron::format_local_datetime(job.run_at, &self.tz_spec);
+                let receipt = format!(
+                    "Scheduled AgentWorkflow `{}` (short_id={}, cron=`{}`, next={next_str}, deliver_if_changed={}, read_only={}).",
+                    job.job_id,
+                    job.short_id,
+                    job.cron_expr.as_deref().unwrap_or(""),
+                    job.deliver_if_changed,
+                    !is_owner_dm
+                );
+                self.committed_receipts
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(receipt.clone());
+                Ok(receipt)
+            }
+            "list_workflows" => {
+                if ctx.effective_tier < TrustTier::Trusted {
+                    return Err("list_workflows requires Trusted+ tier".to_string());
+                }
+                let mem = Arc::clone(&self.inner.memory);
+                let sk = ctx.active_scope.to_key();
+                let jobs = tokio::task::spawn_blocking(move || {
+                    mem.list_wakeup_jobs(
+                        Some(&sk),
+                        Some(crate::memory::store::WakeupJobKind::AgentWorkflow),
+                        Some("SCHEDULED"),
+                        20,
+                    )
+                })
+                .await
+                .map_err(|e| format!("join error: {e}"))?
+                .map_err(|e| e.to_string())?;
+                if jobs.is_empty() {
+                    return Ok("No active AgentWorkflows scheduled in this scope.".to_string());
+                }
+                let lines: Vec<String> = jobs
+                    .iter()
+                    .map(|j| {
+                        let goal = serde_json::from_str::<serde_json::Value>(&j.payload_json)
+                            .ok()
+                            .and_then(|v| v["goal"].as_str().map(str::to_string))
+                            .unwrap_or_default();
+                        format!(
+                            "- [{}] cron=`{}` next={} fires={}/{} deliver_if_changed={} | {}",
+                            j.short_id,
+                            j.cron_expr.as_deref().unwrap_or(""),
+                            crate::skills::cron::format_local_datetime(j.run_at, &j.tz_spec),
+                            j.fire_count,
+                            j.max_fires,
+                            j.deliver_if_changed,
+                            goal
+                        )
+                    })
+                    .collect();
+                Ok(lines.join("\n"))
+            }
+            "cancel_workflow" => {
+                if ctx.effective_tier < TrustTier::Trusted {
+                    return Err("cancel_workflow requires Trusted+ tier".to_string());
+                }
+                let id = arguments["id"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| "missing non-empty parameter `id`".to_string())?
+                    .to_string();
+                let mem = Arc::clone(&self.inner.memory);
+                let scope = ctx.active_scope.clone();
+                let ok = tokio::task::spawn_blocking(move || mem.cancel_wakeup_job(&scope, &id, now))
+                    .await
+                    .map_err(|e| format!("join error: {e}"))?
+                    .map_err(|e| e.to_string())?;
+                if ok {
+                    self.committed_side_effects.store(true, Ordering::SeqCst);
+                    let receipt = "Cancelled scheduled AgentWorkflow.".to_string();
+                    self.committed_receipts
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(receipt.clone());
+                    Ok(receipt)
+                } else {
+                    Err("no active workflow matching that id in this scope".to_string())
+                }
+            }
+            "publish_html_artifact" => {
+                let title = arguments["title"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| "missing non-empty parameter `title`".to_string())?
+                    .to_string();
+                let html = arguments["html"]
+                    .as_str()
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or_else(|| "missing non-empty parameter `html`".to_string())?
+                    .to_string();
+                let mem = Arc::clone(&self.inner.memory);
+                let scope = ctx.active_scope.clone();
+                let src = ctx.source_event_ids.clone();
+                let created = tokio::task::spawn_blocking(move || {
+                    mem.create_scoped_artifact(
+                        &scope,
+                        crate::memory::store::ArtifactKind::HtmlSandbox,
+                        &title,
+                        html.as_bytes(),
+                        "html",
+                        &src,
+                        now,
+                    )
+                })
+                .await
+                .map_err(|e| format!("join error: {e}"))?
+                .map_err(|e| e.to_string())?;
+
+                let Some(art) = created else {
+                    return Err("artifact creation aborted because a source event was recalled".to_string());
+                };
+                self.committed_side_effects.store(true, Ordering::SeqCst);
+                // RFC-0005 §4.4: NEVER emit dead 127.0.0.1 loopback URLs in chat!
+                // Emit clickable `/a/:slug` link ONLY when `webuiPublicBaseUrl` is explicitly configured.
+                let public_url = self
+                    .limits
+                    .webui_public_base_url
+                    .as_deref()
+                    .map(|base| format!("{base}/a/{}", art.slug));
+                let receipt = match public_url {
+                    Some(ref url) => format!("Published artifact `{}` ({}): {url}", art.title, art.slug),
+                    None => format!(
+                        "Published artifact `{}` (slug: {}, viewable in local WebUI; no public webuiPublicBaseUrl configured)",
+                        art.title, art.slug
+                    ),
+                };
+                self.committed_receipts
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(receipt.clone());
+                Ok(serde_json::json!({
+                    "slug": art.slug,
+                    "title": art.title,
+                    "publicUrl": public_url,
+                    "sizeBytes": art.size_bytes,
+                })
+                .to_string())
+            }
+            "send_voice_note" => {
+                let Some(tts) = self.inner.current_tts() else {
+                    return Err("send_voice_note unavailable: opt-in roles.tts is not configured".to_string());
+                };
+                let text = arguments["text"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| "missing non-empty parameter `text`".to_string())?
+                    .chars()
+                    .take(1_000)
+                    .collect::<String>();
+                if contains_outbound_secret_or_canary(&text) {
+                    return Err("send_voice_note blocked: text failed secret/canary audit".to_string());
+                }
+                let voice = arguments["voice"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let format = arguments["format"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| matches!(*s, "opus" | "mp3" | "wav"))
+                    .unwrap_or("opus")
+                    .to_string();
+
+                let req = crate::core::seams::TtsRequest {
+                    scope: ctx.active_scope.clone(),
+                    text: text.clone(),
+                    voice,
+                    format,
+                    timeout: Duration::from_secs(15),
+                    cancel: cancel.clone(),
+                };
+                let (file_path, mime_type, duration_secs) =
+                    crate::skills::tts::synthesize_to_scoped_cache(
+                        tts.as_ref(),
+                        &self.inner.memory.tts_cache_root(),
+                        req,
+                    )
+                    .await
+                    .map_err(|e| format!("TTS synthesis failed: {e}"))?;
+
+                // Recall check BEFORE sending the voice note!
+                let mem_rc = Arc::clone(&self.inner.memory);
+                let sc_rc = ctx.active_scope.clone();
+                let src_rc = ctx.source_event_ids.clone();
+                let recalled = tokio::task::spawn_blocking(move || -> Result<bool, crate::memory::store::MemoryError> {
+                    for eid in &src_rc {
+                        if mem_rc.is_event_recalled(&sc_rc, eid)? {
+                            return Ok(true);
+                        }
+                    }
+                    Ok(false)
+                })
+                .await
+                .map_err(|e| format!("join error: {e}"))?
+                .map_err(|e| e.to_string())?;
+                if recalled {
+                    let _ = std::fs::remove_file(&file_path);
+                    return Err("send_voice_note aborted: a source event was recalled".to_string());
+                }
+
+                let fp_str = file_path.to_string_lossy().to_string();
+                let Some(adapter) = self
+                    .inner
+                    .adapters
+                    .get_or_default(ctx.active_scope.platform())
+                else {
+                    return Err(format!(
+                        "send_voice_note failed: no live adapter registered for platform `{}`",
+                        ctx.active_scope.platform()
+                    ));
+                };
+                self.committed_side_effects.store(true, Ordering::SeqCst);
+                adapter
+                    .send_with_receipt(crate::core::types::OutboundAction::Voice {
+                        scope: ctx.active_scope.clone(),
+                        channel_id: ctx.channel_id.clone(),
+                        artifact_scope: ctx.active_scope.to_key(),
+                        file_path: fp_str.clone(),
+                        duration_secs,
+                        reply_to_event_id: Some(ctx.trigger_event_id.clone()),
+                    })
+                    .await
+                    .map_err(|e| format!("voice delivery failed: {e}"))?;
+                let receipt = format!(
+                    "Sent voice note ({mime_type}, {}s) via TTS `{}`.",
+                    duration_secs.unwrap_or(0),
+                    tts.provider_id()
+                );
+                self.committed_receipts
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(receipt.clone());
+                Ok(serde_json::json!({
+                    "ok": true,
+                    "filePath": fp_str,
+                    "mimeType": mime_type,
+                    "durationSecs": duration_secs,
+                })
+                .to_string())
+            }
+            "send_scoped_media" => {
+                let kind_str = arguments["kind"]
+                    .as_str()
+                    .map(str::trim)
+                    .unwrap_or("");
+                let (art_kind, max_bytes) = match kind_str {
+                    "image" => (
+                        crate::memory::store::ArtifactKind::Image,
+                        crate::memory::store::MAX_OUTBOUND_IMAGE_BYTES,
+                    ),
+                    "file" => (
+                        crate::memory::store::ArtifactKind::File,
+                        crate::memory::store::MAX_OUTBOUND_FILE_BYTES,
+                    ),
+                    _ => return Err("parameter `kind` must be `image` or `file`".to_string()),
+                };
+                let file_path = arguments["file_path"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| "missing non-empty parameter `file_path`".to_string())?
+                    .to_string();
+                let caption = arguments["caption"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.chars().take(400).collect::<String>());
+                if caption.as_deref().is_some_and(contains_outbound_secret_or_canary) {
+                    return Err("send_scoped_media blocked: caption failed secret/canary audit".to_string());
+                }
+
+                // Verify strict path confinement + magic bytes + size cap + recall before send!
+                let artifacts_root = self.inner.memory.artifacts_root();
+                let fp_check = std::path::PathBuf::from(&file_path);
+                let sk = ctx.active_scope.to_key();
+                let mem_rc = Arc::clone(&self.inner.memory);
+                let sc_rc = ctx.active_scope.clone();
+                let src_rc = ctx.source_event_ids.clone();
+                let (mime_type, size_bytes) = tokio::task::spawn_blocking(move || -> Result<(String, usize), String> {
+                    for eid in &src_rc {
+                        if mem_rc
+                            .is_event_recalled(&sc_rc, eid)
+                            .map_err(|e| e.to_string())?
+                        {
+                            return Err("send_scoped_media aborted: a source event was recalled".to_string());
+                        }
+                    }
+                    let (bytes, mime) = crate::memory::store::read_confined_outbound_bytes(
+                        &fp_check,
+                        &[artifacts_root],
+                        &sk,
+                        art_kind,
+                        max_bytes,
+                    )?;
+                    Ok((mime, bytes.len()))
+                })
+                .await
+                .map_err(|e| format!("join error: {e}"))??;
+
+                let Some(adapter) = self
+                    .inner
+                    .adapters
+                    .get_or_default(ctx.active_scope.platform())
+                else {
+                    return Err(format!(
+                        "send_scoped_media failed: no live adapter registered for platform `{}`",
+                        ctx.active_scope.platform()
+                    ));
+                };
+                let action = if kind_str == "image" {
+                    crate::core::types::OutboundAction::Image {
+                        scope: ctx.active_scope.clone(),
+                        channel_id: ctx.channel_id.clone(),
+                        artifact_scope: ctx.active_scope.to_key(),
+                        file_path: file_path.clone(),
+                        caption,
+                        reply_to_event_id: Some(ctx.trigger_event_id.clone()),
+                    }
+                } else {
+                    let file_name = arguments["file_name"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .unwrap_or_else(|| {
+                            std::path::Path::new(&file_path)
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or("artifact.bin")
+                                .to_string()
+                        });
+                    crate::core::types::OutboundAction::File {
+                        scope: ctx.active_scope.clone(),
+                        channel_id: ctx.channel_id.clone(),
+                        artifact_scope: ctx.active_scope.to_key(),
+                        file_path: file_path.clone(),
+                        file_name,
+                        caption,
+                        reply_to_event_id: Some(ctx.trigger_event_id.clone()),
+                    }
+                };
+                self.committed_side_effects.store(true, Ordering::SeqCst);
+                adapter
+                    .send_with_receipt(action)
+                    .await
+                    .map_err(|e| format!("scoped media delivery failed: {e}"))?;
+                let receipt = format!("Sent confined {kind_str} ({mime_type}, {size_bytes} bytes).");
+                self.committed_receipts
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(receipt.clone());
+                Ok(serde_json::json!({
+                    "ok": true,
+                    "kind": kind_str,
+                    "mimeType": mime_type,
+                    "sizeBytes": size_bytes,
+                })
+                .to_string())
+            }
+            _ => Err(format!("unknown Phase 2 tool `{tool_name}`")),
+        }
     }
 }
 
