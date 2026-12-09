@@ -130,7 +130,7 @@ impl TelegramAdapter {
         let (order, map) = &mut *guard;
         let key = (channel_id.to_string(), event_id.to_string());
         if !map.contains_key(&key) {
-            while map.len() >= 256 {
+            while map.len() >= 2_048 {
                 let Some(oldest) = order.pop_front() else {
                     break;
                 };
@@ -711,6 +711,7 @@ impl AdapterSeam for TelegramAdapter {
                 Ok(SendReceipt {
                     message_id: sent_id,
                     new_platform_ref: None,
+                    new_media_kind: None,
                 })
             }
             OutboundAction::Reaction {
@@ -750,6 +751,7 @@ impl AdapterSeam for TelegramAdapter {
                 platform_ref,
                 media_kind,
                 reply_to_event_id,
+                message_thread_id,
                 topic_anchor_event_id,
                 ..
             } => {
@@ -763,8 +765,10 @@ impl AdapterSeam for TelegramAdapter {
                         "group stickers are forbidden in private DMs".to_string(),
                     ));
                 }
-                let thread_id = self
-                    .lookup_forum_topic(&channel_id, topic_anchor_event_id.as_deref())
+                let thread_id = message_thread_id
+                    .or_else(|| {
+                        self.lookup_forum_topic(&channel_id, topic_anchor_event_id.as_deref())
+                    })
                     .or_else(|| self.lookup_forum_topic(&channel_id, reply_to_event_id.as_deref()));
                 let reply_msg_id = reply_to_event_id
                     .as_deref()
@@ -807,6 +811,7 @@ impl AdapterSeam for TelegramAdapter {
                         return Ok(SendReceipt {
                             message_id: msg_id,
                             new_platform_ref: None,
+                            new_media_kind: None,
                         });
                     }
                     // On HTTP 400 (e.g. rotated bot token), fall through to multipart upload whenever
@@ -863,6 +868,7 @@ impl AdapterSeam for TelegramAdapter {
                     .send()
                     .await
                     .map_err(|e| SeamError::Adapter(e.to_string()))?;
+                let mut fell_back_to_photo = false;
                 // Fallback `sendSticker -> sendPhoto` on Telegram `STICKER_PNG_DIMENSIONS` HTTP 400:
                 // Telegram `sendPhoto` rejects WebP, so transcode WebP -> PNG off the async worker first!
                 if resp.status() == reqwest::StatusCode::BAD_REQUEST && method == "sendSticker" {
@@ -885,6 +891,7 @@ impl AdapterSeam for TelegramAdapter {
                         .send()
                         .await
                         .map_err(|e| SeamError::Adapter(e.to_string()))?;
+                    fell_back_to_photo = true;
                 }
                 if !resp.status().is_success() {
                     return Err(SeamError::Adapter(format!(
@@ -898,9 +905,19 @@ impl AdapterSeam for TelegramAdapter {
                     .and_then(|v| v["result"]["message_id"].as_i64())
                     .map(|id| id.to_string());
                 let new_platform_ref = body.as_ref().and_then(extract_telegram_media_file_id);
+                let new_media_kind = if fell_back_to_photo {
+                    Some("photo".to_string())
+                } else {
+                    match method {
+                        "sendAnimation" => Some("animation".to_string()),
+                        "sendPhoto" => Some("photo".to_string()),
+                        _ => None,
+                    }
+                };
                 Ok(SendReceipt {
                     message_id: msg_id,
                     new_platform_ref,
+                    new_media_kind,
                 })
             }
         }
@@ -1058,12 +1075,71 @@ impl AdapterSeam for TelegramAdapter {
             .saturating_mul(1_000);
         let ts = if raw_ts > 0 { raw_ts } else { now_ms() };
 
-        let text = msg["text"]
+        let mut text = msg["text"]
             .as_str()
             .or_else(|| msg["caption"].as_str())
             .map(str::to_string);
 
         let attachments = parse_telegram_attachments(msg);
+
+        // Parse Telegram `new_chat_members` into `InboundEventKind::MemberJoin`
+        if kind == InboundEventKind::Message
+            && text.is_none()
+            && attachments.is_empty()
+            && let Some(joined) = msg["new_chat_members"]
+                .as_array()
+                .filter(|arr| !arr.is_empty())
+        {
+            let first_joined = &joined[0];
+            let join_is_bot = first_joined["is_bot"].as_bool().unwrap_or(false);
+            let join_id = first_joined["id"]
+                .as_i64()
+                .map(|i| i.to_string())
+                .or_else(|| first_joined["id"].as_str().map(str::to_string))
+                .unwrap_or_else(|| actor_id.clone());
+            let names: Vec<String> = joined
+                .iter()
+                .take(5)
+                .map(|u| {
+                    let fnm = u["first_name"].as_str().unwrap_or("");
+                    let lnm = u["last_name"].as_str().unwrap_or("");
+                    match (fnm.is_empty(), lnm.is_empty()) {
+                        (false, false) => format!("{fnm} {lnm}"),
+                        (false, true) => fnm.to_string(),
+                        _ => u["username"]
+                            .as_str()
+                            .map(str::to_string)
+                            .unwrap_or_else(|| join_id.clone()),
+                    }
+                })
+                .collect();
+            let join_name = names.first().cloned().unwrap_or_else(|| actor_name.clone());
+            text = Some(format!("[新成员加入群聊: {}]", names.join(", ")));
+            return Ok(InboundEvent {
+                event_id: msg_id,
+                seq: None,
+                ts,
+                platform: "telegram".to_string(),
+                scope,
+                channel_id: chat_id,
+                actor_id: join_id,
+                actor_name: join_name,
+                trust_tier: if join_is_bot {
+                    TrustTier::Bot
+                } else {
+                    TrustTier::Member
+                },
+                kind: InboundEventKind::MemberJoin,
+                text,
+                reply_to_event_id: None,
+                target_event_id: None,
+                mentions_bot: false,
+                attachments: Vec::new(),
+                reply_context: None,
+                forward_context: None,
+                media_group_id: None,
+            });
+        }
 
         // Silently drop Telegram live-location GPS pings delivered as `edited_message`
         // (avoids triggering full LLM turns every few seconds when someone shares live location).
@@ -1112,6 +1188,18 @@ impl AdapterSeam for TelegramAdapter {
             for alias in &self.cfg.aliases {
                 if contains_at_alias(&lower, alias) {
                     mentions_bot = true;
+                }
+            }
+            if !mentions_bot && self.effective_limits_for_scope(&scope).mention_bare_aliases {
+                if !self.cfg.bot_username.is_empty()
+                    && super::contains_bare_alias(&lower, &self.cfg.bot_username)
+                {
+                    mentions_bot = true;
+                }
+                for alias in &self.cfg.aliases {
+                    if super::contains_bare_alias(&lower, alias) {
+                        mentions_bot = true;
+                    }
                 }
             }
         }

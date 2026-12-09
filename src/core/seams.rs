@@ -66,6 +66,10 @@ pub struct DecisionEvalOutput {
 pub struct SendReceipt {
     pub message_id: Option<String>,
     pub new_platform_ref: Option<String>,
+    /// Set when an adapter had to transcode/fallback to a different media method (e.g. Telegram
+    /// `sendSticker -> sendPhoto` on `STICKER_PNG_DIMENSIONS`) so `sticker_bank.media_kind` stays
+    /// synchronized with `new_platform_ref` and avoids repeated HTTP 400 fallback loops.
+    pub new_media_kind: Option<String>,
 }
 
 /// Seam 1: Thin Platform Gateway (`LocalSim` / `QQ NapCat` / `Telegram` / `Discord`).
@@ -78,6 +82,7 @@ pub trait AdapterSeam: Send + Sync {
         Ok(SendReceipt {
             message_id,
             new_platform_ref: None,
+            new_media_kind: None,
         })
     }
     async fn set_typing(&self, _channel_id: &str, _duration: Duration) -> Result<(), SeamError> {
@@ -255,12 +260,77 @@ pub trait AsrSeam: Send + Sync {
     async fn transcribe(&self, input: AsrInput) -> Result<AsrOutput, String>;
 }
 
+/// Optional search topic hint (maps natively to Tavily `topic` and SearXNG `categories`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SearchTopic {
+    #[default]
+    General,
+    News,
+}
+
+impl SearchTopic {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::General => "general",
+            Self::News => "news",
+        }
+    }
+
+    pub fn parse_opt(raw: Option<&str>) -> Self {
+        match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+            Some("news") => Self::News,
+            _ => Self::General,
+        }
+    }
+}
+
+/// Optional recency filter for web search (maps natively to Tavily `time_range`, Brave `freshness`, SearXNG `time_range`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SearchTimeRange {
+    Day,
+    Week,
+    Month,
+    Year,
+}
+
+impl SearchTimeRange {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Day => "day",
+            Self::Week => "week",
+            Self::Month => "month",
+            Self::Year => "year",
+        }
+    }
+
+    pub fn brave_freshness(self) -> &'static str {
+        match self {
+            Self::Day => "pd",
+            Self::Week => "pw",
+            Self::Month => "pm",
+            Self::Year => "py",
+        }
+    }
+
+    pub fn parse_opt(raw: Option<&str>) -> Option<Self> {
+        match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+            Some("day" | "d" | "24h" | "today") => Some(Self::Day),
+            Some("week" | "w" | "7d") => Some(Self::Week),
+            Some("month" | "m" | "30d") => Some(Self::Month),
+            Some("year" | "y") => Some(Self::Year),
+            _ => None,
+        }
+    }
+}
+
 /// Input payload for `SearchSeam` external web-search providers.
 #[derive(Debug, Clone)]
 pub struct SearchInput {
     pub query: String,
     pub max_results: usize,
     pub depth: SearchDepth,
+    pub topic: SearchTopic,
+    pub time_range: Option<SearchTimeRange>,
     pub cancel: CancellationToken,
 }
 
@@ -269,6 +339,7 @@ pub struct SearchResultItem {
     pub title: String,
     pub url: String,
     pub snippet: String,
+    pub published_date: Option<String>,
 }
 
 #[derive(Debug, Clone)]

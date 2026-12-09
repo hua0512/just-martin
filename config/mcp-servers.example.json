@@ -1,4 +1,5 @@
 {
+  "discoverMinCosine": 0.28,
   "servers": {
     "github-docs": {
       "transport": "streamable-http",

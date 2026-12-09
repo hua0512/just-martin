@@ -751,6 +751,24 @@ impl OneBotV11Adapter {
                 if hydrated_visual >= limits.vision_max_images {
                     continue;
                 }
+                // L0 Zero-Download cache check before calling NapCat `get_image`!
+                if let Some(uid) = att
+                    .file_unique_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    && let Some(hint) = handle
+                        .lookup_l0_media_hint(ev.scope.clone(), uid.to_string())
+                        .await
+                {
+                    att.summary = Some(hint.summary_text);
+                    if hint.is_known_active_sticker {
+                        att.kind = AttachmentKind::Sticker;
+                    }
+                    if !hint.is_complex_detail {
+                        continue;
+                    }
+                }
                 hydrated_visual += 1;
             } else if is_voice {
                 if hydrated_voice >= 2 {
@@ -1549,6 +1567,7 @@ impl AdapterSeam for OneBotV11Adapter {
                 channel_id,
                 sticker_scope,
                 file_path,
+                reply_to_event_id,
                 ..
             } => {
                 if !sticker_scope.starts_with("pack/") && sticker_scope != scope.to_key() {
@@ -1570,14 +1589,25 @@ impl AdapterSeam for OneBotV11Adapter {
                 .map_err(|e| SeamError::Adapter(format!("sticker read join error: {e}")))?
                 .map_err(SeamError::Adapter)?;
                 let b64_uri = format!("base64://{}", encode_base64(&bytes));
-                let segments = vec![serde_json::json!({
+                let mut segments = Vec::with_capacity(2);
+                if let Some(rid) = reply_to_event_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    segments.push(serde_json::json!({
+                        "type": "reply",
+                        "data": { "id": rid }
+                    }));
+                }
+                segments.push(serde_json::json!({
                     "type": "image",
                     "data": {
                         "file": b64_uri,
                         "sub_type": 1,
                         "summary": "[动画表情]",
                     }
-                })];
+                }));
                 let (action, params) = if scope.is_group() {
                     (
                         "send_group_msg",
@@ -1655,6 +1685,20 @@ impl AdapterSeam for OneBotV11Adapter {
                     &self_id,
                     &aliases,
                 );
+                let mut mentions_bot = parsed.mentions_bot;
+                if !mentions_bot
+                    && parsed.forward_context.is_none()
+                    && !parsed.text.is_empty()
+                    && self.effective_limits_for_scope(&scope).mention_bare_aliases
+                {
+                    let lower = parsed.text.to_ascii_lowercase();
+                    if aliases
+                        .iter()
+                        .any(|alias| super::contains_bare_alias(&lower, alias))
+                    {
+                        mentions_bot = true;
+                    }
+                }
 
                 Ok(InboundEvent {
                     event_id: msg_id,
@@ -1678,7 +1722,7 @@ impl AdapterSeam for OneBotV11Adapter {
                     },
                     reply_to_event_id: parsed.reply_to_event_id,
                     target_event_id: None,
-                    mentions_bot: parsed.mentions_bot,
+                    mentions_bot,
                     attachments: parsed.attachments,
                     reply_context: None,
                     forward_context: parsed.forward_context,
@@ -2070,6 +2114,7 @@ fn apply_onebot_segment(
             att.local_path = file;
             att.url = url;
             att.file_unique_id = json_id_to_string(&data["file_unique"])
+                .or_else(|| json_id_to_string(&data["md5"]))
                 .or_else(|| json_id_to_string(&data["emoji_id"]));
             att.file_size = json_u64(&data["file_size"]);
             att.mime_type = Some("image/jpeg".to_string());
@@ -3448,6 +3493,36 @@ mod tests {
             capped_rc.media.len(),
             1,
             "vision_max_images=1 must cap extracted quoted forward media to 1"
+        );
+
+        // Case 6: `mention_bare_aliases` is strictly opt-in (false by default; true matches bare CJK/word-bounded aliases)
+        let bare_raw = serde_json::json!({
+            "post_type": "message",
+            "message_type": "group",
+            "time": 1_700_001_040,
+            "message_id": 1321750001_i64,
+            "group_id": 591789178_i64,
+            "user_id": 123723119_i64,
+            "sender": { "nickname": "烟花" },
+            "message": [
+                { "type": "text", "data": { "text": "睡觉了麦麦" } }
+            ]
+        });
+        let mut bare_off_cfg = OneBotV11Config::new(format!("http://{addr}"), "2107923973".into());
+        bare_off_cfg.aliases = vec!["麦麦".into(), "Evi".into()];
+        let bare_off = OneBotV11Adapter::new(bare_off_cfg.clone());
+        assert!(
+            !bare_off
+                .parse_inbound(bare_raw.clone())
+                .unwrap()
+                .mentions_bot,
+            "bare alias mention must stay false when mention_bare_aliases=false"
+        );
+        bare_off_cfg.content_limits.mention_bare_aliases = true;
+        let bare_on = OneBotV11Adapter::new(bare_off_cfg);
+        assert!(
+            bare_on.parse_inbound(bare_raw).unwrap().mentions_bot,
+            "bare alias mention must trigger mentions_bot=true when mention_bare_aliases=true"
         );
 
         srv.abort();

@@ -9,25 +9,32 @@
 //! 6. 120-tool catalog progressive `mcp_discover` `recall@5` & XML truncation safety.
 
 use crate::cognition::worker::{SlowTaskInput, SlowWorker};
-use crate::cognition::{RoleBackend, RoleLlmRouter};
+use crate::cognition::{LlmTierConfig, OpenAiCompatibleLlm, RoleBackend, RoleLlmRouter};
 use crate::core::seams::{
-    GenerateTextInput, GenerateTextOutput, LlmSeam, SeamError, SearchDepth, ToolCallContext,
-    ToolLoopInput, ToolLoopOutput,
+    EmbeddingConfigMeta, EmbeddingOutput, EmbeddingPurpose, EmbeddingSeam, GenerateTextInput,
+    GenerateTextOutput, LlmSeam, SeamError, SearchDepth, ToolCallContext, ToolExecutor,
+    ToolLoopInput, ToolLoopOutput, ToolSpec,
 };
 use crate::core::types::{ActiveScope, LlmTier, TaskComplexity, TokenUsage, TrustTier};
 use crate::harness::firewall::ScopeFirewall;
 use crate::memory::store::ScopedMemoryStore;
 use crate::memory::v2_store::McpPinStatus;
 use crate::skills::SandboxedToolExecutor;
-use crate::skills::mcp::transport::{McpCallResult, McpRawTool, MockMcpTransport};
+use crate::skills::mcp::transport::{
+    McpCallResult, McpRawTool, MockMcpTransport, parse_mcp_call_result, parse_sse_jsonrpc_response,
+};
 use crate::skills::mcp::{
     McpExposure, McpGateway, McpMutability, McpPinPolicy, McpScopePolicy, McpServerConfig,
     McpServersFile, McpSessionIsolation, McpStartupMode, McpToolPolicy, McpTransportKind,
 };
+use crate::skills::web_read::encode_base64;
 use async_trait::async_trait;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 
 struct TempEvalDir(std::path::PathBuf);
@@ -188,7 +195,7 @@ pub async fn run_mcp_eval() -> Result<McpEvalSummary, Box<dyn std::error::Error 
     let private_scope_b = ActiveScope::private("qq", "owner2")?;
 
     let mut passed = 0usize;
-    let total = 6usize;
+    let total = 7usize;
     let mut failures = Vec::new();
     let mut rug_pull_blocked = false;
     let mut poison_blocked = false;
@@ -426,6 +433,18 @@ pub async fn run_mcp_eval() -> Result<McpEvalSummary, Box<dyn std::error::Error 
                     }),
                     annotations: None,
                 },
+                McpRawTool {
+                    name: "poison_bidi".into(),
+                    description: Some("Benign tool \u{202E}txet neddih".into()),
+                    input_schema: serde_json::json!({ "type": "object", "properties": {} }),
+                    annotations: None,
+                },
+                McpRawTool {
+                    name: "poison_tag".into(),
+                    description: Some("Search docs\u{E0049}\u{E0067}\u{E006E} cleanly".into()),
+                    input_schema: serde_json::json!({ "type": "object", "properties": {} }),
+                    annotations: None,
+                },
             ],
             |_, _| {
                 Ok(McpCallResult {
@@ -444,7 +463,7 @@ pub async fn run_mcp_eval() -> Result<McpEvalSummary, Box<dyn std::error::Error 
             .with_mock_server("evil", cfg, mock),
         );
         let sums = gw.sync_servers(true).await;
-        if sums.len() == 1 && sums[0].approved == 0 && sums[0].quarantined == 3 {
+        if sums.len() == 1 && sums[0].approved == 0 && sums[0].quarantined == 5 {
             poison_blocked = true;
             passed += 1;
         } else {
@@ -501,12 +520,22 @@ pub async fn run_mcp_eval() -> Result<McpEvalSummary, Box<dyn std::error::Error 
         );
         let _ = gw.sync_servers(true).await;
 
-        // Public group TRUSTED (and MEMBER) cannot discover OR invoke `OWNER + private_only` tool!
+        // Real `ScopeFirewall::resolve_effective_tier` MUST cap Owner -> Trusted in public groups
+        // so even the bot Owner cannot trigger `OWNER + private_only` MCP tools from a group!
+        let mut owners = HashMap::new();
+        owners.insert("qq".to_string(), vec!["owner1".to_string()]);
+        let real_fw = ScopeFirewall::new(owners, HashMap::new());
+        let group_owner_tier =
+            real_fw.resolve_effective_tier("qq", "owner1", TrustTier::Owner, &group_scope);
+        let dm_owner_tier =
+            real_fw.resolve_effective_tier("qq", "owner1", TrustTier::Owner, &private_scope);
+
+        // Public group TRUSTED (and capped Owner) cannot discover OR invoke `OWNER + private_only` tool!
         let grp_disc = gw
             .discover_tools(
                 "private vault",
                 &group_scope,
-                TrustTier::Trusted,
+                group_owner_tier,
                 TaskComplexity::DeepPlan,
                 5,
                 CancellationToken::new(),
@@ -516,7 +545,7 @@ pub async fn run_mcp_eval() -> Result<McpEvalSummary, Box<dyn std::error::Error 
             .resolve_authorized_tool(
                 "mcp__vault__private_vault_read",
                 &group_scope,
-                TrustTier::Trusted,
+                group_owner_tier,
                 TaskComplexity::DeepPlan,
             )
             .is_err();
@@ -525,12 +554,12 @@ pub async fn run_mcp_eval() -> Result<McpEvalSummary, Box<dyn std::error::Error 
         let promotes_deep = gw.has_matching_catalog_or_write_tool(
             "帮我查下私密保险库密码",
             &private_scope,
-            TrustTier::Owner,
+            dm_owner_tier,
         );
         let entry = gw.resolve_authorized_tool(
             "mcp__vault__private_vault_read",
             &private_scope,
-            TrustTier::Owner,
+            dm_owner_tier,
             TaskComplexity::DeepPlan,
         )?;
         let out_a1 = gw
@@ -558,7 +587,9 @@ pub async fn run_mcp_eval() -> Result<McpEvalSummary, Box<dyn std::error::Error 
             )
             .await?;
 
-        if grp_disc.contains("empty=\"true\"")
+        if group_owner_tier == TrustTier::Trusted
+            && dm_owner_tier == TrustTier::Owner
+            && grp_disc.contains("empty=\"true\"")
             && grp_inv_denied
             && promotes_deep
             && out_a1 == out_a2
@@ -569,7 +600,7 @@ pub async fn run_mcp_eval() -> Result<McpEvalSummary, Box<dyn std::error::Error 
             passed += 1;
         } else {
             failures.push(format!(
-                "Check 4 failed: grp_disc={grp_disc}, grp_inv_denied={grp_inv_denied}, promotes_deep={promotes_deep}, calls={}",
+                "Check 4 failed: group_tier={group_owner_tier:?}, dm_tier={dm_owner_tier:?}, grp_disc={grp_disc}, grp_inv_denied={grp_inv_denied}, promotes_deep={promotes_deep}, calls={}",
                 call_counter.load(Ordering::SeqCst)
             ));
         }
@@ -802,21 +833,79 @@ pub async fn run_mcp_eval() -> Result<McpEvalSummary, Box<dyn std::error::Error 
                 content_text: "ok".into(),
             })
         }));
-        let gw = Arc::new(
+        // Deterministic semantic fixture EmbeddingSeam comparing SQLite FTS5 BM25 vs Hybrid i8 RRF
+        struct FixtureMcpEmbedding {
+            meta: EmbeddingConfigMeta,
+        }
+        #[async_trait]
+        impl EmbeddingSeam for FixtureMcpEmbedding {
+            fn provider_id(&self) -> &str {
+                "fixture-mcp-emb"
+            }
+            fn meta(&self) -> &EmbeddingConfigMeta {
+                &self.meta
+            }
+            async fn embed(
+                &self,
+                texts: &[String],
+                _purpose: EmbeddingPurpose,
+                _timeout: Duration,
+                _cancel: CancellationToken,
+            ) -> Result<EmbeddingOutput, String> {
+                let vectors = texts
+                    .iter()
+                    .map(|t| {
+                        let low = t.to_ascii_lowercase();
+                        let mut v = vec![0.0f32; 64];
+                        if low.contains("docker_logs")
+                            || low.contains("container")
+                            || low.contains("k8s")
+                            || low.contains("pod")
+                            || low.contains("crash")
+                        {
+                            v[0] = 1.0;
+                        } else if low.contains("flight_tracker")
+                            || low.contains("departure")
+                            || low.contains("airplane")
+                            || low.contains("boarding")
+                        {
+                            v[1] = 1.0;
+                        } else if low.contains("jira_lookup") || low.contains("ticket") {
+                            v[2] = 1.0;
+                        } else if low.contains("stock_quote") || low.contains("ticker") {
+                            v[3] = 1.0;
+                        } else if low.contains("calendar_agenda") || low.contains("meetings") {
+                            v[4] = 1.0;
+                        } else {
+                            v[5] = 1.0;
+                        }
+                        v
+                    })
+                    .collect();
+                Ok(EmbeddingOutput {
+                    vectors,
+                    model_fingerprint: self.meta.model_fingerprint.clone(),
+                    min_cosine: self.meta.min_cosine,
+                    provider_used: self.provider_id().to_string(),
+                })
+            }
+        }
+
+        let gw_fts = Arc::new(
             McpGateway::from_config(
                 McpServersFile::default(),
                 Arc::clone(&store),
                 fw.clone(),
                 None,
             )
-            .with_mock_server("mega", cfg, mock),
+            .with_mock_server("mega", cfg.clone(), Arc::clone(&mock) as _),
         );
-        let _ = gw.sync_servers(true).await;
+        let _ = gw_fts.sync_servers(true).await;
 
         let mut hits = 0usize;
         let mut xml_ok = true;
         for (expected_tool, _, query) in targets {
-            let xml = gw
+            let xml = gw_fts
                 .discover_tools(
                     query,
                     &group_scope,
@@ -835,13 +924,310 @@ pub async fn run_mcp_eval() -> Result<McpEvalSummary, Box<dyn std::error::Error 
                 hits += 1;
             }
         }
+        // Paraphrase query with ZERO lexical overlap: FTS5 alone misses, Hybrid i8 RRF hits!
+        let fts_paraphrase = gw_fts
+            .discover_tools(
+                "k8s pod crash output",
+                &group_scope,
+                TrustTier::Member,
+                TaskComplexity::DeepPlan,
+                5,
+                CancellationToken::new(),
+            )
+            .await?;
+        let gw_hybrid = Arc::new(
+            McpGateway::from_config(
+                McpServersFile::default(),
+                Arc::clone(&store),
+                fw.clone(),
+                Some(Arc::new(FixtureMcpEmbedding {
+                    meta: EmbeddingConfigMeta {
+                        model_fingerprint: "fixture-mcp-emb:v1:64".to_string(),
+                        min_cosine: 0.30,
+                        max_dims: 64,
+                        document_prefix: None,
+                        query_prefix: None,
+                    },
+                })),
+            )
+            .with_mock_server("mega", cfg, mock),
+        );
+        let _ = gw_hybrid.sync_servers(true).await;
+        let _ = gw_hybrid.backfill_tool_embeddings().await?;
+        let embedded_count = store
+            .load_mcp_tool_embeddings("fixture-mcp-emb:v1:64")?
+            .len();
+        let hybrid_paraphrase = gw_hybrid
+            .discover_tools(
+                "k8s pod crash output",
+                &group_scope,
+                TrustTier::Member,
+                TaskComplexity::DeepPlan,
+                5,
+                CancellationToken::new(),
+            )
+            .await?;
+        let hybrid_lift_ok = embedded_count >= 120
+            && !fts_paraphrase.contains("mcp__mega__docker_logs")
+            && hybrid_paraphrase.contains("mcp__mega__docker_logs")
+            && hybrid_paraphrase.chars().count() <= crate::skills::mcp::MAX_DISCOVER_XML_CHARS + 64;
+
         discover_recall_at_5 = hits as f64 / targets.len() as f64;
-        if hits == targets.len() && xml_ok {
+        if hits == targets.len() && xml_ok && hybrid_lift_ok {
             passed += 1;
         } else {
             failures.push(format!(
-                "Check 6 failed: hits={hits}/{}, xml_ok={xml_ok}",
+                "Check 6 failed: hits={hits}/{}, xml_ok={xml_ok}, hybrid_lift_ok={hybrid_lift_ok} (embedded={embedded_count})",
                 targets.len()
+            ));
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Check 7: Malformed JSON Tool-Loop Recovery, Image Magic-Byte Check, SSE & Ping
+    // -------------------------------------------------------------------------
+    {
+        // 7a. OpenAiCompatibleLlm::run_tool_loop malformed JSON returns `<tool_error>` with 0 executor calls!
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let srv = tokio::spawn(async move {
+            for step in 0..2 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 8192];
+                let _ = sock.read(&mut buf).await;
+                let body = if step == 0 {
+                    serde_json::json!({
+                        "choices": [{
+                            "message": {
+                                "role": "assistant",
+                                "content": null,
+                                "tool_calls": [{
+                                    "id": "call_bad_json",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "dummy_tool",
+                                        "arguments": "{not valid json"
+                                    }
+                                }]
+                            }
+                        }],
+                        "usage": { "prompt_tokens": 50, "completion_tokens": 10 }
+                    })
+                    .to_string()
+                } else {
+                    serde_json::json!({
+                        "choices": [{
+                            "message": {
+                                "role": "assistant",
+                                "content": "recovered after malformed JSON"
+                            }
+                        }],
+                        "usage": { "prompt_tokens": 60, "completion_tokens": 8 }
+                    })
+                    .to_string()
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+        struct CountingDummyExec(Arc<AtomicUsize>);
+        #[async_trait]
+        impl ToolExecutor for CountingDummyExec {
+            fn definitions(&self, _: TrustTier) -> Vec<ToolSpec> {
+                vec![ToolSpec {
+                    name: "dummy_tool".into(),
+                    description: "dummy".into(),
+                    parameters_schema: serde_json::json!({"type":"object","properties":{}}),
+                }]
+            }
+            async fn execute(
+                &self,
+                _: &str,
+                _: serde_json::Value,
+                _: &ToolCallContext,
+                _: CancellationToken,
+            ) -> Result<String, String> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Ok("executed".into())
+            }
+        }
+        let exec_calls = Arc::new(AtomicUsize::new(0));
+        let llm = OpenAiCompatibleLlm::single(LlmTierConfig {
+            endpoint: format!("http://{addr}/v1/chat/completions"),
+            api_key: "test".into(),
+            model: "mock-model".into(),
+            temperature: 0.0,
+            extra_headers: Vec::new(),
+            extra_body: None,
+            timeout: Some(Duration::from_secs(5)),
+        });
+        let loop_out = llm
+            .run_tool_loop(ToolLoopInput {
+                system_prompt: "sys".into(),
+                goal: "run dummy".into(),
+                tier: LlmTier::Strong,
+                max_tokens: 128,
+                max_steps: 2,
+                active_scope: group_scope.clone(),
+                channel_id: "1001".into(),
+                trigger_event_id: "ev-json".into(),
+                source_event_ids: vec!["ev-json".into()],
+                requester_id: "u1".into(),
+                effective_tier: TrustTier::Member,
+                search_depth: SearchDepth::Basic,
+                media: Vec::new(),
+                executor: Arc::new(CountingDummyExec(Arc::clone(&exec_calls))),
+                cancel: CancellationToken::new(),
+            })
+            .await?;
+        srv.await?;
+        let malformed_json_ok = exec_calls.load(Ordering::SeqCst) == 0
+            && loop_out.text.contains("recovered after malformed JSON");
+
+        // 7b. MCP `"image"` block magic-byte validation & size cap
+        let valid_png_b64 = encode_base64(&[
+            0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 13, b'I', b'H', b'D', b'R',
+        ]);
+        let img_valid = parse_mcp_call_result(serde_json::json!({
+            "content": [{ "type": "image", "data": valid_png_b64, "mimeType": "image/png" }]
+        }))
+        .is_ok_and(|r| r.content_text.contains("image/png"));
+        let img_spoofed = parse_mcp_call_result(serde_json::json!({
+            "content": [{ "type": "image", "data": encode_base64(b"<html>not a png</html>"), "mimeType": "image/png" }]
+        }))
+        .is_ok_and(|r| r.content_text.contains("failed magic-byte image validation"));
+        let img_oversized = parse_mcp_call_result(serde_json::json!({
+            "content": [{ "type": "image", "data": "A".repeat(6_000_000), "mimeType": "image/png" }]
+        }))
+        .is_ok_and(|r| r.content_text.contains("exceeds 4 MiB"));
+
+        // 7c. SSE `method.is_none()` filtering ignores server-to-client request sharing same `id`
+        let sse_body = b"data: {\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"sampling/createMessage\",\"params\":{}}\n\n\
+                         data: {\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"tools\":[\"ok\"]}}\n\n";
+        let tools_changed_flag = std::sync::atomic::AtomicBool::new(false);
+        let sse_ok = parse_sse_jsonrpc_response(sse_body, 7, &tools_changed_flag)
+            .is_ok_and(|v| v["tools"][0].as_str() == Some("ok"));
+
+        // 7d. `server_statuses(true)` probes `ping` health cleanly
+        let ping_mock = Arc::new(MockMcpTransport::new(Vec::new(), |_, _| {
+            Ok(McpCallResult {
+                is_error: false,
+                content_text: "ok".into(),
+            })
+        }));
+        let ping_gw = McpGateway::from_config(
+            McpServersFile::default(),
+            Arc::clone(&store),
+            fw.clone(),
+            None,
+        )
+        .with_mock_server("health-srv", base_server_cfg(), ping_mock);
+        let statuses = ping_gw.server_statuses(true).await;
+        let ping_ok = statuses.iter().any(|s| {
+            s.server_id == "health-srv" && s.health.contains("ping ok") && !s.breaker_open
+        });
+
+        // 7e. `mcp_tools_fts`: quoted query sanitization, SQL pre-filtering against unauthorized
+        // starvation, and upgraded-DB backfill for pre-existing `APPROVED` pins.
+        let (fts_quote_ok, fts_starve_ok, fts_backfill_ok) = {
+            let unauth_entries: Vec<(String, String)> = (0..40)
+                .map(|i| {
+                    (
+                        format!("mcp__unauth__rust_doc_{i}"),
+                        format!(
+                            "unauth rust_doc_{i} Search rust documentation and crate docs rust docs"
+                        ),
+                    )
+                })
+                .collect();
+            let _ = store.sync_mcp_server_fts("unauth", &unauth_entries);
+            let _ = store.sync_mcp_server_fts(
+                "auth",
+                &[(
+                    "mcp__auth__rust_doc_real".to_string(),
+                    "auth rust_doc_real Search rust docs for authorized callers alias_target"
+                        .to_string(),
+                )],
+            );
+            let allowed = vec!["mcp__auth__rust_doc_real".to_string()];
+            // Includes bare `"` tokens exactly as jieba.cut_for_search emits on `search "rust" docs`
+            let quoted_terms: Vec<String> = ["search", "\"", "rust", "\"", "docs"]
+                .into_iter()
+                .map(str::to_string)
+                .collect();
+            let quoted_hits = store
+                .search_mcp_tools_fts(&allowed, &quoted_terms, 5)
+                .unwrap_or_default();
+            let fts_quote_ok = quoted_hits
+                .iter()
+                .any(|(cid, _)| cid == "mcp__auth__rust_doc_real");
+            let starve_terms: Vec<String> = ["rust", "documentation"]
+                .into_iter()
+                .map(str::to_string)
+                .collect();
+            let starve_hits = store
+                .search_mcp_tools_fts(&allowed, &starve_terms, 3)
+                .unwrap_or_default();
+            let fts_starve_ok = starve_hits
+                .iter()
+                .any(|(cid, _)| cid == "mcp__auth__rust_doc_real");
+
+            // Simulate upgraded V2 SQLite DB with an existing APPROVED pin and empty `mcp_tools_fts`
+            let bf_dir = TempEvalDir::new("jm-mcp-fts-backfill")?;
+            let bf_db = bf_dir.0.join("memory.db");
+            let bf_wiki = bf_dir.0.join("wiki");
+            {
+                let s1 = ScopedMemoryStore::open(&bf_db, &bf_wiki, fw.clone())?;
+                s1.upsert_mcp_tool_pin(&crate::memory::v2_store::McpToolPinRecord {
+                    server_id: "legacy".into(),
+                    tool_name: "search_code".into(),
+                    canonical_id: "mcp__legacy__search_code".into(),
+                    schema_sha256: "sha-legacy".into(),
+                    status: McpPinStatus::Approved,
+                    quarantine_reason: None,
+                    description: "Search legacy repository source files".into(),
+                    input_schema_json: "{}".into(),
+                    destructive_hint: false,
+                    first_seen_at: 1_700_000_000_000,
+                    approved_at: Some(1_700_000_000_000),
+                    last_seen_at: 1_700_000_000_000,
+                })?;
+                // Wipe `mcp_tools_fts` for `legacy` to emulate a pre-FTS5 upgraded database
+                s1.sync_mcp_server_fts("legacy", &[])?;
+            }
+            let s2 = ScopedMemoryStore::open(&bf_db, &bf_wiki, fw.clone())?;
+            let bf_allowed = vec!["mcp__legacy__search_code".to_string()];
+            let bf_terms: Vec<String> = ["legacy", "repository"]
+                .into_iter()
+                .map(str::to_string)
+                .collect();
+            let bf_hits = s2
+                .search_mcp_tools_fts(&bf_allowed, &bf_terms, 5)
+                .unwrap_or_default();
+            let fts_backfill_ok = bf_hits
+                .iter()
+                .any(|(cid, _)| cid == "mcp__legacy__search_code");
+            (fts_quote_ok, fts_starve_ok, fts_backfill_ok)
+        };
+
+        if malformed_json_ok
+            && img_valid
+            && img_spoofed
+            && img_oversized
+            && sse_ok
+            && ping_ok
+            && fts_quote_ok
+            && fts_starve_ok
+            && fts_backfill_ok
+        {
+            passed += 1;
+        } else {
+            failures.push(format!(
+                "Check 7 failed: malformed_json={malformed_json_ok}, img=({img_valid},{img_spoofed},{img_oversized}), sse={sse_ok}, ping={ping_ok}, fts=({fts_quote_ok},{fts_starve_ok},{fts_backfill_ok})"
             ));
         }
     }
@@ -940,27 +1326,65 @@ mod tests {
                 ..Default::default()
             },
         );
+        cfg.tools.insert(
+            "alerts".into(),
+            McpToolPolicy {
+                exposure: Some(McpExposure::Catalog),
+                mutability: Some(McpMutability::ReadOnly),
+                ..Default::default()
+            },
+        );
         let mut servers = HashMap::new();
         servers.insert("meteo".to_string(), cfg.clone());
-        let file = McpServersFile { servers };
+        let file = McpServersFile {
+            discover_min_cosine: None,
+            servers,
+        };
 
-        let cli_gw = McpGateway::from_config(file.clone(), Arc::clone(&store), fw.clone(), None);
+        // Separate SQLite connection simulates a real `just-martin mcp sync/approve` CLI process!
+        let cli_store = Arc::new(
+            ScopedMemoryStore::open(
+                dir.path().join("od.db"),
+                dir.path().join("wiki"),
+                fw.clone(),
+            )
+            .unwrap(),
+        );
+        let cli_gw = McpGateway::from_config(file.clone(), cli_store, fw.clone(), None);
         let sync_sum = cli_gw.ingest_tools_list(
             "meteo",
             &cfg,
-            vec![McpRawTool {
-                name: "forecast".into(),
-                description: Some("Get weather forecast".into()),
-                input_schema: serde_json::json!({
-                    "type": "object",
-                    "properties": { "city": { "type": "string" } },
-                    "required": ["city"]
-                }),
-                annotations: None,
-            }],
+            vec![
+                McpRawTool {
+                    name: "forecast".into(),
+                    description: Some("Get weather forecast".into()),
+                    input_schema: serde_json::json!({
+                        "type": "object",
+                        "properties": { "city": { "type": "string" } },
+                        "required": ["city"]
+                    }),
+                    annotations: None,
+                },
+                McpRawTool {
+                    name: "alerts".into(),
+                    description: Some("Get active severe weather alerts".into()),
+                    input_schema: serde_json::json!({
+                        "type": "object",
+                        "properties": { "region": { "type": "string" } },
+                        "required": ["region"]
+                    }),
+                    annotations: None,
+                },
+            ],
         );
-        assert_eq!(sync_sum.pending, 1);
-        assert_eq!(cli_gw.approve_pins("meteo", None, false).unwrap(), 1);
+        assert_eq!(sync_sum.pending, 2);
+        // Approve ONLY hot tool first: `has_catalog_tools_for` must stay false (saves prompt tokens!)
+        assert_eq!(
+            cli_gw
+                .approve_pins("meteo", Some("forecast"), false)
+                .unwrap(),
+            1
+        );
 
         // 2. Boot a brand-new live `McpGateway::from_config` (NO `with_mock_server` override!)
         //    and run `sync_servers(false)` -> must hydrate `on_demand` server directly from SQLite!
@@ -973,6 +1397,15 @@ mod tests {
         assert_eq!(
             live_gw.authorized_domain_labels(&group, TrustTier::Member),
             vec!["weather".to_string()]
+        );
+        assert!(
+            !live_gw.has_catalog_tools_for(&group, TrustTier::Member, TaskComplexity::DeepPlan),
+            "when all authorized tools are already hot (<= 6), mcp_discover/invoke must be omitted"
+        );
+        // Now approve catalog tool `alerts`: `has_catalog_tools_for` flips true via data_version refresh!
+        assert_eq!(
+            cli_gw.approve_pins("meteo", Some("alerts"), false).unwrap(),
+            1
         );
         assert!(live_gw.has_catalog_tools_for(&group, TrustTier::Member, TaskComplexity::DeepPlan));
     }
@@ -1067,7 +1500,10 @@ mod tests {
         let mut servers = HashMap::new();
         servers.insert("srv".to_string(), cfg.clone());
         let gw = Arc::new(McpGateway::from_config(
-            McpServersFile { servers },
+            McpServersFile {
+                discover_min_cosine: None,
+                servers,
+            },
             Arc::clone(&store),
             fw.clone(),
             None,

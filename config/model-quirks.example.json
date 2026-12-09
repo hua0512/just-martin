@@ -31,7 +31,15 @@
     "loopGuardExemptTrusted": true,
     "slowBudgetWindowSecs": 600,
     "slowBudgetMaxPerScope": 4,
-    "slowBudgetMaxPerActor": 2
+    "slowBudgetMaxPerActor": 2,
+    "mentionBareAliases": false,
+    "timeGapDividerSecs": 1800,
+    "dynamicQuoteReply": true,
+    "mediaCaptionEnabled": true,
+    "mediaCaptionAmbient": false,
+    "mediaCaptionMaxChars": 60,
+    "zone3StepCap": 60,
+    "zone3Format": "compact"
   },
   "gateways": {
     "custom-gateway": {

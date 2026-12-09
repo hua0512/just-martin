@@ -1,0 +1,22 @@
+[package]
+name = "martin-agent"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Universal reactive agent loop, context pipeline, event bus, mid-run steering, and reversible plugin host"
+
+[dependencies]
+martin-ai.workspace = true
+martin-kernel.workspace = true
+async-trait.workspace = true
+futures-util.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+
+[lints]
+workspace = true

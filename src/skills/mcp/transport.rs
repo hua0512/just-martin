@@ -26,7 +26,7 @@ use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::{Mutex, oneshot};
 use tokio_util::sync::CancellationToken;
 
-const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
+const MCP_PROTOCOL_VERSION: &str = "2025-11-25";
 const MAX_STDIO_LINE_BYTES: usize = 1024 * 1024; // 1 MiB
 const MAX_HTTP_BODY_BYTES: usize = 512 * 1024; // 512 KiB
 const MAX_SSE_LINE_BYTES: usize = 64 * 1024; // 64 KiB
@@ -75,6 +75,21 @@ pub trait McpTransport: Send + Sync {
         timeout: Duration,
         cancel: CancellationToken,
     ) -> Result<McpCallResult, String>;
+    async fn ping(&self, _timeout: Duration) -> Result<(), String> {
+        if self.is_alive() {
+            Ok(())
+        } else {
+            Err("MCP transport not alive".to_string())
+        }
+    }
+    async fn read_resource(
+        &self,
+        _uri: &str,
+        _timeout: Duration,
+        _cancel: CancellationToken,
+    ) -> Result<String, String> {
+        Err("resources/read not supported by transport".to_string())
+    }
     fn is_alive(&self) -> bool;
     fn take_tools_list_changed(&self) -> bool {
         false
@@ -82,7 +97,24 @@ pub trait McpTransport: Send + Sync {
     async fn close(&self);
 }
 
-fn parse_mcp_call_result(val: Value) -> Result<McpCallResult, String> {
+fn parse_mcp_resource_result(val: Value) -> Result<String, String> {
+    let mut parts = Vec::new();
+    if let Some(arr) = val.get("contents").and_then(Value::as_array) {
+        for item in arr {
+            if let Some(t) = item.get("text").and_then(Value::as_str)
+                && !t.trim().is_empty()
+            {
+                parts.push(t.to_string());
+            } else if let Some(b64) = item.get("blob").and_then(Value::as_str) {
+                let approx = b64.len() * 3 / 4;
+                parts.push(format!("[mcp_resource_blob bytes~{approx} omitted]"));
+            }
+        }
+    }
+    Ok(parts.join("\n"))
+}
+
+pub(crate) fn parse_mcp_call_result(val: Value) -> Result<McpCallResult, String> {
     let is_error = val.get("isError").and_then(Value::as_bool).unwrap_or(false);
     let mut parts = Vec::new();
     if let Some(arr) = val.get("content").and_then(Value::as_array) {
@@ -97,19 +129,23 @@ fn parse_mcp_call_result(val: Value) -> Result<McpCallResult, String> {
                     }
                 }
                 "image" => {
-                    let mime = item
-                        .get("mimeType")
-                        .and_then(Value::as_str)
-                        .unwrap_or("image/unknown");
-                    let b64_len = item
-                        .get("data")
-                        .and_then(Value::as_str)
-                        .map(str::len)
-                        .unwrap_or(0);
-                    if b64_len <= 6 * 1024 * 1024 {
-                        parts.push(format!("[mcp_image mime={mime} bytes~{}]", b64_len * 3 / 4));
-                    } else {
+                    let raw_b64 = item.get("data").and_then(Value::as_str).unwrap_or("");
+                    let max_b64_len = (crate::skills::web_read::MAX_IMAGE_BYTES * 4 / 3) + 64;
+                    if raw_b64.is_empty() || raw_b64.len() > max_b64_len {
                         parts.push("[mcp_image_omitted: exceeds 4 MiB cap]".to_string());
+                    } else if let Some(bytes) = crate::skills::web_read::decode_base64(raw_b64)
+                        && bytes.len() <= crate::skills::web_read::MAX_IMAGE_BYTES
+                        && let Some(sniffed_mime) =
+                            crate::skills::web_read::sniff_image_mime(&bytes)
+                    {
+                        parts.push(format!(
+                            "[mcp_image mime={sniffed_mime} bytes={}]",
+                            bytes.len()
+                        ));
+                    } else {
+                        parts.push(
+                            "[mcp_image_omitted: failed magic-byte image validation]".to_string(),
+                        );
                     }
                 }
                 "resource" => {
@@ -159,7 +195,7 @@ type PendingRpcMap = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, String
 
 pub struct StdioTransport {
     server_id: String,
-    stdin: Mutex<Option<ChildStdin>>,
+    stdin: Arc<Mutex<Option<ChildStdin>>>,
     child: Mutex<Option<Child>>,
     pending: PendingRpcMap,
     next_id: AtomicU64,
@@ -254,6 +290,7 @@ impl StdioTransport {
         let stderr = child.stderr.take();
 
         let pending: PendingRpcMap = Arc::new(Mutex::new(HashMap::new()));
+        let stdin_shared = Arc::new(Mutex::new(Some(stdin)));
         let alive = Arc::new(AtomicBool::new(true));
         let tools_changed = Arc::new(AtomicBool::new(false));
 
@@ -276,6 +313,7 @@ impl StdioTransport {
 
         // Multiplexed `stdout` NDJSON reader with strict 1 MiB line cap
         let pending_r = Arc::clone(&pending);
+        let stdin_r = Arc::clone(&stdin_shared);
         let alive_r = Arc::clone(&alive);
         let changed_r = Arc::clone(&tools_changed);
         let sid_r = server_id.to_string();
@@ -304,16 +342,39 @@ impl StdioTransport {
                             }
                             continue;
                         }
-                        // Reject server-to-client requests (`sampling/createMessage`, `roots/list`, etc.)
+                        // Reject unsolicited server-to-client requests (`sampling/createMessage`,
+                        // `roots/list`, etc.) with standard JSON-RPC -32601 so compliant servers never hang!
                         if msg.get("method").is_some() {
+                            let method = msg
+                                .get("method")
+                                .and_then(serde_json::Value::as_str)
+                                .unwrap_or("");
                             tracing::warn!(
                                 server = %sid_r,
-                                method = msg
-                                    .get("method")
-                                    .and_then(serde_json::Value::as_str)
-                                    .unwrap_or(""),
-                                "ignoring unsolicited server-to-client MCP request"
+                                method,
+                                "rejecting unsolicited server-to-client MCP request with -32601"
                             );
+                            if let Some(req_id) = msg.get("id").cloned() {
+                                let err_frame = serde_json::json!({
+                                    "jsonrpc": "2.0",
+                                    "id": req_id,
+                                    "error": {
+                                        "code": -32601,
+                                        "message": format!("Method not found: server-initiated `{method}` is unsupported")
+                                    }
+                                });
+                                let stdin_w = Arc::clone(&stdin_r);
+                                tokio::spawn(async move {
+                                    if let Ok(mut line) = serde_json::to_string(&err_frame) {
+                                        line.push('\n');
+                                        let mut guard = stdin_w.lock().await;
+                                        if let Some(ref mut s) = *guard {
+                                            let _ = s.write_all(line.as_bytes()).await;
+                                            let _ = s.flush().await;
+                                        }
+                                    }
+                                });
+                            }
                             continue;
                         }
                         if let Some(id) = msg.get("id").and_then(Value::as_u64) {
@@ -349,7 +410,7 @@ impl StdioTransport {
 
         Ok(Self {
             server_id: server_id.to_string(),
-            stdin: Mutex::new(Some(stdin)),
+            stdin: stdin_shared,
             child: Mutex::new(Some(child)),
             pending,
             next_id: AtomicU64::new(1),
@@ -530,6 +591,35 @@ impl McpTransport for StdioTransport {
             )
             .await?;
         parse_mcp_call_result(val)
+    }
+
+    async fn ping(&self, timeout: Duration) -> Result<(), String> {
+        let _ = self
+            .send_rpc(
+                "ping",
+                serde_json::json!({}),
+                timeout,
+                CancellationToken::new(),
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn read_resource(
+        &self,
+        uri: &str,
+        timeout: Duration,
+        cancel: CancellationToken,
+    ) -> Result<String, String> {
+        let val = self
+            .send_rpc(
+                "resources/read",
+                serde_json::json!({ "uri": uri }),
+                timeout,
+                cancel,
+            )
+            .await?;
+        parse_mcp_resource_result(val)
     }
 
     fn is_alive(&self) -> bool {
@@ -776,7 +866,11 @@ fn note_tools_changed_if_notification(msg: &Value, tools_changed: &AtomicBool) {
     }
 }
 
-fn extract_jsonrpc_result(
+fn is_matching_rpc_response(msg: &Value, want_id: u64) -> bool {
+    msg.get("method").is_none() && msg.get("id").and_then(Value::as_u64) == Some(want_id)
+}
+
+pub(crate) fn extract_jsonrpc_result(
     msg: Value,
     want_id: u64,
     tools_changed: &AtomicBool,
@@ -785,7 +879,7 @@ fn extract_jsonrpc_result(
         let mut matched: Option<Value> = None;
         for item in arr {
             note_tools_changed_if_notification(item, tools_changed);
-            if matched.is_none() && item.get("id").and_then(Value::as_u64) == Some(want_id) {
+            if matched.is_none() && is_matching_rpc_response(item, want_id) {
                 matched = Some(item.clone());
             }
         }
@@ -795,6 +889,9 @@ fn extract_jsonrpc_result(
         return Err(format!("MCP batch response missing id {want_id}"));
     }
     note_tools_changed_if_notification(&msg, tools_changed);
+    if msg.get("method").is_some() {
+        return Err("MCP server returned unsolicited request instead of RPC response".to_string());
+    }
     if let Some(err) = msg.get("error") {
         let emsg = err
             .get("message")
@@ -805,7 +902,7 @@ fn extract_jsonrpc_result(
     Ok(msg.get("result").cloned().unwrap_or(Value::Null))
 }
 
-fn parse_sse_jsonrpc_response(
+pub(crate) fn parse_sse_jsonrpc_response(
     raw: &[u8],
     want_id: u64,
     tools_changed: &AtomicBool,
@@ -822,7 +919,7 @@ fn parse_sse_jsonrpc_response(
             if !data_buf.is_empty() {
                 if let Ok(msg) = serde_json::from_str::<Value>(&data_buf) {
                     note_tools_changed_if_notification(&msg, tools_changed);
-                    if matched.is_none() && msg.get("id").and_then(Value::as_u64) == Some(want_id) {
+                    if matched.is_none() && is_matching_rpc_response(&msg, want_id) {
                         matched = Some(extract_jsonrpc_result(msg, want_id, tools_changed));
                     }
                 }
@@ -841,7 +938,7 @@ fn parse_sse_jsonrpc_response(
         && let Ok(msg) = serde_json::from_str::<Value>(&data_buf)
     {
         note_tools_changed_if_notification(&msg, tools_changed);
-        if matched.is_none() && msg.get("id").and_then(Value::as_u64) == Some(want_id) {
+        if matched.is_none() && is_matching_rpc_response(&msg, want_id) {
             matched = Some(extract_jsonrpc_result(msg, want_id, tools_changed));
         }
     }
@@ -930,6 +1027,47 @@ impl McpTransport for StreamableHttpTransport {
             )
             .await?;
         parse_mcp_call_result(val)
+    }
+
+    async fn ping(&self, timeout: Duration) -> Result<(), String> {
+        let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        let _ = self
+            .post_jsonrpc(
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "method": "ping",
+                    "params": {}
+                }),
+                Some(id),
+                timeout,
+                CancellationToken::new(),
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn read_resource(
+        &self,
+        uri: &str,
+        timeout: Duration,
+        cancel: CancellationToken,
+    ) -> Result<String, String> {
+        let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        let val = self
+            .post_jsonrpc(
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "method": "resources/read",
+                    "params": { "uri": uri }
+                }),
+                Some(id),
+                timeout,
+                cancel,
+            )
+            .await?;
+        parse_mcp_resource_result(val)
     }
 
     fn is_alive(&self) -> bool {

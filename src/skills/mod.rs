@@ -6,12 +6,14 @@ pub mod search;
 pub mod web_read;
 
 use crate::core::seams::{
-    EmbeddingPurpose, EmbeddingSeam, SearchDepth, SearchInput, SearchSeam, ToolCallContext,
-    ToolExecutor, ToolSpec,
+    EmbeddingPurpose, EmbeddingSeam, SearchDepth, SearchInput, SearchSeam, SearchTimeRange,
+    SearchTopic, ToolCallContext, ToolExecutor, ToolSpec,
 };
-use crate::core::types::{ActiveScope, TaskComplexity, TrustTier};
+use crate::core::types::{ActiveScope, MemoryScope, TaskComplexity, TrustTier, WikiFilename};
 use crate::harness::firewall::{ScopeFirewall, escape_xml_text};
-use crate::memory::store::{DenseQueryVector, RecallFilter, RecallQuery, ScopedMemoryStore};
+use crate::memory::store::{
+    CasExpectation, DenseQueryVector, RecallFilter, RecallQuery, ScopedMemoryStore,
+};
 use crate::skills::mcp::McpGateway;
 use crate::skills::search::TavilySearchProvider;
 use crate::skills::web_read::fetch_public_url_sandboxed;
@@ -54,7 +56,127 @@ pub fn builtin_skills() -> Vec<SkillDescriptor> {
             id: "schedule_reminder",
             summary: "Persist a timed reminder in SQLite worker_tasks(run_at) for current scope",
         },
+        SkillDescriptor {
+            id: "update_self_status",
+            summary: "OWNER-DM-only update to Martin's public cross-scope self/INDEX.md status card",
+        },
     ]
+}
+
+/// Applies an explicit OWNER public-status update to `self/INDEX.md` using optimistic CAS
+/// and strict `<!-- pin -->` preservation (RFC-0001 §3.2). Shared by the `update_self_status`
+/// DM-only tool and the `just-martin self-status` CLI.
+pub fn apply_owner_self_status_update(
+    memory: &ScopedMemoryStore,
+    mode: &str,
+    raw_content: &str,
+) -> Result<String, String> {
+    let cleaned: String = raw_content
+        .chars()
+        .filter(|&c| !c.is_control() || c == '\n' || c == '\t')
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        return Err("content must be non-empty".to_string());
+    }
+    if trimmed.chars().count() > 2_000 {
+        return Err("content exceeds 2000 character limit".to_string());
+    }
+
+    let (current_body, current_sha) = memory
+        .read_disk_wiki_with_sha(&MemoryScope::SelfPublic, WikiFilename::Index)
+        .map_err(|e| e.to_string())?;
+
+    let next_body = match mode.trim().to_ascii_lowercase().as_str() {
+        "replace" => {
+            // Preserve every human-authored `<!-- pin -->...<!-- /pin -->` block verbatim so an LLM
+            // tool call cannot accidentally drop operator-pinned core facts in `self/INDEX.md`.
+            let mut rest = current_body.as_str();
+            while let Some(start) = rest.find("<!-- pin -->") {
+                let after = &rest[start..];
+                if let Some(end_rel) = after.find("<!-- /pin -->") {
+                    let block = &after[..end_rel + "<!-- /pin -->".len()];
+                    if !trimmed.contains(block) {
+                        return Err(
+                            "replace denied: existing <!-- pin -->...<!-- /pin --> block must be preserved verbatim"
+                                .to_string(),
+                        );
+                    }
+                    rest = &after[end_rel + "<!-- /pin -->".len()..];
+                } else {
+                    break;
+                }
+            }
+            trimmed.to_string()
+        }
+        "append" | "" => {
+            let line = trimmed
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .collect::<Vec<_>>()
+                .join(" ");
+            let bullet = if line.starts_with("- ") {
+                line
+            } else {
+                format!("- {line}")
+            };
+            let mut lines: Vec<String> = if current_body.trim().is_empty() {
+                vec!["# Self Public Status".to_string()]
+            } else {
+                current_body.lines().map(str::to_string).collect()
+            };
+            lines.push(bullet);
+            // Keep total size safely under `INDEX.md` 2,400-char System 0 budget by trimming
+            // the oldest non-pinned, non-heading lines first (never trimming inside pin blocks!).
+            while lines.join("\n").chars().count() > 2_350 {
+                let mut inside_pin = false;
+                let mut drop_pos = None;
+                for (idx, l) in lines.iter().enumerate() {
+                    let lt = l.trim();
+                    if lt.contains("<!-- pin -->") {
+                        inside_pin = true;
+                    }
+                    if !inside_pin
+                        && !lt.is_empty()
+                        && !lt.starts_with('#')
+                        && lt.starts_with('-')
+                        && idx + 1 < lines.len()
+                    {
+                        drop_pos = Some(idx);
+                        break;
+                    }
+                    if lt.contains("<!-- /pin -->") {
+                        inside_pin = false;
+                    }
+                }
+                if let Some(pos) = drop_pos {
+                    lines.remove(pos);
+                } else {
+                    break;
+                }
+            }
+            lines.join("\n")
+        }
+        other => {
+            return Err(format!(
+                "invalid mode `{other}` (expected \"append\" or \"replace\")"
+            ));
+        }
+    };
+
+    memory
+        .atomic_write_wiki_with_cas(
+            &MemoryScope::SelfPublic,
+            TrustTier::Owner,
+            &MemoryScope::SelfPublic,
+            WikiFilename::Index,
+            CasExpectation::from_read_sha(current_sha.as_deref()),
+            &next_body,
+            true,
+        )
+        .map_err(|e| e.to_string())?;
+    Ok(next_body)
 }
 
 /// Checks whether a user goal explicitly asks to schedule a timed reminder.
@@ -214,6 +336,8 @@ impl SandboxedToolExecutor {
         &self,
         query: &str,
         depth: SearchDepth,
+        topic: SearchTopic,
+        time_range: Option<SearchTimeRange>,
         cancel: CancellationToken,
     ) -> Result<String, String> {
         let Some(search) = self.search.as_ref() else {
@@ -227,6 +351,8 @@ impl SandboxedToolExecutor {
                 query: query.to_string(),
                 max_results: 5,
                 depth,
+                topic,
+                time_range,
                 cancel,
             })
             .await?;
@@ -249,8 +375,15 @@ impl SandboxedToolExecutor {
             let (title, _) = truncate_plain_chars(&item.title, 120);
             let (url, _) = truncate_plain_chars(&item.url, 300);
             let (snippet, _) = truncate_plain_chars(&item.snippet, 360);
+            let pub_attr = item
+                .published_date
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|d| format!(" published=\"{}\"", escape_xml_text(d)))
+                .unwrap_or_default();
             lines.push(format!(
-                "<result url=\"{}\" title=\"{}\">{}</result>",
+                "<result url=\"{}\" title=\"{}\"{pub_attr}>{}</result>",
                 escape_xml_text(&url),
                 escape_xml_text(&title),
                 escape_xml_text(&snippet)
@@ -318,12 +451,22 @@ impl SandboxedToolExecutor {
             specs.push(ToolSpec {
                 name: "web_search".to_string(),
                 description:
-                    "Search the public web for up-to-date facts, docs, or version numbers."
+                    "Search the public web for up-to-date facts, recent news, docs, or version numbers. For recent/breaking news, set topic=\"news\" and time_range (\"day\"/\"week\"/\"month\")."
                         .to_string(),
                 parameters_schema: serde_json::json!({
                     "type": "object",
                     "properties": {
-                        "query": { "type": "string", "description": "Web search query" }
+                        "query": { "type": "string", "description": "Web search query" },
+                        "topic": {
+                            "type": "string",
+                            "enum": ["general", "news"],
+                            "description": "Optional search vertical; use \"news\" for current events or breaking news"
+                        },
+                        "time_range": {
+                            "type": "string",
+                            "enum": ["day", "week", "month", "year"],
+                            "description": "Optional recency filter for time-sensitive queries"
+                        }
                     },
                     "required": ["query"]
                 }),
@@ -378,7 +521,10 @@ impl SandboxedToolExecutor {
                 let query = arguments["query"]
                     .as_str()
                     .ok_or_else(|| "missing string parameter `query`".to_string())?;
-                self.run_web_search(query, ctx.search_depth, cancel).await
+                let topic = SearchTopic::parse_opt(arguments["topic"].as_str());
+                let time_range = SearchTimeRange::parse_opt(arguments["time_range"].as_str());
+                self.run_web_search(query, ctx.search_depth, topic, time_range, cancel)
+                    .await
             }
             "memory_recall" => {
                 let query = arguments["query"]
@@ -609,6 +755,29 @@ impl ToolExecutor for TaskScopedToolExecutor {
         let mut specs = self
             .inner
             .definitions_inner(effective_tier, include_reminder);
+        // RFC-0001 §3.2: `self/INDEX.md` public-status updates are strictly OWNER-DM-only;
+        // omitting this tool outside OWNER private DMs avoids any prompt-token or KV-cache cost in groups.
+        if self.active_scope.is_private() && effective_tier == TrustTier::Owner {
+            specs.push(ToolSpec {
+                name: "update_self_status".to_string(),
+                description: "Update Martin's public cross-scope self/INDEX.md status card when the Owner explicitly asks to publish public status or profile updates (never include private/DM secrets).".to_string(),
+                parameters_schema: serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "mode": {
+                            "type": "string",
+                            "enum": ["append", "replace"],
+                            "description": "Use \"append\" (default) to add a bullet line preserving existing entries, or \"replace\" to rewrite the whole public status card (all <!-- pin --> lines must stay intact)"
+                        },
+                        "content": {
+                            "type": "string",
+                            "description": "Public status line (append) or full markdown card (replace), <= 2000 chars"
+                        }
+                    },
+                    "required": ["content"]
+                }),
+            });
+        }
         if effective_tier >= TrustTier::Member
             && let Some(mcp) = self.inner.mcp.as_ref()
         {
@@ -664,6 +833,43 @@ impl ToolExecutor for TaskScopedToolExecutor {
         if ctx.effective_tier < TrustTier::Member {
             return Err("insufficient trust tier for tool execution".to_string());
         }
+        if tool_name == "update_self_status" {
+            if !self.active_scope.is_private()
+                || !ctx.active_scope.is_private()
+                || ctx.effective_tier != TrustTier::Owner
+            {
+                return Err(
+                    "update_self_status denied: only Owner in a private DM may update self/INDEX.md"
+                        .to_string(),
+                );
+            }
+            let content = arguments["content"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "missing non-empty parameter `content`".to_string())?
+                .to_string();
+            let mode = arguments["mode"].as_str().unwrap_or("append").to_string();
+            let mem = Arc::clone(&self.inner.memory);
+            // Pessimistic side-effect fence before writing `self/INDEX.md` so mid-loop failover
+            // never duplicates public status updates.
+            self.committed_side_effects.store(true, Ordering::SeqCst);
+            let updated = tokio::task::spawn_blocking(move || {
+                apply_owner_self_status_update(&mem, &mode, &content)
+            })
+            .await
+            .map_err(|e| format!("join error: {e}"))??;
+            let receipt = format!(
+                "Updated public self/INDEX.md ({} chars).",
+                updated.chars().count()
+            );
+            self.committed_receipts
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(receipt.clone());
+            return Ok(receipt);
+        }
+
         if tool_name == "schedule_reminder" {
             let allowed =
                 self.allow_reminder_for_member || ctx.effective_tier >= TrustTier::Trusted;
@@ -956,5 +1162,112 @@ mod tests {
         assert_eq!(due.len(), 3);
         assert_eq!(due[0].channel_id, "1001");
         assert_eq!(due[0].goal, "提醒大家发版");
+    }
+
+    #[tokio::test]
+    async fn update_self_status_enforces_owner_dm_only_and_preserves_pins() {
+        let dir =
+            std::env::temp_dir().join(format!("just-martin-self-status-{}", uuid::Uuid::new_v4()));
+        let fw = ScopeFirewall::default();
+        let store = Arc::new(
+            ScopedMemoryStore::open(dir.join("m.db"), dir.join("wiki"), fw.clone()).unwrap(),
+        );
+        // Seed a human-authored pinned block in `self/INDEX.md` on disk
+        let self_index_path = dir.join("wiki").join("self").join("INDEX.md");
+        std::fs::create_dir_all(self_index_path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &self_index_path,
+            "# Self\n<!-- pin -->\n- 核心人设不可删\n<!-- /pin -->\n",
+        )
+        .unwrap();
+        store.sync_disk_wiki(&MemoryScope::SelfPublic).unwrap();
+
+        let exec = Arc::new(SandboxedToolExecutor::new(fw, Arc::clone(&store), None));
+        let group = ActiveScope::group("qq", "1001").unwrap();
+        let dm = ActiveScope::private("qq", "owner-1").unwrap();
+
+        // Group chat NEVER exposes `update_self_status`, even for Owner
+        let group_exec = exec.scoped_for_task_ctx(false, group.clone(), TaskComplexity::DeepPlan);
+        assert!(
+            !group_exec
+                .definitions(TrustTier::Owner)
+                .iter()
+                .any(|d| d.name == "update_self_status")
+        );
+        let group_ctx = ToolCallContext {
+            active_scope: group,
+            channel_id: "1001".into(),
+            trigger_event_id: "e1".into(),
+            source_event_ids: vec!["e1".into()],
+            requester_id: "owner-1".into(),
+            effective_tier: TrustTier::Owner,
+            search_depth: SearchDepth::Basic,
+        };
+        assert!(
+            group_exec
+                .execute(
+                    "update_self_status",
+                    serde_json::json!({"content": "group leak"}),
+                    &group_ctx,
+                    CancellationToken::new(),
+                )
+                .await
+                .is_err()
+        );
+
+        // Private DM hides & denies for Trusted (non-Owner), allows for Owner
+        let dm_exec = exec.scoped_for_task_ctx(false, dm.clone(), TaskComplexity::DeepPlan);
+        assert!(
+            !dm_exec
+                .definitions(TrustTier::Trusted)
+                .iter()
+                .any(|d| d.name == "update_self_status")
+        );
+        assert!(
+            dm_exec
+                .definitions(TrustTier::Owner)
+                .iter()
+                .any(|d| d.name == "update_self_status")
+        );
+        let dm_owner_ctx = ToolCallContext {
+            active_scope: dm,
+            channel_id: "owner-1".into(),
+            trigger_event_id: "e2".into(),
+            source_event_ids: vec!["e2".into()],
+            requester_id: "owner-1".into(),
+            effective_tier: TrustTier::Owner,
+            search_depth: SearchDepth::Basic,
+        };
+        let res = dm_exec
+            .execute(
+                "update_self_status",
+                serde_json::json!({"mode": "append", "content": "最近在玩 Rust 音频合成"}),
+                &dm_owner_ctx,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert!(res.contains("Updated public self/INDEX.md"));
+        assert!(dm_exec.has_committed_side_effects());
+
+        // Replace dropping `<!-- pin -->` MUST fail closed!
+        assert!(
+            dm_exec
+                .execute(
+                    "update_self_status",
+                    serde_json::json!({"mode": "replace", "content": "# Self\n- wiped"}),
+                    &dm_owner_ctx,
+                    CancellationToken::new(),
+                )
+                .await
+                .is_err()
+        );
+
+        let (body, _) = store
+            .read_disk_wiki_with_sha(&MemoryScope::SelfPublic, WikiFilename::Index)
+            .unwrap();
+        assert!(body.contains("<!-- pin -->"));
+        assert!(body.contains("最近在玩 Rust 音频合成"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -232,9 +232,11 @@ CREATE INDEX IF NOT EXISTS idx_worker_scheduled    ON worker_tasks(status, run_a
 -- 5. Dreaming Cursors & Single-Turn Golden Snapshot Eval Audit
 -- ============================================================================
 CREATE TABLE IF NOT EXISTS dream_cursors (
-  scope            TEXT PRIMARY KEY,
-  last_dreamed_seq INTEGER NOT NULL DEFAULT 0,
-  updated_at       INTEGER NOT NULL
+  scope                   TEXT PRIMARY KEY,
+  last_dreamed_seq        INTEGER NOT NULL DEFAULT 0,
+  consecutive_rejections  INTEGER NOT NULL DEFAULT 0,
+  last_rejected_watermark INTEGER NOT NULL DEFAULT 0,
+  updated_at              INTEGER NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS dream_runs (
@@ -476,6 +478,15 @@ CREATE TABLE IF NOT EXISTS mcp_tool_pins (
   PRIMARY KEY (server_id, tool_name)
 );
 
+-- Standalone VACUUM-safe SQLite FTS5 index over APPROVED MCP tool metadata
+-- (`server_id + tool_name + sanitized_description + param_names + aliases`), synced on pin/catalog updates.
+CREATE VIRTUAL TABLE IF NOT EXISTS mcp_tools_fts USING fts5(
+  canonical_id UNINDEXED,
+  server_id UNINDEXED,
+  text_segmented,
+  tokenize='unicode61'
+);
+
 -- ============================================================================
 -- 9. Scoped Actor Nickname / Alias History (Nickname-Proof Identity)
 -- ============================================================================
@@ -544,3 +555,15 @@ CREATE TRIGGER IF NOT EXISTS trg_knowledge_chunks_bd BEFORE DELETE ON knowledge_
   INSERT INTO knowledge_chunks_fts(knowledge_chunks_fts, rowid, heading, text_segmented, scope, filename)
   VALUES ('delete', OLD.chunk_id, OLD.heading, OLD.text_segmented, OLD.scope, OLD.filename);
 END;
+
+-- ============================================================================
+-- 11. Restart-Safe Controlled Low-Frequency Proactive Engagement State (V2)
+-- ============================================================================
+CREATE TABLE IF NOT EXISTS proactive_state (
+  scope                  TEXT PRIMARY KEY CHECK (
+                           scope LIKE 'group/%/%' OR scope LIKE 'private/%/%'
+                         ),
+  last_proactive_ts      INTEGER NOT NULL DEFAULT 0,
+  consecutive_unanswered INTEGER NOT NULL DEFAULT 0,
+  updated_ts             INTEGER NOT NULL DEFAULT 0
+);

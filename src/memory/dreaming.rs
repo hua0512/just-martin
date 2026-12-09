@@ -17,6 +17,10 @@ const NINETY_DAYS_MS: i64 = 90 * 24 * 3_600_000;
 /// rewrite and rejected, so one bad model output cannot wipe a scope's long-term memory.
 const MIN_FORGETTABLE_ENTRIES: usize = 3;
 const MAX_FORGET_PERCENT: usize = 30;
+/// After this many consecutive guardrail rejections on the same page watermark, Dreaming falls back
+/// to applying only the individually-valid files/cards and advances the cursor to unstick the scope
+/// (RFC-0001 §9 Memory Hardening #6).
+const PARTIAL_FALLBACK_AFTER_REJECTIONS: u32 = 2;
 
 #[derive(Debug, Clone)]
 pub struct DreamOutcome {
@@ -28,6 +32,8 @@ pub struct DreamOutcome {
     pub scope_errors: Vec<String>,
     /// Existing memory entries that accepted rewrites removed (within the forgetting budget).
     pub forgotten_entries: usize,
+    /// Number of stuck scopes recovered via partial-patch fallback after repeated rejections.
+    pub partial_fallbacks: usize,
 }
 
 #[derive(Debug, Deserialize)]
@@ -79,6 +85,7 @@ impl DreamingRunner {
         let mut archived_members = 0_usize;
         let mut parse_failures = 0_usize;
         let mut forgotten_entries = 0_usize;
+        let mut partial_fallbacks = 0_usize;
         let mut scope_errors = Vec::new();
         let mut global_from_seq = i64::MAX;
         let mut global_to_seq = 0_i64;
@@ -284,14 +291,25 @@ impl DreamingRunner {
                 let mem_w = Arc::clone(&self.memory);
                 let scope_w = scope.clone();
                 let now = now_ms();
+                struct DreamCommitResult {
+                    any_written: bool,
+                    conflicts: Vec<String>,
+                    archived: usize,
+                    forgotten: usize,
+                    used_partial: bool,
+                    partial_skipped: Vec<String>,
+                }
+
                 let write_res = tokio::task::spawn_blocking(
-                    move || -> Result<(bool, Vec<String>, usize, usize), MemoryError> {
+                    move || -> Result<DreamCommitResult, MemoryError> {
                         let mut conflicts = Vec::new();
                         let mut archived = 0_usize;
+                        let mut partial_skipped: Vec<String> = Vec::new();
                         let target_mem_scope = scope_w.as_memory_scope();
 
                         // Prepare ALL candidate file contents first, then validate & commit atomically in ONE batch
-                        // (eliminates partial multi-file writes if `lore.md` or `people.md` fails guardrails!).
+                        // (eliminates partial multi-file writes on first pass; after repeated guardrail rejections on
+                        // the exact same watermark, falls back to applying only individually-valid parts!).
                         let demote_untrusted_facts =
                             |doc: &str, existing_doc: &str| -> Result<String, MemoryError> {
                                 let existing_set: HashSet<&str> =
@@ -334,38 +352,15 @@ impl DreamingRunner {
                             None => None,
                         };
 
-                        // Supervised forgetting: `INDEX.md` and lore/timeline are rewritten whole,
-                        // so check what each rewrite would erase. An entry moved verbatim to the
-                        // other file (e.g. into `## Retired Lore`) is retired, not forgotten.
-                        let mut forgotten = 0_usize;
-                        let index_after = filtered_index.as_deref().unwrap_or(index_md.as_str());
-                        let sec_after = filtered_sec.as_deref().unwrap_or(sec_md.as_str());
-                        if filtered_index.is_some() {
-                            forgotten += check_forgetting_budget(
-                                &scope_w,
-                                WikiFilename::Index.as_str(),
-                                &index_md,
-                                &[index_after, sec_after],
-                            )?;
-                        }
-                        if filtered_sec.is_some() {
-                            forgotten += check_forgetting_budget(
-                                &scope_w,
-                                secondary_file.as_str(),
-                                &sec_md,
-                                &[sec_after, index_after],
-                            )?;
-                        }
-
                         let mut full_people_md_opt: Option<String> = None;
+                        let mut prepared_people_cards: Vec<(String, String)> = Vec::new();
+                        let base_people_map: BTreeMap<String, String> =
+                            existing_people_map.into_iter().collect();
                         if scope_w.is_group()
-                            && (!patch.people_patches.is_empty() || !existing_people_map.is_empty())
+                            && (!patch.people_patches.is_empty() || !base_people_map.is_empty())
                         {
-                            let mut merged: BTreeMap<String, String> =
-                                existing_people_map.into_iter().collect();
+                            let mut merged = base_people_map.clone();
                             let mut people_changed = false;
-                            // Apply O(k) patches with System-0-owned `## @<actor_id>` headers,
-                            // stripping any LLM-emitted leading `@` prefix and setting `people_changed` ONLY on actual mutation!
                             for (raw_actor_id, lines) in &patch.people_patches {
                                 let actor_id = raw_actor_id.trim().trim_start_matches('@');
                                 if !is_safe_actor_id(actor_id) {
@@ -382,10 +377,6 @@ impl DreamingRunner {
                                             && !crate::persona::is_persona_override_directive(l)
                                     })
                                     .collect();
-                                // Subject-bound facts: a new `[fact]` about this person must cite
-                                // their own messages. Anything resting on what someone else said
-                                // is demoted to `[claim]` here, so the store's hard check never
-                                // has to abort the whole batch over one over-confident line.
                                 for line in &mut clean_lines {
                                     let is_new = !existing_block
                                         .lines()
@@ -402,6 +393,8 @@ impl DreamingRunner {
                                 if merged.get(actor_id).map(String::as_str)
                                     != Some(with_pins.as_str())
                                 {
+                                    prepared_people_cards
+                                        .push((actor_id.to_string(), with_pins.clone()));
                                     merged.insert(actor_id.to_string(), with_pins);
                                     people_changed = true;
                                 }
@@ -435,68 +428,284 @@ impl DreamingRunner {
                             }
                         }
 
-                        let mut batch: Vec<(WikiFilename, CasExpectation<'_>, &str)> = Vec::new();
-                        if let Some(ref idx_body) = filtered_index {
-                            batch.push((
-                                WikiFilename::Index,
-                                CasExpectation::from_read_sha(index_sha.as_deref()),
-                                idx_body.as_str(),
-                            ));
-                        }
-                        if let Some(ref sec_body) = filtered_sec {
-                            batch.push((
-                                secondary_file,
-                                CasExpectation::from_read_sha(sec_sha.as_deref()),
-                                sec_body.as_str(),
-                            ));
-                        }
-                        if let Some(ref people_body) = full_people_md_opt {
-                            batch.push((
-                                WikiFilename::People,
-                                CasExpectation::from_read_sha(people_sha.as_deref()),
-                                people_body.as_str(),
-                            ));
-                        }
+                        // Attempt 1: strict all-or-nothing forgetting budget + atomic multi-file CAS batch.
+                        let strict_res: Result<(bool, usize), MemoryError> = (|| {
+                            let mut forgotten = 0_usize;
+                            let index_after = filtered_index.as_deref().unwrap_or(index_md.as_str());
+                            let sec_after = filtered_sec.as_deref().unwrap_or(sec_md.as_str());
+                            if filtered_index.is_some() {
+                                forgotten += check_forgetting_budget(
+                                    &scope_w,
+                                    WikiFilename::Index.as_str(),
+                                    &index_md,
+                                    &[index_after, sec_after],
+                                )?;
+                            }
+                            if filtered_sec.is_some() {
+                                forgotten += check_forgetting_budget(
+                                    &scope_w,
+                                    secondary_file.as_str(),
+                                    &sec_md,
+                                    &[sec_after, index_after],
+                                )?;
+                            }
+                            let mut batch: Vec<(WikiFilename, CasExpectation<'_>, &str)> = Vec::new();
+                            if let Some(ref idx_body) = filtered_index {
+                                batch.push((
+                                    WikiFilename::Index,
+                                    CasExpectation::from_read_sha(index_sha.as_deref()),
+                                    idx_body.as_str(),
+                                ));
+                            }
+                            if let Some(ref sec_body) = filtered_sec {
+                                batch.push((
+                                    secondary_file,
+                                    CasExpectation::from_read_sha(sec_sha.as_deref()),
+                                    sec_body.as_str(),
+                                ));
+                            }
+                            if let Some(ref people_body) = full_people_md_opt {
+                                batch.push((
+                                    WikiFilename::People,
+                                    CasExpectation::from_read_sha(people_sha.as_deref()),
+                                    people_body.as_str(),
+                                ));
+                            }
+                            let mut any_written = false;
+                            if !batch.is_empty() {
+                                let written = mem_w.atomic_write_wiki_batch_with_cas(
+                                    &target_mem_scope,
+                                    TrustTier::Trusted,
+                                    &target_mem_scope,
+                                    &batch,
+                                    false,
+                                )?;
+                                any_written = !written.is_empty();
+                            }
+                            Ok((any_written, forgotten))
+                        })();
 
-                        let mut any_written = false;
-                        if !batch.is_empty() {
-                            match mem_w.atomic_write_wiki_batch_with_cas(
-                                &target_mem_scope,
-                                TrustTier::Trusted,
-                                &target_mem_scope,
-                                &batch,
-                                false,
-                            ) {
-                                Ok(written) => {
-                                    any_written = !written.is_empty();
+                        match strict_res {
+                            Ok((any_written, forgotten)) => {
+                                mem_w.advance_dream_cursor(&scope_w, next_cursor_seq, now)?;
+                                Ok(DreamCommitResult {
+                                    any_written,
+                                    conflicts,
+                                    archived,
+                                    forgotten: if any_written { forgotten } else { 0 },
+                                    used_partial: false,
+                                    partial_skipped,
+                                })
+                            }
+                            Err(MemoryError::CasConflict { path, .. }) => {
+                                conflicts.push(path);
+                                archived = 0;
+                                let _ = mem_w.sync_disk_wiki(&target_mem_scope);
+                                Ok(DreamCommitResult {
+                                    any_written: false,
+                                    conflicts,
+                                    archived,
+                                    forgotten: 0,
+                                    used_partial: false,
+                                    partial_skipped,
+                                })
+                            }
+                            Err(guardrail_err) => {
+                                let rej_count = mem_w.record_dream_rejection(
+                                    &scope_w,
+                                    next_cursor_seq,
+                                    now,
+                                )?;
+                                if rej_count < PARTIAL_FALLBACK_AFTER_REJECTIONS {
+                                    return Err(guardrail_err);
                                 }
-                                Err(MemoryError::CasConflict { path, .. }) => {
-                                    conflicts.push(path);
+                                // Repeated guardrail rejection on the exact same watermark (RFC-0001 §9 #6):
+                                // apply ONLY individually-valid files/cards (never weakening any System 0 check!)
+                                // and advance cursor so this scope cannot stay stuck forever.
+                                tracing::warn!(
+                                    scope = %scope_w.to_key(),
+                                    watermark = next_cursor_seq,
+                                    rejections = rej_count,
+                                    error = %guardrail_err,
+                                    "repeated dreaming guardrail rejection; falling back to partial valid-only patch"
+                                );
+                                let mut any_written = false;
+                                let mut forgotten = 0_usize;
+                                let index_after =
+                                    filtered_index.as_deref().unwrap_or(index_md.as_str());
+                                let sec_after = filtered_sec.as_deref().unwrap_or(sec_md.as_str());
+
+                                // 1) Try `INDEX.md` independently
+                                if let Some(ref idx_body) = filtered_index {
+                                    match check_forgetting_budget(
+                                        &scope_w,
+                                        WikiFilename::Index.as_str(),
+                                        &index_md,
+                                        &[idx_body.as_str(), sec_after],
+                                    )
+                                    .and_then(|f| {
+                                        mem_w
+                                            .atomic_write_wiki_with_cas(
+                                                &target_mem_scope,
+                                                TrustTier::Trusted,
+                                                &target_mem_scope,
+                                                WikiFilename::Index,
+                                                CasExpectation::from_read_sha(index_sha.as_deref()),
+                                                idx_body,
+                                                false,
+                                            )
+                                            .map(|_| f)
+                                    }) {
+                                        Ok(f) => {
+                                            any_written = true;
+                                            forgotten += f;
+                                        }
+                                        Err(MemoryError::CasConflict { path, .. }) => {
+                                            conflicts.push(path);
+                                        }
+                                        Err(e) => {
+                                            partial_skipped.push(format!(
+                                                "{} INDEX.md skipped: {e}",
+                                                scope_w.to_key()
+                                            ));
+                                        }
+                                    }
                                 }
-                                Err(e) => return Err(e),
+
+                                // 2) Try `lore.md` / `timeline.md` independently
+                                if let Some(ref sec_body) = filtered_sec {
+                                    match check_forgetting_budget(
+                                        &scope_w,
+                                        secondary_file.as_str(),
+                                        &sec_md,
+                                        &[sec_body.as_str(), index_after],
+                                    )
+                                    .and_then(|f| {
+                                        mem_w
+                                            .atomic_write_wiki_with_cas(
+                                                &target_mem_scope,
+                                                TrustTier::Trusted,
+                                                &target_mem_scope,
+                                                secondary_file,
+                                                CasExpectation::from_read_sha(sec_sha.as_deref()),
+                                                sec_body,
+                                                false,
+                                            )
+                                            .map(|_| f)
+                                    }) {
+                                        Ok(f) => {
+                                            any_written = true;
+                                            forgotten += f;
+                                        }
+                                        Err(MemoryError::CasConflict { path, .. }) => {
+                                            conflicts.push(path);
+                                        }
+                                        Err(e) => {
+                                            partial_skipped.push(format!(
+                                                "{} {} skipped: {e}",
+                                                scope_w.to_key(),
+                                                secondary_file.as_str()
+                                            ));
+                                        }
+                                    }
+                                }
+
+                                // 3) Try `people.md` whole, or card-by-card if one card caused the rejection
+                                if let Some(ref people_body) = full_people_md_opt {
+                                    match mem_w.atomic_write_wiki_with_cas(
+                                        &target_mem_scope,
+                                        TrustTier::Trusted,
+                                        &target_mem_scope,
+                                        WikiFilename::People,
+                                        CasExpectation::from_read_sha(people_sha.as_deref()),
+                                        people_body,
+                                        false,
+                                    ) {
+                                        Ok(_) => {
+                                            any_written = true;
+                                        }
+                                        Err(MemoryError::CasConflict { path, .. }) => {
+                                            conflicts.push(path);
+                                        }
+                                        Err(whole_err) => {
+                                            partial_skipped.push(format!(
+                                                "{} people.md batch fallback ({whole_err})",
+                                                scope_w.to_key()
+                                            ));
+                                            let mut cur_map = base_people_map;
+                                            let mut cur_sha = people_sha.clone();
+                                            archived = 0;
+                                            for (aid, card_body) in prepared_people_cards {
+                                                let mut trial = cur_map.clone();
+                                                trial.insert(aid.clone(), card_body.clone());
+                                                let rendered = format!(
+                                                    "# Group People Cards (`people.md`)\n\n{}\n",
+                                                    trial.values().cloned().collect::<Vec<_>>().join("\n\n")
+                                                );
+                                                match mem_w.atomic_write_wiki_with_cas(
+                                                    &target_mem_scope,
+                                                    TrustTier::Trusted,
+                                                    &target_mem_scope,
+                                                    WikiFilename::People,
+                                                    CasExpectation::from_read_sha(cur_sha.as_deref()),
+                                                    &rendered,
+                                                    false,
+                                                ) {
+                                                    Ok(new_sha) => {
+                                                        cur_map.insert(aid, card_body);
+                                                        cur_sha = Some(new_sha);
+                                                        any_written = true;
+                                                    }
+                                                    Err(MemoryError::CasConflict { path, .. }) => {
+                                                        conflicts.push(path);
+                                                        break;
+                                                    }
+                                                    Err(card_err) => {
+                                                        partial_skipped.push(format!(
+                                                            "{} people.md @{aid} skipped: {card_err}",
+                                                            scope_w.to_key()
+                                                        ));
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                if conflicts.is_empty() {
+                                    mem_w.advance_dream_cursor(&scope_w, next_cursor_seq, now)?;
+                                } else {
+                                    let _ = mem_w.sync_disk_wiki(&target_mem_scope);
+                                }
+                                Ok(DreamCommitResult {
+                                    any_written,
+                                    conflicts,
+                                    archived,
+                                    forgotten,
+                                    used_partial: true,
+                                    partial_skipped,
+                                })
                             }
                         }
-
-                        if conflicts.is_empty() {
-                            mem_w.advance_dream_cursor(&scope_w, next_cursor_seq, now)?;
-                        } else {
-                            archived = 0;
-                            let _ = mem_w.sync_disk_wiki(&target_mem_scope);
-                        }
-                        Ok((
-                            any_written,
-                            conflicts,
-                            archived,
-                            if any_written { forgotten } else { 0 },
-                        ))
                     },
                 )
                 .await?;
 
                 match write_res {
-                    Ok((any_written, conflicts, archived, forgotten)) => {
+                    Ok(DreamCommitResult {
+                        any_written,
+                        conflicts,
+                        archived,
+                        forgotten,
+                        used_partial,
+                        partial_skipped,
+                    }) => {
                         archived_members += archived;
                         forgotten_entries += forgotten;
+                        if used_partial {
+                            partial_fallbacks += 1;
+                        }
+                        scope_errors.extend(partial_skipped);
                         let had_conflict = !conflicts.is_empty();
                         cas_conflicts.extend(conflicts);
                         if any_written {
@@ -619,6 +828,7 @@ impl DreamingRunner {
             "cas_conflicts": cas_conflicts,
             "archived_members": archived_members,
             "parse_failures": parse_failures,
+            "partial_fallbacks": partial_fallbacks,
             "scope_errors": scope_errors,
         })
         .to_string();
@@ -648,6 +858,7 @@ impl DreamingRunner {
             parse_failures,
             scope_errors,
             forgotten_entries,
+            partial_fallbacks,
         })
     }
 }

@@ -1,8 +1,54 @@
-[package]
-name = "just-martin"
+[workspace]
+resolver = "3"
+members = [
+    ".",
+    "crates/martin-kernel",
+    "crates/martin-ai",
+    "crates/martin-agent",
+]
+
+[workspace.package]
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.89"
+
+[workspace.dependencies]
+martin-kernel = { version = "0.1.0", path = "crates/martin-kernel" }
+martin-ai = { version = "0.1.0", path = "crates/martin-ai" }
+martin-agent = { version = "0.1.0", path = "crates/martin-agent" }
+async-trait = "0.1"
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+hex = { version = "0.4", default-features = false, features = ["alloc"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+jieba-rs = "0.12"
+reqwest = { version = "0.13", default-features = false, features = ["json", "multipart", "rustls", "stream"] }
+rusqlite = { version = "0.43", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+tempfile = "3"
+thiserror = "2"
+tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] }
+tokio-util = "0.7"
+tracing = { version = "0.1", default-features = false, features = ["std"] }
+tracing-subscriber = { version = "0.3", default-features = false, features = ["ansi", "env-filter", "fmt", "smallvec"] }
+url = "2"
+uuid = { version = "1", default-features = false, features = ["v4"] }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+dbg_macro = "warn"
+todo = "warn"
+
+[package]
+name = "just-martin"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
 description = "Social-Native AI Agent Harness for group chats and private DMs"
 
 [[bin]]
@@ -13,35 +59,33 @@ path = "src/main.rs"
 test = false
 
 [dependencies]
-async-trait = "0.1"
-futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
-hex = { version = "0.4", default-features = false, features = ["alloc"] }
-image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
-jieba-rs = "0.12"
-reqwest = { version = "0.13", default-features = false, features = ["json", "multipart", "rustls"] }
-rusqlite = { version = "0.43", features = ["bundled"] }
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-sha2 = "0.11"
-thiserror = "2"
-tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
-tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] }
-tokio-util = "0.7"
-tracing = { version = "0.1", default-features = false, features = ["std"] }
-tracing-subscriber = { version = "0.3", default-features = false, features = ["ansi", "env-filter", "fmt", "smallvec"] }
-url = "2"
-uuid = { version = "1", default-features = false, features = ["v4"] }
+martin-kernel.workspace = true
+martin-ai.workspace = true
+martin-agent.workspace = true
+async-trait.workspace = true
+futures-util.workspace = true
+hex.workspace = true
+image.workspace = true
+jieba-rs.workspace = true
+reqwest.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-tungstenite.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+url.workspace = true
+uuid.workspace = true
 
 [dev-dependencies]
-tempfile = "3"
+tempfile.workspace = true
 
-[lints.rust]
-unsafe_code = "forbid"
-
-[lints.clippy]
-all = { level = "warn", priority = -1 }
-dbg_macro = "warn"
-todo = "warn"
+[lints]
+workspace = true
 
 [profile.dev]
 # Line tables keep full file:line backtraces for this crate while avoiding full DWARF/PDB bloat.

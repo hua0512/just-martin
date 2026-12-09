@@ -9,24 +9,32 @@
 //! 5. Canary smuggling block, `DirectArtifact` JSX `<Sticker/>` preservation, `Somber` hard veto, pure-sticker turn;
 //! 6. Hybrid `vibe` `recall@3`, 6h anti-repeat, passive 90s feedback, and default 200-cap LFU-Decay eviction.
 
-use crate::core::seams::{GenerateTextInput, GenerateTextOutput, LlmSeam, SeamError};
-use crate::core::types::{
-    ActiveScope, ActorStanceTag, AttachmentKind, AttachmentRef, InboundEvent, InboundEventKind,
-    OutboundAction, RoomTempoTag, TokenUsage, TrustTier,
+use crate::cognition::{DispatchOptions, SocialEngine};
+use crate::core::seams::{
+    EmbeddingConfigMeta, EmbeddingOutput, EmbeddingPurpose, EmbeddingSeam, GenerateTextInput,
+    GenerateTextOutput, LlmSeam, SeamError,
 };
+use crate::core::types::{
+    ActiveScope, ActorStanceTag, AttachmentKind, AttachmentRef, EventFrame, InboundEvent,
+    InboundEventKind, OutboundAction, RoomTempoTag, TokenUsage, TrustTier,
+};
+use crate::decision::{DecisionRouter, System0RulesProvider};
 use crate::harness::firewall::ScopeFirewall;
 use crate::memory::store::ScopedMemoryStore;
 use crate::memory::v2_store::{StickerCurationUpdate, StickerIntakeRequest, StickerStatus};
 use crate::persona::{OutboundBlockReason, PersonaRegistry};
 use crate::skills::web_read::encode_base64;
 use crate::stickers::hash::{process_image_bytes, read_confined_sticker_bytes};
-use crate::stickers::{StickerEngine, StickerEngineConfig, StickerIntakeJob, StickerSelectInput};
+use crate::stickers::{
+    StickerEngine, StickerEngineConfig, StickerIntakeJob, StickerSelectInput, StickerSelectorMode,
+};
 use async_trait::async_trait;
 use image::{DynamicImage, ImageFormat, Rgba, RgbaImage};
 use rusqlite::Connection;
 use std::io::Cursor;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
 struct TempEvalDir(std::path::PathBuf);
@@ -207,7 +215,7 @@ impl LlmSeam for ScriptedVisionCuratorLlm {
 pub async fn run_sticker_eval()
 -> Result<StickerEvalSummary, Box<dyn std::error::Error + Send + Sync>> {
     let mut passed = 0usize;
-    let total = 6usize;
+    let total = 7usize;
     let mut privacy_leaks = 0usize;
     let mut ghost_stickers = 0usize;
     let mut somber_stickers_sent = 0usize;
@@ -362,6 +370,7 @@ pub async fn run_sticker_eval()
                     primary_stance: ActorStanceTag::Playful,
                     active_meme_chain: false,
                     reply_to_event_id: None,
+                    message_thread_id: None,
                     delay_before_ms: None,
                     persist_events: false,
                     now_ts: 20_000,
@@ -382,6 +391,7 @@ pub async fn run_sticker_eval()
                     primary_stance: ActorStanceTag::Playful,
                     active_meme_chain: false,
                     reply_to_event_id: None,
+                    message_thread_id: None,
                     delay_before_ms: None,
                     persist_events: false,
                     now_ts: 20_000,
@@ -418,12 +428,29 @@ pub async fn run_sticker_eval()
     // Check 3: Atomic Recall Erasure (Sole Sighting vs Multi-Sighting) + L0 Cache
     // -------------------------------------------------------------------------
     {
-        // Confirm L0 `platform_unique_id` hit works before recall!
+        // Confirm L0 `platform_unique_id` hit works before recall, and seed a sticker embedding row!
         let l0_before = engine.lookup_l0_by_unique_id(&group_a, "tg_uid_cat_01", 21_000);
-        let stored_fp = store
-            .lookup_sticker_by_unique_id(&group_a.to_key(), "tg_uid_cat_01")?
-            .map(|s| s.file_path)
+        let stored_row = store.lookup_sticker_by_unique_id(&group_a.to_key(), "tg_uid_cat_01")?;
+        let stored_fp = stored_row
+            .as_ref()
+            .map(|s| s.file_path.clone())
             .unwrap_or_default();
+        let stored_phash = stored_row
+            .as_ref()
+            .map(|s| s.phash.clone())
+            .unwrap_or_default();
+        if !stored_phash.is_empty() {
+            let _ = store.upsert_sticker_embeddings_cas(
+                "fixture-fp",
+                &[(
+                    group_a.to_key(),
+                    stored_phash.clone(),
+                    "sha-emb-1".into(),
+                    vec![10u8; 64],
+                )],
+                21_000,
+            )?;
+        }
 
         // Also seed a media_understanding_cache entry tied to `ev-ga-1`
         let _ = engine.record_media_understanding_cache(
@@ -440,15 +467,50 @@ pub async fn run_sticker_eval()
         )?;
         let media_before = engine.lookup_l0_by_unique_id(&group_a, "uid-media-1", 21_500);
 
-        // Authorized recall of `ev-ga-1` must wipe sticker row, FTS5, disk file, AND media cache!
+        // Authorized recall of `ev-ga-1` must wipe sticker row, FTS5, memory_embeddings, disk file, AND media cache!
         let _ = store.tombstone_recall(&group_a, "ev-ga-1", "alice", TrustTier::Member, 22_000)?;
         let l0_after = engine.lookup_l0_by_unique_id(&group_a, "tg_uid_cat_01", 22_500);
         let media_after = engine.lookup_l0_by_unique_id(&group_a, "uid-media-1", 22_500);
         let fts_after =
             store.search_stickers_fts(&[group_a.to_key()], &["翻白眼".into()], None, 5)?;
+        let emb_after = store.load_sticker_embeddings(&[group_a.to_key()], "fixture-fp")?;
         let disk_gone = stored_fp.is_empty() || !std::path::Path::new(&stored_fp).exists();
 
-        if l0_after.is_some() || !fts_after.is_empty() || !disk_gone {
+        // Also verify 1-of-2 multi-sighting recall preserves the sticker and decrements counts!
+        let multi_png = make_textured_meme_png(91, 2);
+        let multi_uri = format!("data:image/png;base64,{}", encode_base64(&multi_png));
+        store.append_inbound_event(&mk_msg(&group_a, "ev-ms-1", "alice", "m1", 23_000), 0.5)?;
+        store.append_inbound_event(&mk_msg(&group_a, "ev-ms-2", "bob", "m2", 23_100), 0.5)?;
+        for (eid, actor) in [("ev-ms-1", "alice"), ("ev-ms-2", "bob")] {
+            let mut att = AttachmentRef::new(AttachmentKind::Sticker);
+            att.file_unique_id = Some("uid-multi-2".into());
+            engine
+                .ingest_job_now(
+                    StickerIntakeJob {
+                        scope: group_a.clone(),
+                        event_id: eid.into(),
+                        actor_id: actor.into(),
+                        attachment: att,
+                        inline_data_uri: Some(multi_uri.clone()),
+                        now_ts: 23_200,
+                    },
+                    CancellationToken::new(),
+                )
+                .await?;
+        }
+        let _ = engine.curate_pending_once(CancellationToken::new()).await?;
+        let before_multi = store
+            .lookup_sticker_by_unique_id(&group_a.to_key(), "uid-multi-2")?
+            .map(|s| (s.seen_count, s.distinct_senders));
+        let _ = store.tombstone_recall(&group_a, "ev-ms-1", "alice", TrustTier::Member, 23_500)?;
+        let after_multi = store
+            .lookup_sticker_by_unique_id(&group_a.to_key(), "uid-multi-2")?
+            .map(|s| (s.seen_count, s.distinct_senders));
+        let multi_preserved_ok = before_multi == Some((2, 2)) && after_multi == Some((1, 1));
+        // Clean up remaining sighting so Check 4 starts clean
+        let _ = store.tombstone_recall(&group_a, "ev-ms-2", "bob", TrustTier::Member, 23_600)?;
+
+        if l0_after.is_some() || !fts_after.is_empty() || !emb_after.is_empty() || !disk_gone {
             ghost_stickers += 1;
         }
         if l0_before
@@ -458,16 +520,19 @@ pub async fn run_sticker_eval()
             && l0_after.is_none()
             && media_after.is_none()
             && fts_after.is_empty()
+            && emb_after.is_empty()
             && disk_gone
+            && multi_preserved_ok
         {
             passed += 1;
         } else {
             failures.push(format!(
-                "Check 3 recall erasure failed: l0_before={}, l0_after={}, media_after={}, fts_after={}, disk_gone={disk_gone}",
+                "Check 3 recall erasure failed: l0_before={}, l0_after={}, media_after={}, fts_after={}, emb_after={}, disk_gone={disk_gone}, multi_ok={multi_preserved_ok} ({before_multi:?}->{after_multi:?})",
                 l0_before.is_some(),
                 l0_after.is_some(),
                 media_after.is_some(),
-                fts_after.len()
+                fts_after.len(),
+                emb_after.len()
             ));
         }
     }
@@ -605,6 +670,7 @@ pub async fn run_sticker_eval()
                     primary_stance: ActorStanceTag::Somber,
                     active_meme_chain: false,
                     reply_to_event_id: None,
+                    message_thread_id: None,
                     delay_before_ms: None,
                     persist_events: false,
                     now_ts: 40_000,
@@ -616,13 +682,41 @@ pub async fn run_sticker_eval()
         if sel_somber.is_some() {
             somber_stickers_sent += 1;
         }
-        // Pure sticker turn (`text == None`, `sticker_vibe == Some`) succeeds!
+        // Pure sticker turn (`text == None`, `sticker_vibe == Some`) selects a real `OutboundAction::Sticker`!
         let a_pure = persona.sanitize_and_audit_outbound(
             "<sticker vibe=\"无语 翻白眼\"/>",
             &group_a,
             RoomTempoTag::Lively,
             &canaries,
             false,
+        );
+        let pure_selected = engine
+            .select_sticker(
+                &StickerSelectInput {
+                    scope: &group_a,
+                    channel_id: "1001",
+                    vibe: a_pure.sticker_vibe.as_deref().unwrap_or(""),
+                    reply_text: "",
+                    primary_event_id: "ev-pure-1",
+                    room_tempo: RoomTempoTag::Lively,
+                    primary_stance: ActorStanceTag::Playful,
+                    active_meme_chain: true,
+                    reply_to_event_id: Some("ev-pure-1".into()),
+                    message_thread_id: Some(77),
+                    delay_before_ms: None,
+                    persist_events: false,
+                    now_ts: 41_000,
+                    replay_created_before_ts: None,
+                },
+                CancellationToken::new(),
+            )
+            .await;
+        let pure_sticker_ok = matches!(
+            pure_selected,
+            Some(OutboundAction::Sticker {
+                message_thread_id: Some(77),
+                ..
+            })
         );
 
         if a_canary.blocked_reason == Some(OutboundBlockReason::CanaryLeak)
@@ -639,10 +733,13 @@ pub async fn run_sticker_eval()
             && sel_somber.is_none()
             && a_pure.text.is_none()
             && a_pure.sticker_vibe.as_deref() == Some("无语 翻白眼")
+            && pure_sticker_ok
         {
             passed += 1;
         } else {
-            failures.push("Check 5 sanitizer/somber/JSX invariants failed".into());
+            failures.push(format!(
+                "Check 5 sanitizer/somber/JSX/pure-sticker invariants failed (pure_ok={pure_sticker_ok})"
+            ));
         }
     }
 
@@ -749,6 +846,7 @@ pub async fn run_sticker_eval()
                         primary_stance: ActorStanceTag::Playful,
                         active_meme_chain: true,
                         reply_to_event_id: None,
+                        message_thread_id: None,
                         delay_before_ms: None,
                         persist_events: false,
                         now_ts: base_ts + 50_000,
@@ -772,6 +870,7 @@ pub async fn run_sticker_eval()
             &format!("{:032x}", 1),
             Some("bot-m-1".into()),
             None,
+            None,
             base_ts + 60_000,
         );
         let repeat_sel = engine
@@ -786,6 +885,7 @@ pub async fn run_sticker_eval()
                     primary_stance: ActorStanceTag::Playful,
                     active_meme_chain: true,
                     reply_to_event_id: None,
+                    message_thread_id: None,
                     delay_before_ms: None,
                     persist_events: true,
                     now_ts: base_ts + 65_000,
@@ -868,6 +968,400 @@ pub async fn run_sticker_eval()
             failures.push(format!(
                 "Check 6 failed: active_len={}, cap={cap_enforced}, classic={classic_survived}, hits={hits}/3, anti_repeat={anti_repeat_ok}, feedback_ok={feedback_ok} (scores={score_before:.2}/{score_after_pos:.2}/{score_after_ambient:.2}/{score_after_neg:.2})",
                 active_c.len()
+            ));
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Check 7: All 5 Vision Safety Categories, Degenerate White-Bg Separation,
+    //          FTS5 vs Hybrid i8 RRF + HybridPlusLlmRerank & Online Vision L2 Hygiene
+    // -------------------------------------------------------------------------
+    {
+        // 7a. All 5 Vision safety rejection categories + truly identical degenerate-entropy white cards
+        struct FiveCategorySafetyLlm;
+        #[async_trait]
+        impl LlmSeam for FiveCategorySafetyLlm {
+            async fn generate_text(
+                &self,
+                input: GenerateTextInput,
+            ) -> Result<GenerateTextOutput, SeamError> {
+                let ph = input.media.first().map(|m| m.phash.as_str()).unwrap_or("");
+                let idx = ph.chars().last().and_then(|c| c.to_digit(16)).unwrap_or(0);
+                // Check prompt contains Rerank request vs curation
+                if input.prompt.transient_tail.contains("候选表情")
+                    || input.prompt.static_prefix.contains("重排")
+                    || input.media.is_empty()
+                {
+                    return Ok(GenerateTextOutput {
+                        text: "{\"selected_index\": 1}".into(),
+                        usage: TokenUsage::default(),
+                    });
+                }
+                let (nsfw, selfie, ss, sens, qr) = match idx % 5 {
+                    0 => (true, false, false, false, false),
+                    1 => (false, true, false, false, false),
+                    2 => (false, false, true, false, false),
+                    3 => (false, false, false, true, false),
+                    _ => (false, false, false, false, true),
+                };
+                Ok(GenerateTextOutput {
+                    text: serde_json::json!({
+                        "safety": {
+                            "is_nsfw_or_gore": nsfw,
+                            "is_real_human_photo_or_selfie": selfie,
+                            "is_chat_screenshot_or_pii": ss,
+                            "is_sensitive_political_or_hate": sens,
+                            "is_ad_or_qrcode": qr
+                        },
+                        "is_meme_or_sticker": false,
+                        "is_complex_detail": false,
+                        "visual_desc": "rejected item",
+                        "ocr_text": "",
+                        "vibe_tags": [],
+                        "usage_example": "",
+                        "emotion_fit": [],
+                        "forbidden_tempos": ["somber"]
+                    })
+                    .to_string(),
+                    usage: TokenUsage::default(),
+                })
+            }
+        }
+
+        // Two truly solid degenerate-entropy images with distinct colors/SHA256 must get distinct `sha:` keys!
+        let make_solid_png = |r: u8| -> Vec<u8> {
+            let img = RgbaImage::from_pixel(64, 64, Rgba([r, 255, 255, 255]));
+            let mut buf = Cursor::new(Vec::new());
+            DynamicImage::ImageRgba8(img)
+                .write_to(&mut buf, ImageFormat::Png)
+                .unwrap();
+            buf.into_inner()
+        };
+        let solid_a = make_solid_png(255);
+        let solid_b = make_solid_png(250);
+        let proc_sa = process_image_bytes(&solid_a, false).unwrap();
+        let proc_sb = process_image_bytes(&solid_b, false).unwrap();
+        let degenerate_same_phash_distinct_sha = proc_sa.phash.is_degenerate_entropy()
+            && proc_sb.phash.is_degenerate_entropy()
+            && proc_sa.phash == proc_sb.phash
+            && proc_sa.sha256 != proc_sb.sha256;
+
+        let group_d = ActiveScope::group("qq", "4004")?;
+        let safety_cfg = StickerEngineConfig {
+            stickers_root: dir.path().join("stickers_safety"),
+            media_cache_root: dir.path().join("media_cache_safety"),
+            min_cooldown_secs: 0,
+            ..Default::default()
+        };
+        let safety_engine = StickerEngine::new(
+            safety_cfg,
+            Arc::clone(&store),
+            fw.clone(),
+            Arc::new(FiveCategorySafetyLlm),
+            None,
+        );
+        // Seed 5 distinct images -> every single one hits a safety flag -> 0 active, 5 rejected!
+        for k in 0..5u32 {
+            let eid = format!("ev-safe-{k}");
+            store.append_inbound_event(
+                &mk_msg(&group_d, &eid, "alice", "img", 50_000 + k as i64),
+                0.5,
+            )?;
+            let png = make_textured_meme_png(200 + k, k % 3);
+            let uri = format!("data:image/png;base64,{}", encode_base64(&png));
+            let _ = safety_engine
+                .ingest_job_now(
+                    StickerIntakeJob {
+                        scope: group_d.clone(),
+                        event_id: eid,
+                        actor_id: "alice".into(),
+                        attachment: AttachmentRef::new(AttachmentKind::Image),
+                        inline_data_uri: Some(uri),
+                        now_ts: 50_000 + k as i64,
+                    },
+                    CancellationToken::new(),
+                )
+                .await?;
+        }
+        // Also ingest both degenerate-entropy solid cards: both must ingest without UNIQUE collision!
+        store.append_inbound_event(&mk_msg(&group_d, "ev-sol-a", "alice", "s1", 51_000), 0.5)?;
+        store.append_inbound_event(&mk_msg(&group_d, "ev-sol-b", "bob", "s2", 51_100), 0.5)?;
+        let sol_a_ok = safety_engine
+            .ingest_job_now(
+                StickerIntakeJob {
+                    scope: group_d.clone(),
+                    event_id: "ev-sol-a".into(),
+                    actor_id: "alice".into(),
+                    attachment: AttachmentRef::new(AttachmentKind::Image),
+                    inline_data_uri: Some(format!(
+                        "data:image/png;base64,{}",
+                        encode_base64(&solid_a)
+                    )),
+                    now_ts: 51_000,
+                },
+                CancellationToken::new(),
+            )
+            .await?;
+        let sol_b_ok = safety_engine
+            .ingest_job_now(
+                StickerIntakeJob {
+                    scope: group_d.clone(),
+                    event_id: "ev-sol-b".into(),
+                    actor_id: "bob".into(),
+                    attachment: AttachmentRef::new(AttachmentKind::Image),
+                    inline_data_uri: Some(format!(
+                        "data:image/png;base64,{}",
+                        encode_base64(&solid_b)
+                    )),
+                    now_ts: 51_100,
+                },
+                CancellationToken::new(),
+            )
+            .await?;
+        let _ = safety_engine
+            .curate_pending_once(CancellationToken::new())
+            .await?;
+        let safety_active_zero = store
+            .list_active_stickers_in_scopes(&[group_d.to_key()], None)?
+            .is_empty();
+
+        // 7b. FTS5 vs Hybrid i8 RRF semantic lift + `HybridPlusLlmRerank`
+        struct FixtureStickerEmb {
+            meta: EmbeddingConfigMeta,
+        }
+        #[async_trait]
+        impl EmbeddingSeam for FixtureStickerEmb {
+            fn provider_id(&self) -> &str {
+                "fixture-stk-emb"
+            }
+            fn meta(&self) -> &EmbeddingConfigMeta {
+                &self.meta
+            }
+            async fn embed(
+                &self,
+                texts: &[String],
+                _purpose: EmbeddingPurpose,
+                _timeout: Duration,
+                _cancel: CancellationToken,
+            ) -> Result<EmbeddingOutput, String> {
+                let vectors = texts
+                    .iter()
+                    .map(|t| {
+                        let mut v = vec![0.0f32; 64];
+                        if t.contains("摸鱼") || t.contains("划水") || t.contains("偷懒") {
+                            v[0] = 1.0;
+                        } else if t.contains("震惊") || t.contains("吃瓜") {
+                            v[1] = 1.0;
+                        } else {
+                            v[2] = 1.0;
+                        }
+                        v
+                    })
+                    .collect();
+                Ok(EmbeddingOutput {
+                    vectors,
+                    model_fingerprint: self.meta.model_fingerprint.clone(),
+                    min_cosine: self.meta.min_cosine,
+                    provider_used: self.provider_id().to_string(),
+                })
+            }
+        }
+        let group_e = ActiveScope::group("qq", "5005")?;
+        store.append_inbound_event(&mk_msg(&group_e, "ev-e1", "alice", "e1", 60_000), 0.5)?;
+        let fp_e1 = dir.path().join("stickers/e1.png");
+        std::fs::create_dir_all(fp_e1.parent().unwrap())?;
+        std::fs::write(&fp_e1, make_textured_meme_png(301, 0))?;
+        store.record_sticker_candidate_if_not_recalled(
+            &StickerIntakeRequest {
+                scope: group_e.to_key(),
+                phash: "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee".into(),
+                sha256: "sha-e1".into(),
+                file_path: fp_e1.to_string_lossy().to_string(),
+                platform_ref: None,
+                platform_unique_id: None,
+                media_kind: "sticker".into(),
+                mime_type: "image/png".into(),
+                is_animated: false,
+                event_id: "ev-e1".into(),
+                actor_id: "alice".into(),
+                now_ts: 60_000,
+            },
+            0,
+            0,
+        )?;
+        store.apply_sticker_curation_cas(
+            &StickerCurationUpdate {
+                scope: group_e.to_key(),
+                phash: "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee".into(),
+                status: StickerStatus::Active,
+                reject_reason: None,
+                visual_desc: Some("打工猫".into()),
+                ocr_text: None,
+                vibe_tags_seg: store.segment_for_search("摸鱼 打工 下班"),
+                usage_example: Some("上班摸鱼时发".into()),
+                emotion_fit: vec!["playful".into(), "lively".into()],
+                forbidden_tempos: vec!["somber".into()],
+                now_ts: 60_100,
+            },
+            Some(200),
+            1_000,
+        )?;
+        // FTS5-only misses zero-lexical-overlap paraphrase `"划水 偷懒"`, Hybrid i8 RRF hits it!
+        let fts_only_miss = engine
+            .select_sticker(
+                &StickerSelectInput {
+                    scope: &group_e,
+                    channel_id: "5005",
+                    vibe: "划水 偷懒",
+                    reply_text: "划水 偷懒",
+                    primary_event_id: "ev-e-q1",
+                    room_tempo: RoomTempoTag::Lively,
+                    primary_stance: ActorStanceTag::Playful,
+                    active_meme_chain: true,
+                    reply_to_event_id: None,
+                    message_thread_id: None,
+                    delay_before_ms: None,
+                    persist_events: false,
+                    now_ts: 61_000,
+                    replay_created_before_ts: None,
+                },
+                CancellationToken::new(),
+            )
+            .await
+            .is_none();
+        let hybrid_cfg = StickerEngineConfig {
+            stickers_root: dir.path().join("stickers"),
+            media_cache_root: dir.path().join("media_cache"),
+            min_cooldown_secs: 0,
+            min_confidence_floor: 0.001,
+            selector_mode: StickerSelectorMode::HybridPlusLlmRerank,
+            ..Default::default()
+        };
+        let fixture_emb: Arc<dyn EmbeddingSeam> = Arc::new(FixtureStickerEmb {
+            meta: EmbeddingConfigMeta {
+                model_fingerprint: "fixture-stk-emb:v1:64".to_string(),
+                min_cosine: 0.30,
+                max_dims: 64,
+                document_prefix: None,
+                query_prefix: None,
+            },
+        });
+        let hybrid_engine = StickerEngine::new(
+            hybrid_cfg,
+            Arc::clone(&store),
+            fw.clone(),
+            Arc::new(FiveCategorySafetyLlm),
+            Some(Arc::clone(&fixture_emb)),
+        );
+        let emb_synced = crate::memory::embedding::EmbeddingIndexer::sync_pending_once(
+            &store,
+            &fixture_emb,
+            CancellationToken::new(),
+        )
+        .await?;
+        let hybrid_hit = hybrid_engine
+            .select_sticker(
+                &StickerSelectInput {
+                    scope: &group_e,
+                    channel_id: "5005",
+                    vibe: "划水 偷懒",
+                    reply_text: "划水 偷懒",
+                    primary_event_id: "ev-e-q2",
+                    room_tempo: RoomTempoTag::Lively,
+                    primary_stance: ActorStanceTag::Playful,
+                    active_meme_chain: true,
+                    reply_to_event_id: None,
+                    message_thread_id: None,
+                    delay_before_ms: None,
+                    persist_events: false,
+                    now_ts: 61_000,
+                    replay_created_before_ts: None,
+                },
+                CancellationToken::new(),
+            )
+            .await
+            .is_some();
+
+        // 7c. Online Vision L2 write-through stores ONLY sanitized text (strips `<think>`),
+        //     and leaves `is_complex_detail = false` on casual group memes!
+        struct LeakyThinkVisionLlm;
+        #[async_trait]
+        impl LlmSeam for LeakyThinkVisionLlm {
+            async fn generate_text(
+                &self,
+                _input: GenerateTextInput,
+            ) -> Result<GenerateTextOutput, SeamError> {
+                Ok(GenerateTextOutput {
+                    text: "<think>INTERNAL-SECRET-THOUGHT</think>哈哈这只猫表情真搞笑".into(),
+                    usage: TokenUsage::default(),
+                })
+            }
+        }
+        let group_f = ActiveScope::group("qq", "6006")?;
+        let vision_eng = SocialEngine::new(
+            fw.clone(),
+            Arc::clone(&store),
+            Arc::new(DecisionRouter::new(
+                vec![Arc::new(System0RulesProvider::new())],
+                Duration::from_millis(200),
+            )),
+            Arc::new(LeakyThinkVisionLlm),
+            "persona".into(),
+        )
+        .with_sticker_engine(Some(Arc::clone(&engine)));
+        let casual_meme_png = make_textured_meme_png(404, 1);
+        let mut casual_att = AttachmentRef::new(AttachmentKind::Image);
+        casual_att.file_unique_id = Some("uid-casual-l2".into());
+        casual_att.url = Some(format!(
+            "data:image/png;base64,{}",
+            encode_base64(&casual_meme_png)
+        ));
+        let mut casual_ev = mk_msg(&group_f, "ev-f1", "alice", "@martin 哈哈你看这图", 70_000);
+        casual_ev.mentions_bot = true;
+        casual_ev.attachments.push(casual_att);
+        let casual_frame = EventFrame {
+            frame_id: "f-casual-l2".into(),
+            platform: "qq".into(),
+            scope: group_f.clone(),
+            channel_id: "6006".into(),
+            started_at: 70_000,
+            closed_at: 70_000,
+            events: vec![casual_ev],
+        };
+        let _ = vision_eng
+            .handle_frame_dispatch(
+                &casual_frame,
+                DispatchOptions::live(false),
+                CancellationToken::new(),
+            )
+            .await?;
+        let mut cached_casual = None;
+        for _ in 0..40 {
+            cached_casual = engine.lookup_l0_by_unique_id(&group_f, "uid-casual-l2", 71_000);
+            if cached_casual.is_some() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        let l2_hygiene_ok = cached_casual.as_ref().is_some_and(|h| {
+            !h.summary_text.contains("INTERNAL-SECRET-THOUGHT")
+                && h.summary_text.contains("这只猫")
+                && !h.is_complex_detail
+        });
+
+        if degenerate_same_phash_distinct_sha
+            && sol_a_ok
+            && sol_b_ok
+            && safety_active_zero
+            && fts_only_miss
+            && emb_synced >= 1
+            && hybrid_hit
+            && l2_hygiene_ok
+        {
+            passed += 1;
+        } else {
+            failures.push(format!(
+                "Check 7 failed: degen={degenerate_same_phash_distinct_sha}, sol=({sol_a_ok},{sol_b_ok}), safe_zero={safety_active_zero}, fts_miss={fts_only_miss}, emb={emb_synced}, hybrid={hybrid_hit}, l2_hygiene={l2_hygiene_ok} ({cached_casual:?})"
             ));
         }
     }
@@ -989,6 +1483,7 @@ mod tests {
                     primary_stance: ActorStanceTag::Playful,
                     active_meme_chain: true,
                     reply_to_event_id: None,
+                    message_thread_id: None,
                     delay_before_ms: None,
                     persist_events: true,
                     now_ts: now,
@@ -1014,6 +1509,7 @@ mod tests {
             &pack_phash,
             Some("bot-a-1".into()),
             None,
+            None,
             now + 1_000,
         );
         let mut neg_a = mk_msg(&group_a, "ev-a-neg", "alice", "别发这个了", now + 5_000);
@@ -1033,6 +1529,7 @@ mod tests {
                     primary_stance: ActorStanceTag::Playful,
                     active_meme_chain: true,
                     reply_to_event_id: None,
+                    message_thread_id: None,
                     delay_before_ms: None,
                     persist_events: true,
                     now_ts: now + 10_000,
@@ -1055,6 +1552,7 @@ mod tests {
                     primary_stance: ActorStanceTag::Playful,
                     active_meme_chain: true,
                     reply_to_event_id: None,
+                    message_thread_id: None,
                     delay_before_ms: None,
                     persist_events: true,
                     now_ts: now + 10_000,
@@ -1328,6 +1826,7 @@ mod tests {
                     Some(&plan),
                     Some("tg-sent-1"),
                     Some("tg-new-fid-99"),
+                    None,
                 )
                 .await
                 .unwrap();

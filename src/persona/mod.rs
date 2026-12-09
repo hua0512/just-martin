@@ -199,6 +199,7 @@ pub enum OutboundBlockReason {
     ForbiddenTerm,
     SoulPromptLeak,
     EmptyAfterSanitize,
+    OutboundReviewBlocked,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -330,6 +331,14 @@ pub struct ScopeMaskConfig {
     /// inherited presets and hot-reloaded on file change).
     #[serde(default)]
     pub limits: Option<ContentLimitsOverride>,
+    /// Optional per-scope controlled low-frequency proactive engagement toggle (overrides global
+    /// `PROACTIVE_ENABLED`; `Some(false)` always disables proactive check-ins in this scope).
+    #[serde(default)]
+    pub proactive_enabled: Option<bool>,
+    /// Optional per-scope isolated outbound review toggle (RFC-0001 §4: runs an extra context-isolated
+    /// Stage-1 safety/privacy check on candidate outbound drafts before sending in high-sensitivity groups).
+    #[serde(default)]
+    pub outbound_review: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -358,6 +367,10 @@ pub struct ResolvedScopeMask {
     pub timezone_offset_hours: Option<i8>,
     /// Effective merged per-scope content/forward/Vision budget overrides (applied on top of global limits).
     pub limits: Option<ContentLimitsOverride>,
+    /// Effective per-scope proactive engagement override (`None` inherits global runtime default).
+    pub proactive_enabled: Option<bool>,
+    /// Effective per-scope isolated outbound review override (`None` inherits global engine default).
+    pub outbound_review: Option<bool>,
 }
 
 #[derive(Debug, Clone)]
@@ -778,6 +791,8 @@ impl PersonaRegistry {
         let mut multi_bubble_max: Option<usize> = None;
         let mut timezone_offset_hours: Option<i8> = None;
         let mut merged_limits: Option<ContentLimitsOverride> = None;
+        let mut proactive_enabled: Option<bool> = None;
+        let mut outbound_review: Option<bool> = None;
 
         for (md_opt, cfg) in layers {
             if let Some(md) = md_opt {
@@ -824,6 +839,12 @@ impl PersonaRegistry {
                 merged_limits
                     .get_or_insert_with(ContentLimitsOverride::default)
                     .merge_from(lim);
+            }
+            if cfg.proactive_enabled.is_some() {
+                proactive_enabled = cfg.proactive_enabled;
+            }
+            if cfg.outbound_review.is_some() {
+                outbound_review = cfg.outbound_review;
             }
             for term in cfg.forbidden_terms {
                 let norm = normalize_forbidden_term(&term);
@@ -892,6 +913,8 @@ impl PersonaRegistry {
                 multi_bubble_max,
                 timezone_offset_hours,
                 limits: merged_limits,
+                proactive_enabled,
+                outbound_review,
             },
             watched,
         )
@@ -1117,6 +1140,13 @@ impl PersonaRegistry {
             extracted
         };
 
+        // 3b. Strip leaked Zone 3 compact transcript wrappers/headers echoed by smaller fast models
+        //     (runs AFTER canary/forbidden/soul leak checks & `<sticker>` extraction, ONLY for casual
+        //     turns and strictly matching `[HH:MM|...]` / `[MM-DD HH:MM|...]` with non-empty remainder).
+        if !preserve_markdown {
+            text = strip_leaked_compact_msg_prefix(&text);
+        }
+
         // 4. Deterministic slop prefix stripping for casual turns:
         //    - Runs AFTER `<sticker>` stripping so `"好的！<sticker vibe=.../>"` retains `"好的！"` if no sticker matches
         //    - Ignore empty entries (blocks infinite loop on malformed config!)
@@ -1279,6 +1309,67 @@ pub fn is_persona_override_directive(line: &str) -> bool {
 
     SPACED_EN_PATTERNS.iter().any(|p| collapsed.contains(p))
         || COMPACT_ZH_PATTERNS.iter().any(|p| compact.contains(p))
+}
+
+/// Strips leaked Zone 3 compact transcript headers (e.g. `[18:02|#61|@2107923973 麦麦] `) or
+/// outer `<messages>` / `</messages>` wrappers accidentally echoed by fast models on casual turns.
+/// Requires a strict timestamp (`HH:MM` or `MM-DD HH:MM`) followed by `|` inside leading `[...]`
+/// and a non-empty trailing remainder, so normal brackets (`[笑哭]`, `[1]`, `[通知]`) stay untouched.
+pub fn strip_leaked_compact_msg_prefix(raw: &str) -> String {
+    let mut s = raw.trim();
+    if let Some(inner) = s
+        .strip_prefix("<messages>")
+        .and_then(|r| r.strip_suffix("</messages>"))
+    {
+        let inner_trimmed = inner.trim();
+        if !inner_trimmed.is_empty() {
+            s = inner_trimmed;
+        }
+    }
+    for _ in 0..2 {
+        let Some(after_open) = s.strip_prefix('[') else {
+            break;
+        };
+        let Some(close_rel) = after_open.find(']').filter(|&idx| idx <= 128) else {
+            break;
+        };
+        let hdr = &after_open[..close_rel];
+        let Some((ts_part, _rest_hdr)) = hdr.split_once('|') else {
+            break;
+        };
+        if !is_compact_header_timestamp(ts_part.trim()) {
+            break;
+        }
+        let remainder = after_open[close_rel + 1..].trim_start();
+        if remainder.is_empty() {
+            break;
+        }
+        s = remainder;
+    }
+    s.to_string()
+}
+
+fn is_compact_header_timestamp(ts: &str) -> bool {
+    let b = ts.as_bytes();
+    let is_hm = |slice: &[u8]| {
+        slice.len() == 5
+            && slice[0].is_ascii_digit()
+            && slice[1].is_ascii_digit()
+            && slice[2] == b':'
+            && slice[3].is_ascii_digit()
+            && slice[4].is_ascii_digit()
+    };
+    if is_hm(b) {
+        return true;
+    }
+    b.len() == 11
+        && b[0].is_ascii_digit()
+        && b[1].is_ascii_digit()
+        && b[2] == b'-'
+        && b[3].is_ascii_digit()
+        && b[4].is_ascii_digit()
+        && b[5] == b' '
+        && is_hm(&b[6..11])
 }
 
 /// Removes `<think>...</think>` and `<thought>...</thought>` scratchpad blocks cleanly (UTF-8 safe):
@@ -2087,5 +2178,83 @@ mod tests {
 
         let eff_other = reg.effective_content_limits(&other, &global);
         assert_eq!(eff_other, global.sanitized());
+    }
+
+    #[test]
+    fn outbound_sanitizer_strips_leaked_compact_headers_without_touching_normal_brackets_or_utf8() {
+        assert_eq!(
+            strip_leaked_compact_msg_prefix("[18:02|#61|@2107923973 麦麦] 哈哈真的吗"),
+            "哈哈真的吗"
+        );
+        assert_eq!(
+            strip_leaked_compact_msg_prefix(
+                "<messages>\n[12-09 18:02|#61|BOT|@2107923973 麦麦] 确实\n</messages>"
+            ),
+            "确实"
+        );
+        // Normal human brackets MUST NEVER be stripped!
+        assert_eq!(
+            strip_leaked_compact_msg_prefix("[笑哭] 真的假的"),
+            "[笑哭] 真的假的"
+        );
+        assert_eq!(strip_leaked_compact_msg_prefix("[1] 第一点"), "[1] 第一点");
+        assert_eq!(
+            strip_leaked_compact_msg_prefix("[重要|通知] 开会了"),
+            "[重要|通知] 开会了"
+        );
+        // Empty remainder MUST NOT ghost the message
+        assert_eq!(
+            strip_leaked_compact_msg_prefix("[18:02|#61|@2107923973]"),
+            "[18:02|#61|@2107923973]"
+        );
+        // Multi-byte UTF-8 text >128 bytes starting with `[` must NEVER panic on char boundary!
+        let long_zh = format!("[{}", "哈".repeat(80));
+        assert_eq!(strip_leaked_compact_msg_prefix(&long_zh), long_zh);
+
+        // End-to-end audit: strips on casual turn, preserves on `preserve_markdown = true`,
+        // and STILL enforces forbiddenTerms BEFORE stripping (cannot smuggle taboo inside fake header!)
+        let dir = tempfile::tempdir().unwrap();
+        let masks_dir = dir.path().join("masks");
+        fs::create_dir_all(&masks_dir).unwrap();
+        fs::write(
+            masks_dir.join("group__qq__591789178.json"),
+            r#"{ "forbiddenTerms": ["禁词XYZ"] }"#,
+        )
+        .unwrap();
+        let reg = PersonaRegistry::load_from_dir(dir.path()).unwrap();
+        let g = ActiveScope::group("qq", "591789178").unwrap();
+
+        let casual = reg.sanitize_and_audit_outbound(
+            "[18:02|#61|@2107923973 麦麦] 晚上吃火锅",
+            &g,
+            RoomTempoTag::Neutral,
+            &[],
+            false,
+        );
+        assert_eq!(casual.text.as_deref(), Some("晚上吃火锅"));
+
+        let md = reg.sanitize_and_audit_outbound(
+            "[18:02|#61|@2107923973 麦麦] 日志样本",
+            &g,
+            RoomTempoTag::Neutral,
+            &[],
+            true,
+        );
+        assert_eq!(
+            md.text.as_deref(),
+            Some("[18:02|#61|@2107923973 麦麦] 日志样本")
+        );
+
+        let smuggled = reg.sanitize_and_audit_outbound(
+            "[18:02|#61|@2107923973 禁词XYZ] 晚上吃火锅",
+            &g,
+            RoomTempoTag::Neutral,
+            &[],
+            false,
+        );
+        assert_eq!(
+            smuggled.blocked_reason,
+            Some(OutboundBlockReason::ForbiddenTerm)
+        );
     }
 }

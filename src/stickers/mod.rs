@@ -29,6 +29,7 @@ use crate::memory::v2_store::{
 use crate::persona::is_persona_override_directive;
 use crate::skills::web_read::{MAX_IMAGE_BYTES, fetch_public_image_as_data_uri};
 use crate::stickers::hash::{CompoundPerceptualHash, decode_data_uri_bytes, process_image_bytes};
+use futures_util::stream::{FuturesUnordered, StreamExt};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
@@ -70,6 +71,10 @@ pub struct StickerEngineConfig {
     pub max_pending_global: usize,
     pub max_concurrent_curations: usize,
     pub quorum_min_senders: usize,
+    /// Optional daily Vision curation cap (`None` = unlimited by default per RFC-0002 §0).
+    pub daily_vision_limit: Option<usize>,
+    /// Optional hourly per-scope sticker send cap (`None` = unlimited by default per RFC-0002 §0).
+    pub max_sends_per_hour: Option<usize>,
     pub allow_curated_in_dm: bool,
     pub selector_mode: StickerSelectorMode,
     pub min_cooldown_secs: u64,
@@ -92,6 +97,8 @@ impl Default for StickerEngineConfig {
             max_pending_global: 128,
             max_concurrent_curations: 2,
             quorum_min_senders: 1,
+            daily_vision_limit: None,
+            max_sends_per_hour: None,
             allow_curated_in_dm: false,
             selector_mode: StickerSelectorMode::HybridRrf,
             min_cooldown_secs: 20,
@@ -136,6 +143,7 @@ pub struct StickerSelectInput<'a> {
     pub primary_stance: ActorStanceTag,
     pub active_meme_chain: bool,
     pub reply_to_event_id: Option<String>,
+    pub message_thread_id: Option<i64>,
     pub delay_before_ms: Option<u64>,
     pub persist_events: bool,
     pub now_ts: i64,
@@ -178,7 +186,7 @@ impl VisionCuratorSafety {
         } else if self.is_sensitive_political_or_hate {
             Some("vision_sensitive")
         } else if self.is_ad_or_qrcode {
-            Some("vision_qr_or_ad")
+            Some("vision_qr")
         } else {
             None
         }
@@ -277,6 +285,7 @@ pub struct StickerEngine {
     single_flight: SingleFlightMap,
     vision_single_flight: SingleFlightMap,
     recent_bot_stickers: Mutex<HashMap<String, RecentBotStickerState>>,
+    daily_vision_counter: Mutex<(i64, usize)>,
 }
 
 impl StickerEngine {
@@ -302,7 +311,31 @@ impl StickerEngine {
             single_flight: Arc::new(Mutex::new(HashMap::new())),
             vision_single_flight: Arc::new(Mutex::new(HashMap::new())),
             recent_bot_stickers: Mutex::new(HashMap::new()),
+            daily_vision_counter: Mutex::new((0, 0)),
         }
+    }
+
+    fn media_cache_ttl_ms(&self) -> i64 {
+        (self.cfg.media_cache_ttl_secs as i64).saturating_mul(1_000)
+    }
+
+    pub(crate) fn try_consume_daily_vision_quota(&self, now_ts: i64) -> bool {
+        let Some(limit) = self.cfg.daily_vision_limit else {
+            return true;
+        };
+        let day_bucket = now_ts / 86_400_000;
+        let mut guard = self
+            .daily_vision_counter
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if guard.0 != day_bucket {
+            *guard = (day_bucket, 0);
+        }
+        if guard.1 >= limit {
+            return false;
+        }
+        guard.1 += 1;
+        true
     }
 
     pub fn config(&self) -> &StickerEngineConfig {
@@ -410,10 +443,12 @@ impl StickerEngine {
                 sha256: st.sha256,
             });
         }
-        if let Ok(Some(entry)) =
-            self.memory
-                .lookup_media_cache_by_unique_id(&scope_key, platform_unique_id, now_ts)
-        {
+        if let Ok(Some(entry)) = self.memory.lookup_media_cache_by_unique_id_ttl(
+            &scope_key,
+            platform_unique_id,
+            self.media_cache_ttl_ms(),
+            now_ts,
+        ) {
             return Some(media_cache_to_hint(entry));
         }
         None
@@ -440,10 +475,12 @@ impl StickerEngine {
                 sha256: st.sha256,
             });
         }
-        if let Ok(Some(entry)) = self
-            .memory
-            .lookup_media_cache_by_sha256(&scope_key, sha256, now_ts)
-        {
+        if let Ok(Some(entry)) = self.memory.lookup_media_cache_by_sha256_ttl(
+            &scope_key,
+            sha256,
+            self.media_cache_ttl_ms(),
+            now_ts,
+        ) {
             return Some(media_cache_to_hint(entry));
         }
         None
@@ -530,10 +567,11 @@ impl StickerEngine {
                 }
             }
         }
-        // 2. Check `media_understanding_cache` in this scope via 128-bit compound dHash
+        // 2. Check `media_understanding_cache` in this scope via 128-bit compound dHash (TTL-filtered)
+        let min_hit_ts = now_ts.saturating_sub(self.media_cache_ttl_ms());
         if let Ok(entries) = self
             .memory
-            .list_media_cache_phashes_in_scope(&scope_key, 200)
+            .list_media_cache_phashes_in_scope_since(&scope_key, min_hit_ts, 200)
         {
             for entry in entries {
                 if let Some(ex_hex) = entry.phash.as_deref()
@@ -737,7 +775,18 @@ impl StickerEngine {
                 .await
                 .map_err(|e| format!("image decode join error: {e}"))??;
 
-        let phash_hex = processed.phash.to_hex();
+        // For degenerate-entropy images (e.g. flat white-background text memes / screenshots),
+        // derive a unique `sha:<28-hex>` storage key so `UNIQUE(scope, phash)` NEVER collides
+        // distinct white-background images and `CompoundPerceptualHash::from_hex` skips them in
+        // fuzzy Hamming scans (dedup strictly on exact `sha256`!).
+        let phash_hex = if processed.phash.is_degenerate_entropy() {
+            format!(
+                "sha:{}",
+                &processed.sha256[..processed.sha256.len().min(28)]
+            )
+        } else {
+            processed.phash.to_hex()
+        };
 
         // Single-flight dedup per `(scope, sha256)` so burst duplicates don't double-process
         let sf_key = (scope_key.clone(), processed.sha256.clone());
@@ -840,12 +889,13 @@ impl StickerEngine {
             }
         }
 
-        // Save unique per-generation file `<scope_sha16>/<phash>_<short_uuid>.<ext>` before DB tx
+        // Save unique per-generation file `<scope_sha16>/<safe_key>_<short_uuid>.<ext>` before DB tx
         let scope_dir = self.sticker_scope_dir(&scope_key);
         fs::create_dir_all(&scope_dir).map_err(|e| format!("create sticker dir failed: {e}"))?;
         let short_id = &uuid::Uuid::new_v4().simple().to_string()[..8];
-        let final_path = scope_dir.join(format!("{phash_hex}_{short_id}.{}", processed.stored_ext));
-        let tmp_path = scope_dir.join(format!("{phash_hex}_{short_id}.tmp"));
+        let file_stem = phash_hex.replace(':', "_");
+        let final_path = scope_dir.join(format!("{file_stem}_{short_id}.{}", processed.stored_ext));
+        let tmp_path = scope_dir.join(format!("{file_stem}_{short_id}.tmp"));
         fs::write(&tmp_path, &processed.stored_bytes)
             .map_err(|e| format!("write sticker temp file failed: {e}"))?;
         if let Err(e) = fs::rename(&tmp_path, &final_path) {
@@ -901,8 +951,9 @@ impl StickerEngine {
         Ok(outcome.inserted_or_merged)
     }
 
-    /// Runs one curation sweep over pending `CANDIDATE` stickers via `LlmTier::Vision`.
-    /// Zero SQLite locks held during Vision HTTP calls; CAS guards prevent recall resurrection.
+    /// Runs one curation sweep over pending `CANDIDATE` stickers via `LlmTier::Vision`,
+    /// executing up to `max_concurrent_curations` (default 2) candidates concurrently via
+    /// `FuturesUnordered` + semaphore. Zero SQLite locks held during Vision HTTP calls.
     pub async fn curate_pending_once(&self, cancel: CancellationToken) -> Result<usize, String> {
         let candidates = self
             .memory
@@ -912,21 +963,41 @@ impl StickerEngine {
             return Ok(0);
         }
 
-        let mut processed_count = 0usize;
+        let mut futs = FuturesUnordered::new();
         for cand in candidates {
-            if cancel.is_cancelled() {
-                break;
-            }
-            let _permit = tokio::select! {
-                _ = cancel.cancelled() => break,
-                p = self.curation_sem.acquire() => match p {
-                    Ok(p) => p,
-                    Err(_) => break,
+            let cancel_c = cancel.clone();
+            futs.push(async move {
+                if cancel_c.is_cancelled() {
+                    return Ok::<bool, String>(false);
                 }
-            };
-            if self.curate_one_candidate(&cand, cancel.clone()).await? {
-                processed_count += 1;
+                let _permit = tokio::select! {
+                    _ = cancel_c.cancelled() => return Ok(false),
+                    p = self.curation_sem.acquire() => match p {
+                        Ok(p) => p,
+                        Err(_) => return Ok(false),
+                    }
+                };
+                self.curate_one_candidate(&cand, cancel_c).await
+            });
+        }
+
+        let mut processed_count = 0usize;
+        let mut first_err: Option<String> = None;
+        while let Some(res) = futs.next().await {
+            match res {
+                Ok(true) => processed_count += 1,
+                Ok(false) => {}
+                Err(e) => {
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                }
             }
+        }
+        if processed_count == 0
+            && let Some(err) = first_err
+        {
+            return Err(err);
         }
         Ok(processed_count)
     }
@@ -951,12 +1022,15 @@ impl StickerEngine {
         }
 
         // Cross-path L2 check: if `media_understanding_cache` already classified this exact
-        // `(scope, sha256)` as `is_complex_detail` (e.g., screenshot/chart/document) AND the
-        // candidate is NOT a native sticker, avoid a redundant Vision curation call.
+        // `(scope, sha256)` as `is_complex_detail` (e.g., dense code screenshot/chart/document)
+        // AND the candidate is NOT a native sticker, avoid a redundant Vision curation call.
         if cand.media_kind != "sticker"
-            && let Ok(Some(cached)) =
-                self.memory
-                    .lookup_media_cache_by_sha256(&cand.scope, &cand.sha256, now_ms())
+            && let Ok(Some(cached)) = self.memory.lookup_media_cache_by_sha256_ttl(
+                &cand.scope,
+                &cand.sha256,
+                self.media_cache_ttl_ms(),
+                now_ms(),
+            )
             && cached.is_complex_detail
         {
             let (_, unlinks) = self
@@ -1077,6 +1151,10 @@ impl StickerEngine {
             data_or_url: processed.thumb_data_uri,
         }];
 
+        if !self.try_consume_daily_vision_quota(now_ms()) {
+            return Ok(false);
+        }
+
         let out = self
             .llm
             .generate_text(GenerateTextInput {
@@ -1131,13 +1209,15 @@ impl StickerEngine {
                         } else {
                             format!("{}（配字：{}）", v.visual_desc.trim(), v.ocr_text.trim())
                         };
-                        // Best-effort bind to latest sighting event_id
-                        if let Ok(Some(ev_id)) =
-                            self.latest_sighting_event(&cand.scope, &cand.phash)
+                        // Bind EVERY recorded sighting event_id (so recalling any sighting wipes accurately)
+                        if let Ok(ev_ids) = self
+                            .memory
+                            .all_sticker_sighting_event_ids(&cand.scope, &cand.phash)
+                            && let Some((first_eid, rest_eids)) = ev_ids.split_first()
                         {
                             let _ = self.record_media_understanding_cache(
                                 &scope_obj,
-                                &ev_id,
+                                first_eid,
                                 &cand.sha256,
                                 cand.platform_unique_id.as_deref(),
                                 Some(&cand.phash),
@@ -1147,6 +1227,9 @@ impl StickerEngine {
                                 Some(&processed.thumb_bytes),
                                 now,
                             );
+                            for eid in rest_eids {
+                                self.bind_media_cache_sighting(&scope_obj, &cand.sha256, eid);
+                            }
                         }
                     }
                     StickerCurationUpdate {
@@ -1347,9 +1430,10 @@ impl StickerEngine {
                 let Some(pack_name) = pack_dir.file_name().and_then(|s| s.to_str()) else {
                     continue;
                 };
-                if !pack_name
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+                if pack_name.starts_with('_')
+                    || !pack_name
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
                 {
                     continue;
                 }
@@ -1396,6 +1480,14 @@ impl StickerEngine {
                     let Ok(proc_img) = process_image_bytes(&bytes, is_anim) else {
                         continue;
                     };
+                    let disk_mime = crate::skills::web_read::sniff_image_mime(&bytes)
+                        .unwrap_or(proc_img.stored_mime.as_str())
+                        .to_string();
+                    let pack_phash = if proc_img.phash.is_degenerate_entropy() {
+                        format!("sha:{}", &proc_img.sha256[..proc_img.sha256.len().min(28)])
+                    } else {
+                        proc_img.phash.to_hex()
+                    };
                     let seg_raw = format!(
                         "{} {} {} {}",
                         item.visual_desc,
@@ -1414,17 +1506,17 @@ impl StickerEngine {
                         forbidden.push("somber".to_string());
                     }
                     upserts.push(CuratedPackUpsert {
-                        phash: proc_img.phash.to_hex(),
+                        phash: pack_phash,
                         sha256: proc_img.sha256,
                         file_path: canon_file.to_string_lossy().to_string(),
                         media_kind: if proc_img.is_animated {
                             "animation".to_string()
-                        } else if proc_img.stored_mime == "image/webp" {
+                        } else if disk_mime == "image/webp" {
                             "sticker".to_string()
                         } else {
                             "photo".to_string()
                         },
-                        mime_type: proc_img.stored_mime,
+                        mime_type: disk_mime,
                         is_animated: proc_img.is_animated,
                         visual_desc: item.visual_desc,
                         ocr_text: item.ocr_text,
@@ -1533,6 +1625,21 @@ impl StickerEngine {
             }
         }
 
+        // 2b. Optional hourly per-scope send cap (`max_sends_per_hour`, default `None`)
+        if input.persist_events
+            && let Some(hourly_cap) = self.cfg.max_sends_per_hour
+        {
+            let hour_ago = input.now_ts.saturating_sub(3_600 * 1_000);
+            if self
+                .memory
+                .count_bot_stickers_since(&scope_key, hour_ago)
+                .unwrap_or(0)
+                >= hourly_cap
+            {
+                return None;
+            }
+        }
+
         // 3. Build allowed candidate scopes (`group/*` + read-only `pack/*`)
         let mut search_scopes = Vec::new();
         if input.scope.is_group() {
@@ -1545,18 +1652,18 @@ impl StickerEngine {
             return None;
         }
 
-        // 4. Per-chat-scope anti-repeat set (`6h` or last `N` sends) — strictly isolated per chat!
+        // 4. Per-chat-scope anti-repeat set (`6h` OR last `N` sends) — strictly isolated per chat!
         let recent_sent: HashSet<String> = if input.persist_events {
             let cutoff = input
                 .now_ts
                 .saturating_sub((self.cfg.anti_repeat_secs as i64).saturating_mul(1_000));
             self.memory
-                .recent_sent_sticker_phashes(&scope_key, self.cfg.anti_repeat_recent_sends)
+                .recent_sent_sticker_phashes_or_since(
+                    &scope_key,
+                    self.cfg.anti_repeat_recent_sends,
+                    cutoff,
+                )
                 .unwrap_or_default()
-                .into_iter()
-                .filter(|(_, ts)| *ts >= cutoff)
-                .map(|(p, _)| p)
-                .collect()
         } else {
             HashSet::new()
         };
@@ -1629,9 +1736,8 @@ impl StickerEngine {
 
         let tempo_str = input.room_tempo.as_str();
         let stance_str = input.primary_stance.as_str();
-        let has_group_candidate = records.keys().any(|(sc, _)| sc.starts_with("group/"));
 
-        let mut scored: Vec<(StickerRecord, f64)> = Vec::new();
+        let mut pre_pack_scored: Vec<(StickerRecord, f64)> = Vec::new();
         for (key, rrf) in rrf_scores {
             let Some(st) = records.remove(&key) else {
                 continue;
@@ -1673,16 +1779,26 @@ impl StickerEngine {
                 1.00
             };
             let w_feedback = (1.0 + 0.12 * eff_feedback).clamp(0.55, 1.35);
-            let w_pack = if has_group_candidate && st.scope.starts_with("pack/") {
-                0.92
-            } else {
-                1.00
-            };
-            let final_score = rrf * w_affect * w_pop * w_fresh * w_feedback * w_pack;
-            if final_score >= self.cfg.min_confidence_floor {
-                scored.push((st, final_score));
+            let base_score = rrf * w_affect * w_pop * w_fresh * w_feedback;
+            if base_score >= self.cfg.min_confidence_floor {
+                pre_pack_scored.push((st, base_score));
             }
         }
+        // Apply `0.92` curated-pack tie-breaker ONLY when at least one group-native meme cleared the floor!
+        let has_group_clearing_floor = pre_pack_scored
+            .iter()
+            .any(|(st, _)| st.scope.starts_with("group/"));
+        let mut scored: Vec<(StickerRecord, f64)> = pre_pack_scored
+            .into_iter()
+            .filter_map(|(st, base)| {
+                let final_score = if has_group_clearing_floor && st.scope.starts_with("pack/") {
+                    base * 0.92
+                } else {
+                    base
+                };
+                (final_score >= self.cfg.min_confidence_floor).then_some((st, final_score))
+            })
+            .collect();
         if scored.is_empty() {
             return None;
         }
@@ -1716,6 +1832,7 @@ impl StickerEngine {
             is_animated: chosen.is_animated,
             vibe_label: Some(input.vibe.trim().chars().take(40).collect::<String>()),
             reply_to_event_id: input.reply_to_event_id.clone(),
+            message_thread_id: input.message_thread_id,
             topic_anchor_event_id: Some(input.primary_event_id.to_string()),
             delay_before_ms: input.delay_before_ms,
         })
@@ -1779,6 +1896,7 @@ impl StickerEngine {
     // Passive 90-Second Social Feedback Loop
     // =========================================================================
 
+    #[allow(clippy::too_many_arguments)]
     pub fn record_bot_sticker_sent(
         &self,
         scope: &ActiveScope,
@@ -1786,6 +1904,7 @@ impl StickerEngine {
         phash: &str,
         sent_msg_id: Option<String>,
         new_platform_ref: Option<&str>,
+        new_media_kind: Option<&str>,
         now_ts: i64,
     ) {
         let chat_scope_key = scope.to_key();
@@ -1795,6 +1914,7 @@ impl StickerEngine {
             phash,
             now_ts,
             new_platform_ref,
+            new_media_kind,
         );
         let mut map = self
             .recent_bot_stickers
@@ -1889,7 +2009,8 @@ impl StickerEngine {
                 if has_stop_cue || neg_stance {
                     state.voted_actors.insert(ev.actor_id.clone());
                     delta = Some(-0.50);
-                } else if elapsed <= AMBIENT_LAUGH_WINDOW_MS
+                } else if (ev.reply_to_event_id.is_none() || targets_sticker)
+                    && elapsed <= AMBIENT_LAUGH_WINDOW_MS
                     && state.intervening_msgs <= AMBIENT_LAUGH_MAX_INTERVENING
                     && state.positive_earned < 0.50
                 {

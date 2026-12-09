@@ -7,7 +7,10 @@
 //! - `PerplexityAgentSearchProvider`: `POST /v1/agent` (`model: "perplexity/sonar"` + `web_search` tool)
 //! - `FallbackSearchRouter`: ordered failover chain (e.g. `searxng` -> `tavily` -> `brave` -> `perplexity`)
 
-use crate::core::seams::{SearchDepth, SearchInput, SearchOutput, SearchResultItem, SearchSeam};
+use crate::core::seams::{
+    SearchDepth, SearchInput, SearchOutput, SearchResultItem, SearchSeam, SearchTimeRange,
+    SearchTopic,
+};
 use async_trait::async_trait;
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
@@ -81,11 +84,20 @@ impl SearchSeam for TavilySearchProvider {
             (SearchDepth::Advanced, _) | (_, SearchDepth::Advanced) => "advanced",
             _ => "basic",
         };
-        let mut req = self.client.post(&self.endpoint).json(&serde_json::json!({
+        let mut payload = serde_json::json!({
             "query": q,
             "max_results": input.max_results.clamp(1, 10),
             "search_depth": depth,
-        }));
+        });
+        if let Some(obj) = payload.as_object_mut() {
+            if input.topic == SearchTopic::News {
+                obj.insert("topic".to_string(), serde_json::json!("news"));
+            }
+            if let Some(tr) = input.time_range {
+                obj.insert("time_range".to_string(), serde_json::json!(tr.as_str()));
+            }
+        }
+        let mut req = self.client.post(&self.endpoint).json(&payload);
         if let Some(key) = self.api_key.as_deref().filter(|k| !k.is_empty()) {
             req = req.bearer_auth(key);
         }
@@ -146,12 +158,15 @@ impl SearchSeam for BraveSearchProvider {
         } else {
             '?'
         };
-        let url = format!(
+        let mut url = format!(
             "{}{sep}q={}&count={}",
             self.endpoint,
             percent_encode_query(q),
             input.max_results.clamp(1, 10)
         );
+        if let Some(tr) = input.time_range {
+            url.push_str(&format!("&freshness={}", tr.brave_freshness()));
+        }
         let req = self
             .client
             .get(&url)
@@ -181,6 +196,7 @@ impl SearchSeam for BraveSearchProvider {
                         title,
                         url,
                         snippet,
+                        published_date: extract_published_date(item),
                     });
                 }
             }
@@ -237,7 +253,13 @@ impl SearchSeam for SearxngSearchProvider {
             format!("{trimmed}/search")
         };
         let sep = if base.contains('?') { '&' } else { '?' };
-        let url = format!("{base}{sep}q={}&format=json", percent_encode_query(q));
+        let mut url = format!("{base}{sep}q={}&format=json", percent_encode_query(q));
+        if input.topic == SearchTopic::News {
+            url.push_str("&categories=news");
+        }
+        if let Some(tr) = input.time_range {
+            url.push_str(&format!("&time_range={}", tr.as_str()));
+        }
         let mut req = self.client.get(&url).header("Accept", "application/json");
         if let Some(key) = self.api_key.as_deref().filter(|k| !k.is_empty()) {
             req = req.bearer_auth(key);
@@ -335,6 +357,7 @@ impl SearchSeam for PerplexityAgentSearchProvider {
                                 title,
                                 url,
                                 snippet,
+                                published_date: extract_published_date(item),
                             });
                         }
                     }
@@ -350,12 +373,14 @@ impl SearchSeam for PerplexityAgentSearchProvider {
                         title: format!("Source {}", idx + 1),
                         url: url.to_string(),
                         snippet: String::new(),
+                        published_date: None,
                     });
                 } else if let Some(url) = c["url"].as_str() {
                     items.push(SearchResultItem {
                         title: c["title"].as_str().unwrap_or("Source").to_string(),
                         url: url.to_string(),
                         snippet: c["snippet"].as_str().unwrap_or("").to_string(),
+                        published_date: extract_published_date(c),
                     });
                 }
             }
@@ -406,6 +431,8 @@ impl SearchSeam for PerplexityAgentSearchProvider {
 struct SearchCacheKey {
     normalized_query: String,
     depth: u8,
+    topic: SearchTopic,
+    time_range: Option<SearchTimeRange>,
     max_results: usize,
 }
 
@@ -429,6 +456,8 @@ fn make_search_cache_key(input: &SearchInput) -> SearchCacheKey {
     SearchCacheKey {
         normalized_query,
         depth,
+        topic: input.topic,
+        time_range: input.time_range,
         max_results: input.max_results.clamp(1, 10),
     }
 }
@@ -592,6 +621,17 @@ async fn send_and_parse_json(
     }
 }
 
+fn extract_published_date(item: &serde_json::Value) -> Option<String> {
+    item["published_date"]
+        .as_str()
+        .or_else(|| item["publishedDate"].as_str())
+        .or_else(|| item["date"].as_str())
+        .or_else(|| item["age"].as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.chars().take(40).collect())
+}
+
 fn extract_standard_items(body: &serde_json::Value, max_results: usize) -> Vec<SearchResultItem> {
     let mut out = Vec::new();
     let arr = body["results"]
@@ -608,11 +648,13 @@ fn extract_standard_items(body: &serde_json::Value, max_results: usize) -> Vec<S
                 .or_else(|| item["description"].as_str())
                 .unwrap_or("")
                 .to_string();
+            let published_date = extract_published_date(item);
             if !url.is_empty() || !snippet.is_empty() || !title.is_empty() {
                 out.push(SearchResultItem {
                     title,
                     url,
                     snippet,
+                    published_date,
                 });
             }
         }
@@ -727,6 +769,8 @@ mod tests {
                 query: "rust 版本".into(),
                 max_results: 3,
                 depth: SearchDepth::Basic,
+                topic: SearchTopic::General,
+                time_range: None,
                 cancel: CancellationToken::new(),
             })
             .await
@@ -753,6 +797,8 @@ mod tests {
                 query: "brave api".into(),
                 max_results: 3,
                 depth: SearchDepth::Basic,
+                topic: SearchTopic::General,
+                time_range: None,
                 cancel: CancellationToken::new(),
             })
             .await
@@ -773,6 +819,8 @@ mod tests {
                 query: "latest rust".into(),
                 max_results: 3,
                 depth: SearchDepth::Advanced,
+                topic: SearchTopic::General,
+                time_range: None,
                 cancel: CancellationToken::new(),
             })
             .await
@@ -784,6 +832,59 @@ mod tests {
         assert_eq!(p_out.items.len(), 1);
         assert_eq!(p_out.items[0].title, "Perplexity Agent Docs");
         assert_eq!(p_out.items[0].url, "https://docs.perplexity.ai/agent");
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn tavily_forwards_topic_time_range_and_extracts_published_date() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured_body = Arc::new(Mutex::new(String::new()));
+        let captured_c = Arc::clone(&captured_body);
+
+        let srv = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = vec![0u8; 16_384];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                if let Some((_, body)) = req.split_once("\r\n\r\n") {
+                    *captured_c.lock().unwrap() = body.to_string();
+                }
+                let body = r#"{"results":[{"title":"US Weekly News","url":"https://reuters.com/us","content":"Latest headline","published_date":"2026-12-08"}]}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let tavily = TavilySearchProvider::new(
+            "tavily-test",
+            format!("http://{addr}/search"),
+            Some("tvly-test".into()),
+            SearchDepth::Basic,
+            Duration::from_secs(5),
+        );
+        let out = tavily
+            .search(SearchInput {
+                query: "US news".into(),
+                max_results: 5,
+                depth: SearchDepth::Basic,
+                topic: SearchTopic::News,
+                time_range: Some(SearchTimeRange::Week),
+                cancel: CancellationToken::new(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(out.items.len(), 1);
+        assert_eq!(out.items[0].published_date.as_deref(), Some("2026-12-08"));
+        let sent_json: serde_json::Value =
+            serde_json::from_str(&captured_body.lock().unwrap()).unwrap();
+        assert_eq!(sent_json["topic"], "news");
+        assert_eq!(sent_json["time_range"], "week");
 
         srv.abort();
     }
@@ -814,6 +915,7 @@ mod tests {
                         title: format!("Result for {}", input.query.trim()),
                         url: "https://example.com/1".to_string(),
                         snippet: "cached snippet".to_string(),
+                        published_date: Some("2026-12-09".to_string()),
                     }],
                     synthesized_answer: None,
                 })
@@ -833,6 +935,8 @@ mod tests {
                     query: "Rust   2026".into(),
                     max_results: 3,
                     depth: SearchDepth::Basic,
+                    topic: SearchTopic::General,
+                    time_range: None,
                     cancel: CancellationToken::new(),
                 })
                 .await
@@ -846,6 +950,8 @@ mod tests {
                 query: "Rust   2026".into(),
                 max_results: 3,
                 depth: SearchDepth::Basic,
+                topic: SearchTopic::General,
+                time_range: None,
                 cancel: CancellationToken::new(),
             })
             .await
@@ -859,6 +965,8 @@ mod tests {
                 query: "  rust 2026 ".into(),
                 max_results: 3,
                 depth: SearchDepth::Basic,
+                topic: SearchTopic::General,
+                time_range: None,
                 cancel: CancellationToken::new(),
             })
             .await
@@ -869,5 +977,23 @@ mod tests {
             "normalized identical query must hit TTL cache"
         );
         assert_eq!(out2.items[0].url, "https://example.com/1");
+
+        // Fourth call with `topic=News` + `time_range=Week` must NOT collide with unfiltered cache entry!
+        let _out3 = router
+            .search(SearchInput {
+                query: "rust 2026".into(),
+                max_results: 3,
+                depth: SearchDepth::Basic,
+                topic: SearchTopic::News,
+                time_range: Some(SearchTimeRange::Week),
+                cancel: CancellationToken::new(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            3,
+            "news + time_range query must use a distinct cache key"
+        );
     }
 }

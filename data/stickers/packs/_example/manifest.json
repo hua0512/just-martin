@@ -1,0 +1,24 @@
+{
+  "packName": "example-curated-pack",
+  "description": "Template curated sticker pack (directories starting with '_' are skipped by StickerEngine::sync_curated_packs; copy to data/stickers/packs/default/ and place real image files alongside manifest.json).",
+  "stickers": [
+    {
+      "file": "cat_speechless.webp",
+      "visualDesc": "一只无语翻白眼的橘猫",
+      "ocrText": "真的会谢",
+      "vibeTags": ["无语", "翻白眼", "吐槽", "离谱"],
+      "usageExample": "群友讲冷笑话或吐槽离谱操作时使用",
+      "emotionFit": ["playful", "lively", "neutral"],
+      "forbiddenTempos": ["somber"]
+    },
+    {
+      "file": "dog_slacking.png",
+      "visualDesc": "戴墨镜端着咖啡摸鱼的柴犬",
+      "ocrText": "准点下班",
+      "vibeTags": ["摸鱼", "打工", "下班", "咖啡"],
+      "usageExample": "群友聊加班摸鱼或快下班时使用",
+      "emotionFit": ["lively", "warm", "playful"],
+      "forbiddenTempos": ["somber"]
+    }
+  ]
+}

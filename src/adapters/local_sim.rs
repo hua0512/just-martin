@@ -42,6 +42,9 @@ pub async fn run_local_sim(
     engine: &SocialEngine,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let adapter = LocalSimAdapter;
+    if let Some(st_eng) = engine.sticker_engine() {
+        let _ = tokio::task::spawn_blocking(move || st_eng.sync_curated_packs()).await;
+    }
     let mut current_scope = ActiveScope::group("local-sim", "dev-group")?;
     let mut current_actor = ("alice".to_string(), "老王".to_string(), TrustTier::Member);
 

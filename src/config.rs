@@ -20,6 +20,13 @@ pub const DEFAULT_LOOP_GUARD_EXEMPT_TRUSTED: bool = true;
 pub const DEFAULT_SLOW_BUDGET_WINDOW_SECS: u64 = 600;
 pub const DEFAULT_SLOW_BUDGET_MAX_PER_SCOPE: usize = 4;
 pub const DEFAULT_SLOW_BUDGET_MAX_PER_ACTOR: usize = 2;
+pub const DEFAULT_MENTION_BARE_ALIASES: bool = false;
+pub const DEFAULT_TIME_GAP_DIVIDER_SECS: u64 = 1_800;
+pub const DEFAULT_DYNAMIC_QUOTE_REPLY: bool = true;
+pub const DEFAULT_MEDIA_CAPTION_ENABLED: bool = true;
+pub const DEFAULT_MEDIA_CAPTION_AMBIENT: bool = false;
+pub const DEFAULT_MEDIA_CAPTION_MAX_CHARS: usize = 60;
+pub const DEFAULT_ZONE3_STEP_CAP: usize = 60;
 
 pub const HARD_CAP_FORWARD_MAX_DEPTH: usize = 6;
 pub const HARD_CAP_FORWARD_MAX_ITEMS: usize = 200;
@@ -35,6 +42,9 @@ pub const HARD_CAP_LOOP_GUARD_BASE_BACKOFF_SECS: u64 = 600;
 pub const HARD_CAP_SLOW_BUDGET_WINDOW_SECS: u64 = 3_600;
 pub const HARD_CAP_SLOW_BUDGET_MAX_PER_SCOPE: usize = 100;
 pub const HARD_CAP_SLOW_BUDGET_MAX_PER_ACTOR: usize = 50;
+pub const HARD_CAP_TIME_GAP_DIVIDER_SECS: u64 = 86_400;
+pub const HARD_CAP_MEDIA_CAPTION_MAX_CHARS: usize = 200;
+pub const HARD_CAP_ZONE3_STEP_CAP: usize = 240;
 
 fn default_forward_max_depth() -> usize {
     DEFAULT_FORWARD_MAX_DEPTH
@@ -83,6 +93,57 @@ fn default_slow_budget_max_per_scope() -> usize {
 }
 fn default_slow_budget_max_per_actor() -> usize {
     DEFAULT_SLOW_BUDGET_MAX_PER_ACTOR
+}
+fn default_mention_bare_aliases() -> bool {
+    DEFAULT_MENTION_BARE_ALIASES
+}
+fn default_time_gap_divider_secs() -> u64 {
+    DEFAULT_TIME_GAP_DIVIDER_SECS
+}
+fn default_dynamic_quote_reply() -> bool {
+    DEFAULT_DYNAMIC_QUOTE_REPLY
+}
+fn default_media_caption_enabled() -> bool {
+    DEFAULT_MEDIA_CAPTION_ENABLED
+}
+fn default_media_caption_ambient() -> bool {
+    DEFAULT_MEDIA_CAPTION_AMBIENT
+}
+fn default_media_caption_max_chars() -> usize {
+    DEFAULT_MEDIA_CAPTION_MAX_CHARS
+}
+fn default_zone3_step_cap() -> usize {
+    DEFAULT_ZONE3_STEP_CAP
+}
+
+/// Rendering format for Zone 3 conversation transcript history:
+/// - `Compact` (default): single outer `<messages>...</messages>` firewall fence per contiguous untrusted run,
+///   with day-boundary `<day>MM-DD</day>` markers, `[HH:MM|#seq|...|@uid name]` headers (system fields
+///   strictly before sanitized display name), and indented continuation lines for multi-line / quote / forward blocks.
+/// - `Xml`: legacy per-message `<msg id="..." t="MM-DD HH:MM" uid="..." tier="..." name="...">...</msg>` tags.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Zone3Format {
+    Xml,
+    #[default]
+    Compact,
+}
+
+impl Zone3Format {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Xml => "xml",
+            Self::Compact => "compact",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "xml" => Some(Self::Xml),
+            "compact" => Some(Self::Compact),
+            _ => None,
+        }
+    }
 }
 
 /// Configurable content, merged-forward, and Vision media budgets.
@@ -144,6 +205,38 @@ pub struct ContentLimits {
     /// Max slow-brain tasks per actor inside `slow_budget_window_secs` (`1..=50`, default `2`).
     #[serde(default = "default_slow_budget_max_per_actor")]
     pub slow_budget_max_per_actor: usize,
+    /// Optional: when `true`, non-forwarded messages mentioning a bot alias (`>= 2` chars, word-bounded
+    /// for ASCII) without leading `@` also set `mentions_bot = true` (default `false`, opt-in globally or per scope).
+    #[serde(default = "default_mention_bare_aliases")]
+    pub mention_bare_aliases: bool,
+    /// Elapsed-time threshold (in seconds) between consecutive Zone 3 messages to emit an immutable
+    /// append-only `<time_gap>` divider (`0` disables; non-zero clamped to `60..=86400`, default `1800` = 30m).
+    #[serde(default = "default_time_gap_divider_secs")]
+    pub time_gap_divider_secs: u64,
+    /// When `true`, suppresses redundant platform quote-reply boxes at send time if the trigger message
+    /// is still the latest visible event in the scope, keeping quotes whenever intervening messages arrived
+    /// or targeting a non-latest burst event (default `true`).
+    #[serde(default = "default_dynamic_quote_reply")]
+    pub dynamic_quote_reply: bool,
+    /// When `true`, asynchronously generates terse visual captions (cached by `(scope, sha256)` + `dHash`)
+    /// after Vision turns and injects recent missing captions read-only into Zone 4 without mutating Zone 3
+    /// (default `true`).
+    #[serde(default = "default_media_caption_enabled")]
+    pub media_caption_enabled: bool,
+    /// Optional: when `true` (and `media_caption_enabled` is `true`), also runs low-cost background visual
+    /// captioning on unaddressed ignored group images from `>= Member` actors (default `false`, opt-in).
+    #[serde(default = "default_media_caption_ambient")]
+    pub media_caption_ambient: bool,
+    /// Max characters kept for each hash-cached short visual caption (`20..=200`, default `60`).
+    #[serde(default = "default_media_caption_max_chars")]
+    pub media_caption_max_chars: usize,
+    /// Max visible events kept in the Zone 3 chunked step-compaction window (`12..=240`, default `60`;
+    /// step stride is `2/3 * zone3_step_cap`, so `120` slides every 80 events for busy high-frequency groups).
+    #[serde(default = "default_zone3_step_cap")]
+    pub zone3_step_cap: usize,
+    /// Rendering format for Zone 3 transcript messages (`"compact"` default | `"xml"` legacy per-message XML).
+    #[serde(default)]
+    pub zone3_format: Zone3Format,
 }
 
 impl Default for ContentLimits {
@@ -166,6 +259,14 @@ impl Default for ContentLimits {
             slow_budget_window_secs: DEFAULT_SLOW_BUDGET_WINDOW_SECS,
             slow_budget_max_per_scope: DEFAULT_SLOW_BUDGET_MAX_PER_SCOPE,
             slow_budget_max_per_actor: DEFAULT_SLOW_BUDGET_MAX_PER_ACTOR,
+            mention_bare_aliases: DEFAULT_MENTION_BARE_ALIASES,
+            time_gap_divider_secs: DEFAULT_TIME_GAP_DIVIDER_SECS,
+            dynamic_quote_reply: DEFAULT_DYNAMIC_QUOTE_REPLY,
+            media_caption_enabled: DEFAULT_MEDIA_CAPTION_ENABLED,
+            media_caption_ambient: DEFAULT_MEDIA_CAPTION_AMBIENT,
+            media_caption_max_chars: DEFAULT_MEDIA_CAPTION_MAX_CHARS,
+            zone3_step_cap: DEFAULT_ZONE3_STEP_CAP,
+            zone3_format: Zone3Format::Compact,
         }
     }
 }
@@ -209,6 +310,22 @@ pub struct ContentLimitsOverride {
     pub slow_budget_max_per_scope: Option<usize>,
     #[serde(default)]
     pub slow_budget_max_per_actor: Option<usize>,
+    #[serde(default)]
+    pub mention_bare_aliases: Option<bool>,
+    #[serde(default)]
+    pub time_gap_divider_secs: Option<u64>,
+    #[serde(default)]
+    pub dynamic_quote_reply: Option<bool>,
+    #[serde(default)]
+    pub media_caption_enabled: Option<bool>,
+    #[serde(default)]
+    pub media_caption_ambient: Option<bool>,
+    #[serde(default)]
+    pub media_caption_max_chars: Option<usize>,
+    #[serde(default)]
+    pub zone3_step_cap: Option<usize>,
+    #[serde(default)]
+    pub zone3_format: Option<Zone3Format>,
 }
 
 impl ContentLimitsOverride {
@@ -265,6 +382,30 @@ impl ContentLimitsOverride {
         if child.slow_budget_max_per_actor.is_some() {
             self.slow_budget_max_per_actor = child.slow_budget_max_per_actor;
         }
+        if child.mention_bare_aliases.is_some() {
+            self.mention_bare_aliases = child.mention_bare_aliases;
+        }
+        if child.time_gap_divider_secs.is_some() {
+            self.time_gap_divider_secs = child.time_gap_divider_secs;
+        }
+        if child.dynamic_quote_reply.is_some() {
+            self.dynamic_quote_reply = child.dynamic_quote_reply;
+        }
+        if child.media_caption_enabled.is_some() {
+            self.media_caption_enabled = child.media_caption_enabled;
+        }
+        if child.media_caption_ambient.is_some() {
+            self.media_caption_ambient = child.media_caption_ambient;
+        }
+        if child.media_caption_max_chars.is_some() {
+            self.media_caption_max_chars = child.media_caption_max_chars;
+        }
+        if child.zone3_step_cap.is_some() {
+            self.zone3_step_cap = child.zone3_step_cap;
+        }
+        if child.zone3_format.is_some() {
+            self.zone3_format = child.zone3_format;
+        }
     }
 }
 
@@ -314,6 +455,21 @@ impl ContentLimits {
             slow_budget_max_per_actor: self
                 .slow_budget_max_per_actor
                 .clamp(1, HARD_CAP_SLOW_BUDGET_MAX_PER_ACTOR),
+            mention_bare_aliases: self.mention_bare_aliases,
+            time_gap_divider_secs: if self.time_gap_divider_secs == 0 {
+                0
+            } else {
+                self.time_gap_divider_secs
+                    .clamp(60, HARD_CAP_TIME_GAP_DIVIDER_SECS)
+            },
+            dynamic_quote_reply: self.dynamic_quote_reply,
+            media_caption_enabled: self.media_caption_enabled,
+            media_caption_ambient: self.media_caption_ambient,
+            media_caption_max_chars: self
+                .media_caption_max_chars
+                .clamp(20, HARD_CAP_MEDIA_CAPTION_MAX_CHARS),
+            zone3_step_cap: self.zone3_step_cap.clamp(12, HARD_CAP_ZONE3_STEP_CAP),
+            zone3_format: self.zone3_format,
         }
     }
 
@@ -369,6 +525,30 @@ impl ContentLimits {
         }
         if let Some(v) = ov.slow_budget_max_per_actor {
             next.slow_budget_max_per_actor = v;
+        }
+        if let Some(v) = ov.mention_bare_aliases {
+            next.mention_bare_aliases = v;
+        }
+        if let Some(v) = ov.time_gap_divider_secs {
+            next.time_gap_divider_secs = v;
+        }
+        if let Some(v) = ov.dynamic_quote_reply {
+            next.dynamic_quote_reply = v;
+        }
+        if let Some(v) = ov.media_caption_enabled {
+            next.media_caption_enabled = v;
+        }
+        if let Some(v) = ov.media_caption_ambient {
+            next.media_caption_ambient = v;
+        }
+        if let Some(v) = ov.media_caption_max_chars {
+            next.media_caption_max_chars = v;
+        }
+        if let Some(v) = ov.zone3_step_cap {
+            next.zone3_step_cap = v;
+        }
+        if let Some(v) = ov.zone3_format {
+            next.zone3_format = v;
         }
         next.sanitized()
     }
@@ -435,6 +615,16 @@ impl ContentLimits {
             slow_budget_window_secs: parse_u64("JUST_MARTIN_SLOW_BUDGET_WINDOW_SECS"),
             slow_budget_max_per_scope: parse_usize("JUST_MARTIN_SLOW_BUDGET_MAX_PER_SCOPE"),
             slow_budget_max_per_actor: parse_usize("JUST_MARTIN_SLOW_BUDGET_MAX_PER_ACTOR"),
+            mention_bare_aliases: parse_bool("JUST_MARTIN_MENTION_BARE_ALIASES"),
+            time_gap_divider_secs: parse_u64("JUST_MARTIN_TIME_GAP_DIVIDER_SECS"),
+            dynamic_quote_reply: parse_bool("JUST_MARTIN_DYNAMIC_QUOTE_REPLY"),
+            media_caption_enabled: parse_bool("JUST_MARTIN_MEDIA_CAPTION_ENABLED"),
+            media_caption_ambient: parse_bool("JUST_MARTIN_MEDIA_CAPTION_AMBIENT"),
+            media_caption_max_chars: parse_usize("JUST_MARTIN_MEDIA_CAPTION_MAX_CHARS"),
+            zone3_step_cap: parse_usize("JUST_MARTIN_ZONE3_STEP_CAP"),
+            zone3_format: get_env("JUST_MARTIN_ZONE3_FORMAT")
+                .as_deref()
+                .and_then(Zone3Format::parse),
         };
         self.apply_override(&ov)
     }
@@ -1286,20 +1476,46 @@ mod tests {
             "JUST_MARTIN_VISION_MAX_IMAGES" => Some("999".to_string()),
             "JUST_MARTIN_LOOP_GUARD_ENABLED" => Some("false".to_string()),
             "JUST_MARTIN_SLOW_BUDGET_MAX_PER_ACTOR" => Some("6".to_string()),
+            "JUST_MARTIN_TIME_GAP_DIVIDER_SECS" => Some("0".to_string()),
+            "JUST_MARTIN_DYNAMIC_QUOTE_REPLY" => Some("false".to_string()),
+            "JUST_MARTIN_MEDIA_CAPTION_AMBIENT" => Some("true".to_string()),
+            "JUST_MARTIN_MEDIA_CAPTION_MAX_CHARS" => Some("999".to_string()),
+            "JUST_MARTIN_ZONE3_STEP_CAP" => Some("500".to_string()),
+            "JUST_MARTIN_ZONE3_FORMAT" => Some("xml".to_string()),
             _ => None,
         });
         assert_eq!(overridden.vision_max_images, HARD_CAP_VISION_MAX_IMAGES);
         assert!(!overridden.loop_guard_enabled);
         assert_eq!(overridden.slow_budget_max_per_actor, 6);
         assert_eq!(overridden.effective_decision_max_images(), 3);
+        assert_eq!(overridden.time_gap_divider_secs, 0);
+        assert!(!overridden.dynamic_quote_reply);
+        assert!(overridden.media_caption_enabled);
+        assert!(overridden.media_caption_ambient);
+        assert_eq!(
+            overridden.media_caption_max_chars,
+            HARD_CAP_MEDIA_CAPTION_MAX_CHARS
+        );
+        assert_eq!(overridden.zone3_step_cap, HARD_CAP_ZONE3_STEP_CAP);
+        assert_eq!(overridden.zone3_format, Zone3Format::Xml);
 
         // When decisionMaxImages exceeds visionMaxImages, effective_decision_max_images clamps to visionMaxImages
         let scope_ov = ContentLimitsOverride {
             vision_max_images: Some(2),
+            time_gap_divider_secs: Some(30),
+            dynamic_quote_reply: Some(true),
+            media_caption_max_chars: Some(10),
+            zone3_step_cap: Some(4),
+            zone3_format: Some(Zone3Format::Compact),
             ..Default::default()
         };
         let applied = overridden.apply_override(&scope_ov);
         assert_eq!(applied.vision_max_images, 2);
         assert_eq!(applied.effective_decision_max_images(), 2);
+        assert_eq!(applied.time_gap_divider_secs, 60);
+        assert!(applied.dynamic_quote_reply);
+        assert_eq!(applied.media_caption_max_chars, 20);
+        assert_eq!(applied.zone3_step_cap, 12);
+        assert_eq!(applied.zone3_format, Zone3Format::Compact);
     }
 }

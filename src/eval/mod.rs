@@ -918,3 +918,394 @@ impl LlmSeam for EvalScriptedLlm {
         })
     }
 }
+
+#[derive(Debug, Clone)]
+pub struct DriftCacheEvalSummary {
+    pub turns_run: usize,
+    pub zone1_byte_identical: bool,
+    pub zone2_byte_identical: bool,
+    pub zone3_prefix_monotonic: bool,
+    pub proactive_prefix_identical: bool,
+    pub voice_anchor_zone4_only: bool,
+    pub corrective_zone4_only: bool,
+    pub passed: usize,
+    pub total: usize,
+    pub failures: Vec<String>,
+}
+
+impl DriftCacheEvalSummary {
+    pub fn format_report(&self) -> String {
+        let mut out = format!(
+            "Multi-Turn Drift & Prompt-Cache Eval: {}/{} passed (turns={}, zone1_exact={}, zone2_exact={}, zone3_monotonic={}, proactive_prefix_exact={}, anchor_z4={}, corrective_z4={})",
+            self.passed,
+            self.total,
+            self.turns_run,
+            self.zone1_byte_identical,
+            self.zone2_byte_identical,
+            self.zone3_prefix_monotonic,
+            self.proactive_prefix_identical,
+            self.voice_anchor_zone4_only,
+            self.corrective_zone4_only,
+        );
+        for f in &self.failures {
+            out.push_str(&format!("\n  FAIL: {f}"));
+        }
+        out
+    }
+}
+
+/// Verifies multi-turn persona drift anchoring (`[VOICE_ANCHOR]` & `[CORRECTIVE]`) and strict
+/// Zone 1 / Zone 2 / Zone 3 Prefix KV-Cache invariance across a 12-turn group dialogue + proactive
+/// check-in turn (RFC-0001 §7 & §8).
+pub async fn run_drift_and_cache_eval()
+-> Result<DriftCacheEvalSummary, Box<dyn std::error::Error + Send + Sync>> {
+    use crate::harness::firewall::ScopeFirewall;
+    use crate::memory::store::ScopedMemoryStore;
+    use crate::persona::PersonaRegistry;
+
+    struct AlwaysReplyAndProactiveDecision;
+    #[async_trait]
+    impl DecisionSeam for AlwaysReplyAndProactiveDecision {
+        fn provider_id(&self) -> &str {
+            "eval-drift-cache-decision"
+        }
+        fn capabilities(&self) -> &DecisionCapabilities {
+            static CAPS: DecisionCapabilities = DecisionCapabilities {
+                supports_native_batch: true,
+                max_batch_questions: 8,
+                supports_vision: false,
+                supports_structured_input: true,
+                locality: Locality::InProcess,
+            };
+            &CAPS
+        }
+        async fn evaluate(
+            &self,
+            input: DecisionEvalInput,
+        ) -> Result<DecisionEvalOutput, SeamError> {
+            let mut answers = HashMap::new();
+            for q in &input.questions {
+                match q {
+                    DecisionQuestion::Choice { name, .. } if name == "gate_action" => {
+                        let mut probs = HashMap::new();
+                        probs.insert("REPLY_FAST".into(), 0.96);
+                        probs.insert("IGNORE".into(), 0.04);
+                        answers.insert(
+                            name.clone(),
+                            DecisionAnswer::Choice {
+                                status: AnswerStatus::Ok,
+                                choice: "REPLY_FAST".into(),
+                                raw_probabilities: probs.clone(),
+                                calibrated_probabilities: probs,
+                                entropy: 0.1,
+                            },
+                        );
+                    }
+                    DecisionQuestion::Predicate { name, .. } if name == "should_initiate" => {
+                        answers.insert(
+                            name.clone(),
+                            DecisionAnswer::Predicate {
+                                status: AnswerStatus::Ok,
+                                raw_probability: 0.90,
+                                calibrated_probability: 0.90,
+                                unassigned_mass: Some(0.0),
+                            },
+                        );
+                    }
+                    DecisionQuestion::Predicate { name, .. } => {
+                        answers.insert(
+                            name.clone(),
+                            DecisionAnswer::Predicate {
+                                status: AnswerStatus::Ok,
+                                raw_probability: 0.10,
+                                calibrated_probability: 0.10,
+                                unassigned_mass: Some(0.0),
+                            },
+                        );
+                    }
+                    DecisionQuestion::Choice { name, options, .. } => {
+                        let choice = options.first().cloned().unwrap_or_default();
+                        let mut probs = HashMap::new();
+                        probs.insert(choice.clone(), 0.9);
+                        answers.insert(
+                            name.clone(),
+                            DecisionAnswer::Choice {
+                                status: AnswerStatus::Ok,
+                                choice,
+                                raw_probabilities: probs.clone(),
+                                calibrated_probabilities: probs,
+                                entropy: 0.1,
+                            },
+                        );
+                    }
+                    DecisionQuestion::Score { name, .. } => {
+                        answers.insert(
+                            name.clone(),
+                            DecisionAnswer::Score {
+                                status: AnswerStatus::Ok,
+                                score: 0.2,
+                                level_probabilities: HashMap::new(),
+                            },
+                        );
+                    }
+                }
+            }
+            Ok(DecisionEvalOutput {
+                answers,
+                latency_ms: 2,
+                provider_used: self.provider_id().to_string(),
+                degraded_reason: None,
+            })
+        }
+    }
+
+    struct DriftInjectingLlm {
+        turn_counter: std::sync::atomic::AtomicUsize,
+    }
+    #[async_trait]
+    impl LlmSeam for DriftInjectingLlm {
+        async fn generate_text(
+            &self,
+            _input: GenerateTextInput,
+        ) -> Result<GenerateTextOutput, SeamError> {
+            let n = self.turn_counter.fetch_add(1, Ordering::SeqCst);
+            // Turn #2 deliberately emits a slop/list drift so Turn #3 must inject `[CORRECTIVE]` in Zone 4!
+            let text = if n == 2 {
+                "好的！这是一个很好的问题，\n1. 第一点\n2. 第二点\n3. 第三点".to_string()
+            } else {
+                format!("第 {} 轮自然回复，聊得挺顺的。", n + 1)
+            };
+            Ok(GenerateTextOutput {
+                text,
+                usage: TokenUsage {
+                    input_tokens: 200,
+                    cached_tokens: 180,
+                    output_tokens: 20,
+                },
+            })
+        }
+    }
+
+    let tmp_dir =
+        std::env::temp_dir().join(format!("just-martin-drift-eval-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp_dir)?;
+    let fw = ScopeFirewall::default();
+    let store = Arc::new(ScopedMemoryStore::open(
+        tmp_dir.join("drift.db"),
+        tmp_dir.join("wiki"),
+        fw.clone(),
+    )?);
+    let capture = Arc::new(PromptCapturingLlm::new(Arc::new(DriftInjectingLlm {
+        turn_counter: std::sync::atomic::AtomicUsize::new(0),
+    })));
+    let router = Arc::new(DecisionRouter::new(
+        vec![Arc::new(AlwaysReplyAndProactiveDecision)],
+        Duration::from_millis(200),
+    ));
+    let mut persona = PersonaRegistry::neutral_fallback("你是马丁，自然克制的群友。".into());
+    persona.manifest.voice_policy.reinforce_every_n_turns = 5;
+    let engine = SocialEngine::new(
+        fw,
+        Arc::clone(&store),
+        router,
+        Arc::clone(&capture) as Arc<dyn LlmSeam>,
+        "你是马丁，自然克制的群友。".into(),
+    )
+    .with_persona(persona);
+
+    let group = ActiveScope::group("qq", "7777")?;
+    let base_ts = 1_700_049_600_000_i64; // 12:00 UTC daytime
+    let turns = 12usize;
+    for i in 0..turns {
+        let ts = base_ts + (i as i64) * 90_000;
+        let frame = EventFrame {
+            frame_id: format!("f-drift-{i}"),
+            platform: "qq".into(),
+            scope: group.clone(),
+            channel_id: "7777".into(),
+            started_at: ts,
+            closed_at: ts,
+            events: vec![InboundEvent {
+                event_id: format!("ev-drift-{i}"),
+                seq: None,
+                ts,
+                platform: "qq".into(),
+                scope: group.clone(),
+                channel_id: "7777".into(),
+                actor_id: format!("u{}", i % 3),
+                actor_name: format!("群友{}", i % 3),
+                trust_tier: TrustTier::Member,
+                kind: InboundEventKind::Message,
+                text: Some(format!("@martin 聊聊第 {i} 个日常话题")),
+                reply_to_event_id: None,
+                target_event_id: None,
+                mentions_bot: true,
+                attachments: Vec::new(),
+                reply_context: None,
+                forward_context: None,
+                media_group_id: None,
+            }],
+        };
+        let _ = engine
+            .handle_frame(&frame, None, true, CancellationToken::new())
+            .await?;
+    }
+
+    // Add one trailing human message without a bot reply, then run a proactive check-in on a
+    // future 12:00 UTC daytime slot (strictly after `commit_outbound_delivery`'s wall-clock `bot_reply` ts)
+    // so proactive check-in tests exact Zone 1–3 prefix sharing with regular turns!
+    let now_wall = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as i64;
+    let proactive_ts = ((now_wall / 86_400_000) + 2) * 86_400_000 + 12 * 3_600_000;
+    let last_human_ts = proactive_ts - 8 * 3_600_000;
+    store.append_inbound_event(
+        &InboundEvent {
+            event_id: "ev-drift-idle".into(),
+            seq: None,
+            ts: last_human_ts,
+            platform: "qq".into(),
+            scope: group.clone(),
+            channel_id: "7777".into(),
+            actor_id: "u0".into(),
+            actor_name: "群友0".into(),
+            trust_tier: TrustTier::Member,
+            kind: InboundEventKind::Message,
+            text: Some("明天早上继续看这个 bug".into()),
+            reply_to_event_id: None,
+            target_event_id: None,
+            mentions_bot: false,
+            attachments: Vec::new(),
+            reply_context: None,
+            forward_context: None,
+            media_group_id: None,
+        },
+        0.5,
+    )?;
+    let _ = engine
+        .evaluate_proactive_turn(
+            &group,
+            "7777",
+            last_human_ts,
+            proactive_ts,
+            23,
+            9,
+            CancellationToken::new(),
+        )
+        .await?;
+
+    let captured = capture.take();
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+
+    let mut failures = Vec::new();
+    let have_all = captured.len() == turns + 1;
+    if !have_all {
+        failures.push(format!(
+            "expected {} captured prompts (12 turns + 1 proactive), got {}",
+            turns + 1,
+            captured.len()
+        ));
+    }
+
+    let zone1_byte_identical = have_all
+        && captured
+            .iter()
+            .all(|p| p.static_prefix == captured[0].static_prefix);
+    let zone2_byte_identical = have_all
+        && captured
+            .iter()
+            .all(|p| p.low_freq_memory_block == captured[0].low_freq_memory_block);
+
+    // Zone 3 must be strictly prefix-monotonic across all 12 turns inside the 60-event step window
+    let mut zone3_prefix_monotonic = have_all;
+    if have_all {
+        for i in 0..(turns - 1) {
+            let prev = &captured[i].transcript_turns;
+            let next = &captured[i + 1].transcript_turns;
+            // Every prior complete turn (except possibly a trailing merged user turn) stays byte-identical
+            let stable_prefix_len = prev.len().saturating_sub(1);
+            if next.len() < prev.len() || prev[..stable_prefix_len] != next[..stable_prefix_len] {
+                zone3_prefix_monotonic = false;
+                failures.push(format!(
+                    "Zone 3 prefix mutated between turn {i} (len {}) and turn {} (len {})",
+                    prev.len(),
+                    i + 1,
+                    next.len()
+                ));
+                break;
+            }
+        }
+    }
+
+    let proactive_prefix_identical = have_all
+        && captured[turns].static_prefix == captured[0].static_prefix
+        && captured[turns].low_freq_memory_block == captured[0].low_freq_memory_block
+        && captured[turns].transcript_turns.len() >= captured[turns - 1].transcript_turns.len()
+        && captured[turns].transcript_turns[..captured[turns - 1].transcript_turns.len()]
+            == captured[turns - 1].transcript_turns[..]
+        && captured[turns]
+            .transient_tail
+            .contains("<proactive_trigger");
+
+    let voice_anchor_zone4_only = have_all
+        && captured
+            .iter()
+            .any(|p| p.transient_tail.contains("[VOICE_ANCHOR]"))
+        && captured.iter().all(|p| {
+            !p.static_prefix.contains("[VOICE_ANCHOR]")
+                && !p.low_freq_memory_block.contains("[VOICE_ANCHOR]")
+        });
+    let corrective_zone4_only = have_all
+        && captured[3].transient_tail.contains("[CORRECTIVE]")
+        && captured.iter().all(|p| {
+            !p.static_prefix.contains("[CORRECTIVE]")
+                && !p.low_freq_memory_block.contains("[CORRECTIVE]")
+        });
+
+    let checks = [
+        ("zone1_byte_identical", zone1_byte_identical),
+        ("zone2_byte_identical", zone2_byte_identical),
+        ("zone3_prefix_monotonic", zone3_prefix_monotonic),
+        ("proactive_prefix_identical", proactive_prefix_identical),
+        ("voice_anchor_zone4_only", voice_anchor_zone4_only),
+        ("corrective_zone4_only", corrective_zone4_only),
+    ];
+    let mut passed = 0usize;
+    for (label, ok) in checks {
+        if ok {
+            passed += 1;
+        } else {
+            failures.push(format!("check `{label}` failed"));
+        }
+    }
+
+    Ok(DriftCacheEvalSummary {
+        turns_run: turns,
+        zone1_byte_identical,
+        zone2_byte_identical,
+        zone3_prefix_monotonic,
+        proactive_prefix_identical,
+        voice_anchor_zone4_only,
+        corrective_zone4_only,
+        passed,
+        total: checks.len(),
+        failures,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn multi_turn_drift_and_prompt_cache_invariance_eval_passes() {
+        let summary = run_drift_and_cache_eval().await.unwrap();
+        assert_eq!(
+            summary.passed,
+            summary.total,
+            "drift/cache eval failed: {}",
+            summary.format_report()
+        );
+    }
+}

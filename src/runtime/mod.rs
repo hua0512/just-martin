@@ -15,6 +15,7 @@ use crate::harness::scheduler::{ChannelScheduler, DebounceConfig, ScheduledFrame
 use crate::memory::dreaming::DreamingRunner;
 use crate::memory::embedding::EmbeddingIndexer;
 use crate::memory::store::{ReplyLookup, ScopedMemoryStore};
+use async_trait::async_trait;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -23,6 +24,39 @@ use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
 const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[derive(Debug, Clone)]
+pub struct ProactiveConfig {
+    /// Global opt-in default for low-frequency proactive check-ins (`false` by default;
+    /// individual scopes can opt in or opt out via `proactiveEnabled` in their mask JSON).
+    pub enabled: bool,
+    /// Polling cadence for checking idle candidate scopes (`None` disables the poller completely).
+    pub poll_interval: Option<Duration>,
+    /// Minimum silence duration since the last human message before a check-in is considered (default 6h).
+    pub min_idle_secs: u64,
+    /// Maximum silence duration (avoid necroing dead/abandoned chats, default 72h).
+    pub max_idle_secs: u64,
+    /// Minimum cooldown between proactive check-ins in the same scope (default 24h).
+    pub cooldown_secs: u64,
+    /// Quiet-hours start hour in scope local timezone (`0..24`, default 23).
+    pub quiet_start_hour: u8,
+    /// Quiet-hours end hour in scope local timezone (`0..24`, default 9).
+    pub quiet_end_hour: u8,
+}
+
+impl Default for ProactiveConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            poll_interval: Some(Duration::from_secs(600)),
+            min_idle_secs: 6 * 3_600,
+            max_idle_secs: 72 * 3_600,
+            cooldown_secs: 24 * 3_600,
+            quiet_start_hour: 23,
+            quiet_end_hour: 9,
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct RuntimeConfig {
@@ -40,6 +74,8 @@ pub struct RuntimeConfig {
     /// Further frames wait their turn, so a burst across many chats shows up as latency instead
     /// of a stampede of provider calls and rate-limit failures. Recalls never wait.
     pub max_concurrent_frames: usize,
+    /// Controlled low-frequency proactive engagement configuration (RFC-0001 §4/§9).
+    pub proactive: ProactiveConfig,
 }
 
 impl Default for RuntimeConfig {
@@ -53,6 +89,7 @@ impl Default for RuntimeConfig {
             shadow: false,
             live_allow_scopes: None,
             max_concurrent_frames: 16,
+            proactive: ProactiveConfig::default(),
         }
     }
 }
@@ -64,6 +101,99 @@ struct ActiveSlowEntry {
 }
 
 type ActiveSlowMap = Arc<Mutex<HashMap<(String, String), ActiveSlowEntry>>>;
+
+/// RAII guard keeping active in-flight frame scopes tracked so background proactive check-ins
+/// never interleave with live inbound conversation handling.
+struct InFlightScopeGuard {
+    map: Arc<Mutex<HashMap<String, usize>>>,
+    scope_key: String,
+}
+
+impl InFlightScopeGuard {
+    fn enter(map: Arc<Mutex<HashMap<String, usize>>>, scope_key: String) -> Self {
+        {
+            let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+            *guard.entry(scope_key.clone()).or_insert(0) += 1;
+        }
+        Self { map, scope_key }
+    }
+}
+
+impl Drop for InFlightScopeGuard {
+    fn drop(&mut self) {
+        let mut guard = self.map.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cnt) = guard.get_mut(&self.scope_key) {
+            if *cnt <= 1 {
+                guard.remove(&self.scope_key);
+            } else {
+                *cnt -= 1;
+            }
+        }
+    }
+}
+
+/// RAII guard keeping slow-task recall cancellation keys registered across the ENTIRE
+/// detached slow lifecycle (worker execution, voice folding, text delivery, extra bubbles,
+/// and delayed follow-up sticker delivery) so a Recall during delivery/delay always cancels!
+struct SlowCancelMapGuard {
+    map: ActiveSlowMap,
+    keys: Vec<(String, String)>,
+}
+
+impl Drop for SlowCancelMapGuard {
+    fn drop(&mut self) {
+        let mut guard = self.map.lock().unwrap_or_else(|e| e.into_inner());
+        for key in &self.keys {
+            guard.remove(key);
+        }
+    }
+}
+
+/// Platform adapter capable of driving its own live inbound transport loop
+/// (Telegram long-polling, OneBot v11 WebSocket, Discord Gateway v10, or custom adapters).
+#[async_trait]
+pub trait LiveAdapter: AdapterSeam {
+    async fn run_ingress(
+        self: Arc<Self>,
+        handle: RuntimeHandle,
+        shutdown: CancellationToken,
+    ) -> Result<(), SeamError>;
+}
+
+#[async_trait]
+impl LiveAdapter for crate::adapters::telegram::TelegramAdapter {
+    async fn run_ingress(
+        self: Arc<Self>,
+        handle: RuntimeHandle,
+        shutdown: CancellationToken,
+    ) -> Result<(), SeamError> {
+        self.run_polling_loop(handle, shutdown).await;
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl LiveAdapter for crate::adapters::onebot_v11::OneBotV11Adapter {
+    async fn run_ingress(
+        self: Arc<Self>,
+        handle: RuntimeHandle,
+        shutdown: CancellationToken,
+    ) -> Result<(), SeamError> {
+        self.run_ws_loop(handle, shutdown).await
+    }
+}
+
+#[async_trait]
+impl LiveAdapter for crate::adapters::discord::DiscordAdapter {
+    async fn run_ingress(
+        self: Arc<Self>,
+        handle: RuntimeHandle,
+        shutdown: CancellationToken,
+    ) -> Result<(), SeamError> {
+        self.run_gateway_loop(handle, shutdown).await;
+        Ok(())
+    }
+}
 
 /// Cloneable ingress handle used by platform adapters (`Telegram`, `OneBot v11`, `LocalSim`)
 /// to feed inbound events into `ChannelScheduler` and cancel matching detached slow tasks on authorized `Recall`.
@@ -114,6 +244,24 @@ impl RuntimeHandle {
             .await
             .ok()
             .and_then(Result::ok)
+    }
+
+    /// Resolves `(scope, actor_id)` for a persisted event by `(platform, channel_id, event_id)`
+    /// off the Tokio async worker (used by Discord DM `MESSAGE_DELETE` after restarts).
+    pub async fn lookup_event_scope_and_actor(
+        &self,
+        platform: String,
+        channel_id: String,
+        event_id: String,
+    ) -> Option<(ActiveScope, String)> {
+        let mem = Arc::clone(&self.memory);
+        tokio::task::spawn_blocking(move || {
+            mem.lookup_event_scope_and_actor(&platform, &channel_id, &event_id)
+        })
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .flatten()
     }
 
     /// Fire-and-forget secondary alias recording (e.g. QQ `sender.nickname` when group card
@@ -192,6 +340,7 @@ fn cancel_matching_slow_entry(
 pub struct AgentRuntime {
     engine: Arc<SocialEngine>,
     adapter: Arc<dyn AdapterSeam>,
+    scheduler: ChannelScheduler,
     rx: mpsc::UnboundedReceiver<ScheduledFrame>,
     active_slow_cancels: ActiveSlowMap,
     cfg: RuntimeConfig,
@@ -206,7 +355,7 @@ impl AgentRuntime {
         let (scheduler, rx) = ChannelScheduler::new(cfg.debounce.clone(), engine.firewall.clone());
         let active_slow_cancels: ActiveSlowMap = Arc::new(Mutex::new(HashMap::new()));
         let handle = RuntimeHandle {
-            scheduler,
+            scheduler: scheduler.clone(),
             firewall: engine.firewall.clone(),
             memory: Arc::clone(&engine.memory),
             stickers: engine.sticker_engine(),
@@ -215,6 +364,7 @@ impl AgentRuntime {
         let runtime = Self {
             engine,
             adapter,
+            scheduler,
             rx,
             active_slow_cancels,
             cfg,
@@ -324,6 +474,51 @@ impl AgentRuntime {
             })
         });
 
+        // Track scopes with active inbound frames so proactive check-ins never collide with live turns.
+        let in_flight_scopes: Arc<Mutex<HashMap<String, usize>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+
+        // 2e. Controlled Low-Frequency Proactive Engagement Poller (opt-in global or per-scope mask)
+        let proactive_handle = self
+            .cfg
+            .proactive
+            .poll_interval
+            .filter(|p| !p.is_zero() && !self.cfg.shadow)
+            .map(|period| {
+                let engine = Arc::clone(&self.engine);
+                let adapter = Arc::clone(&self.adapter);
+                let cancel = shutdown.clone();
+                let retries = self.cfg.send_max_retries;
+                let live_allow = self.cfg.live_allow_scopes.clone();
+                let proactive_cfg = self.cfg.proactive.clone();
+                let in_flight = Arc::clone(&in_flight_scopes);
+                tokio::spawn(async move {
+                    let mut ticker = tokio::time::interval(period);
+                    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                    ticker.tick().await;
+                    loop {
+                        tokio::select! {
+                            _ = cancel.cancelled() => break,
+                            _ = ticker.tick() => {
+                                if let Err(e) = dispatch_proactive_checkins(
+                                    &engine,
+                                    &adapter,
+                                    &proactive_cfg,
+                                    retries,
+                                    live_allow.as_ref(),
+                                    &in_flight,
+                                    &cancel,
+                                )
+                                .await
+                                {
+                                    tracing::warn!(error = %e, "proactive checkin poll tick failed");
+                                }
+                            }
+                        }
+                    }
+                })
+            });
+
         // 3. Main Per-Scope Frame Dispatch Loop (tracked in JoinSet for clean bounded drain on shutdown)
         let mut active_tasks: JoinSet<()> = JoinSet::new();
         let frame_slots = Arc::new(Semaphore::new(self.cfg.max_concurrent_frames.max(1)));
@@ -340,7 +535,9 @@ impl AgentRuntime {
 
             let engine = Arc::clone(&self.engine);
             let adapter = Arc::clone(&self.adapter);
+            let scheduler = self.scheduler.clone();
             let slow_map = Arc::clone(&self.active_slow_cancels);
+            let in_flight_ref = Arc::clone(&in_flight_scopes);
             let defer_slow = self.cfg.defer_slow_worker;
             let scope_allowed_live = self
                 .cfg
@@ -353,6 +550,8 @@ impl AgentRuntime {
             let frame_slots = Arc::clone(&frame_slots);
 
             active_tasks.spawn(async move {
+                let _in_flight_guard =
+                    InFlightScopeGuard::enter(in_flight_ref, scheduled.frame.scope.to_key());
                 let turn_started = std::time::Instant::now();
                 // Backpressure: wait for a pipeline slot. The frame stays registered as in-flight
                 // while it waits, so its chat keeps buffering (and barge-in still works) instead
@@ -440,7 +639,7 @@ impl AgentRuntime {
                 // `try_begin_delivery` settles the barge-in vs. delivery race: if a follow-up already
                 // cancelled this frame, its events ride in the next frame and must not be answered here.
                 if !child_cancel.is_cancelled()
-                    && let Some(action) = outcome.outbound
+                    && let Some(mut action) = outcome.outbound
                     && scheduled.try_begin_delivery()
                 {
                     let is_standalone_sticker = match &action {
@@ -462,9 +661,21 @@ impl AgentRuntime {
                         )),
                         _ => None,
                     };
+                    apply_dynamic_quote_policy(&engine, &scheduler, &mut action).await;
+                    let delivered_kind = match &action {
+                        OutboundAction::Text { .. } => "text",
+                        OutboundAction::Reaction { .. } => "reaction",
+                        OutboundAction::Sticker { .. } => "sticker",
+                    };
                     if let Some(receipt) =
                         deliver_outbound(&adapter, action, retries, &child_cancel).await
                     {
+                        engine.event_bus().emit(martin_agent::AgentEvent::OutboundDelivered {
+                            run_id: scheduled.frame.frame_id.clone(),
+                            scope: scheduled.frame.scope.clone(),
+                            kind: delivered_kind.to_string(),
+                            message_id: receipt.message_id.clone(),
+                        });
                         tracing::info!(
                             frame_id = %scheduled.frame.frame_id,
                             gate = ?outcome.gate_action,
@@ -492,6 +703,7 @@ impl AgentRuntime {
                                     outcome.persistence_plan.as_ref(),
                                     receipt.message_id.as_deref(),
                                     receipt.new_platform_ref.as_deref(),
+                                    receipt.new_media_kind.as_deref(),
                                 )
                                 .await;
                         } else if let Some(ref plan) = outcome.persistence_plan
@@ -580,8 +792,14 @@ impl AgentRuntime {
                             );
                         }
                     }
+                    // Keep `slow_keys` active across worker execution AND delivery/follow-up delays!
+                    let _slow_cancel_guard = SlowCancelMapGuard {
+                        map: Arc::clone(&slow_map),
+                        keys: slow_keys,
+                    };
 
                     let was_frame_cancelled = scheduled.cancel.is_cancelled();
+                    let slow_frame_id = scheduled.frame.frame_id.clone();
                     drop(scheduled);
 
                     let recalled_before_start = if was_frame_cancelled || slow_cancel.is_cancelled()
@@ -607,13 +825,10 @@ impl AgentRuntime {
 
                     if recalled_before_start {
                         slow_cancel.cancel();
-                        let mut guard = slow_map.lock().unwrap_or_else(|e| e.into_inner());
-                        for key in &slow_keys {
-                            guard.remove(key);
-                        }
                         return;
                     }
 
+                    let slow_scope = pending.scope.clone();
                     let _ = adapter
                         .set_typing(&channel_id, Duration::from_secs(5))
                         .await;
@@ -621,39 +836,17 @@ impl AgentRuntime {
                         .execute_pending_slow_task(pending, slow_cancel.clone())
                         .await;
 
-                    {
-                        let mut guard = slow_map.lock().unwrap_or_else(|e| e.into_inner());
-                        for key in &slow_keys {
-                            guard.remove(key);
-                        }
-                    }
-
                     match slow_res {
                         Ok(slow_out) => {
                             if !slow_cancel.is_cancelled()
-                                && let Some(action) = slow_out.outbound
+                                && let Some(mut action) = slow_out.outbound
                             {
-                                // Final recall check across ALL contributing burst events prior to sending
-                                let recalled_now = if let Some(ref plan) = slow_out.persistence_plan
-                                {
-                                    let mem_chk = Arc::clone(&engine.memory);
-                                    let sc = plan.scope.clone();
-                                    let ids = source_ids.clone();
-                                    tokio::task::spawn_blocking(move || {
-                                        for eid in &ids {
-                                            if mem_chk.is_event_recalled(&sc, eid)? {
-                                                return Ok::<_, crate::memory::store::MemoryError>(true);
-                                            }
-                                        }
-                                        Ok(false)
-                                    })
-                                    .await
-                                    .ok()
-                                    .and_then(Result::ok)
-                                    .unwrap_or(false)
-                                } else {
-                                    false
-                                };
+                                // Unconditional final recall check across ALL contributing burst events
+                                // prior to sending (covers pure-sticker -> Reaction fallbacks where
+                                // `persistence_plan` is `None`).
+                                let recalled_now = engine
+                                    .has_any_recalled_event(&slow_scope, &source_ids)
+                                    .await;
                                 let slow_standalone_sticker = match &action {
                                     OutboundAction::Sticker {
                                         scope,
@@ -673,6 +866,10 @@ impl AgentRuntime {
                                     )),
                                     _ => None,
                                 };
+                                if !recalled_now {
+                                    apply_dynamic_quote_policy(&engine, &scheduler, &mut action)
+                                        .await;
+                                }
                                 if !recalled_now
                                     && let Some(receipt) = deliver_outbound(
                                         &adapter,
@@ -682,6 +879,14 @@ impl AgentRuntime {
                                     )
                                     .await
                                 {
+                                    tracing::info!(
+                                        frame_id = %slow_frame_id,
+                                        gate = ?slow_out.gate_action,
+                                        post_debounce_ms = turn_started.elapsed().as_millis() as u64,
+                                        queued_ms,
+                                        detached_slow = true,
+                                        "turn_delivered"
+                                    );
                                     if let Some((sc, ch, st_sc, ph, vl, rid)) =
                                         slow_standalone_sticker
                                     {
@@ -697,6 +902,7 @@ impl AgentRuntime {
                                                 slow_out.persistence_plan.as_ref(),
                                                 receipt.message_id.as_deref(),
                                                 receipt.new_platform_ref.as_deref(),
+                                                receipt.new_media_kind.as_deref(),
                                             )
                                             .await;
                                     } else if let Some(ref plan) = slow_out.persistence_plan
@@ -768,7 +974,12 @@ impl AgentRuntime {
             if let Some(h) = sticker_handle {
                 let _ = h.await;
             }
-            engine_for_shutdown.shutdown_mcp().await;
+            if let Some(h) = proactive_handle {
+                let _ = h.await;
+            }
+            engine_for_shutdown
+                .shutdown_all(SHUTDOWN_DRAIN_TIMEOUT)
+                .await;
         };
         if tokio::time::timeout(SHUTDOWN_DRAIN_TIMEOUT, drain_fut)
             .await
@@ -778,6 +989,104 @@ impl AgentRuntime {
             active_tasks.abort_all();
         }
     }
+}
+
+/// Evaluates at most one eligible idle scope per tick for a controlled low-frequency proactive
+/// check-in, respecting `proactiveEnabled` (global + per-scope mask), `live_allow_scopes`,
+/// active in-flight frames, quiet hours, somber tempo, and Stage 1 `should_initiate` gating.
+async fn dispatch_proactive_checkins(
+    engine: &Arc<SocialEngine>,
+    adapter: &Arc<dyn AdapterSeam>,
+    cfg: &ProactiveConfig,
+    max_retries: usize,
+    live_allow_scopes: Option<&HashSet<String>>,
+    in_flight_scopes: &Arc<Mutex<HashMap<String, usize>>>,
+    cancel: &CancellationToken,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let now = now_ms();
+    let min_idle_ts = now - (cfg.min_idle_secs as i64).saturating_mul(1_000);
+    let max_idle_ts = now - (cfg.max_idle_secs as i64).saturating_mul(1_000);
+    let cooldown_cutoff_ts = now - (cfg.cooldown_secs as i64).saturating_mul(1_000);
+    let platform = adapter.platform().to_string();
+    let mem = Arc::clone(&engine.memory);
+
+    let candidates = tokio::task::spawn_blocking(move || {
+        mem.list_proactive_candidate_scopes(
+            &platform,
+            max_idle_ts,
+            min_idle_ts,
+            cooldown_cutoff_ts,
+            8,
+        )
+    })
+    .await??;
+
+    for (scope, channel_id, last_event_ts) in candidates {
+        if cancel.is_cancelled() {
+            break;
+        }
+        let scope_key = scope.to_key();
+        if let Some(allow) = live_allow_scopes
+            && !allow.contains(&scope_key)
+        {
+            continue;
+        }
+        let scope_cfg = engine.persona.load_scope_config(&scope);
+        if !scope_cfg.proactive_enabled.unwrap_or(cfg.enabled) {
+            continue;
+        }
+        let is_busy = in_flight_scopes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(&scope_key);
+        if is_busy {
+            continue;
+        }
+
+        let Some(action) = engine
+            .evaluate_proactive_turn(
+                &scope,
+                &channel_id,
+                last_event_ts,
+                now,
+                cfg.quiet_start_hour,
+                cfg.quiet_end_hour,
+                cancel.clone(),
+            )
+            .await?
+        else {
+            continue;
+        };
+
+        // Re-check in-flight right before delivery so we never interrupt a just-arrived human message.
+        let became_busy = in_flight_scopes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(&scope_key);
+        if became_busy || cancel.is_cancelled() {
+            continue;
+        }
+
+        let sent_text = match &action {
+            OutboundAction::Text { text, .. } => text.clone(),
+            _ => continue,
+        };
+        if let Some(receipt) = deliver_outbound(adapter, action, max_retries, cancel).await {
+            tracing::info!(scope = %scope_key, "proactive_checkin_delivered");
+            let _ = engine
+                .commit_proactive_delivery(
+                    &scope,
+                    &channel_id,
+                    &sent_text,
+                    receipt.message_id.as_deref(),
+                    now_ms(),
+                )
+                .await;
+            // Deliver at most one proactive message per poll tick across the whole bot.
+            break;
+        }
+    }
+    Ok(())
 }
 
 /// Delivers follow-up text bubbles (`#2..N`) for casual multi-bubble replies with realistic
@@ -876,6 +1185,11 @@ async fn deliver_followup_sticker(
     if cancel.is_cancelled() {
         return;
     }
+    // Recall TOCTOU guard AFTER sleeping `delay_before_ms`: abort follow-up sticker if any
+    // contributing burst event was recalled during the pacing pause!
+    if engine.has_any_recalled_event(scope, source_event_ids).await {
+        return;
+    }
     let sc = scope.clone();
     let ch = channel_id.clone();
     let st_sc = sticker_scope.clone();
@@ -895,6 +1209,7 @@ async fn deliver_followup_sticker(
                 None,
                 receipt.message_id.as_deref(),
                 receipt.new_platform_ref.as_deref(),
+                receipt.new_media_kind.as_deref(),
             )
             .await
     {
@@ -904,6 +1219,51 @@ async fn deliver_followup_sticker(
 
 /// Delivers an `OutboundAction` with cancellation-aware exponential backoff retries.
 /// Returns `Some(SendReceipt)` on success, or `None` if cancelled or delivery permanently failed.
+/// Send-time Dynamic Quoting: when `dynamic_quote_reply` is enabled for the scope, strips the
+/// redundant platform quote-reply box on the wire ONLY when no newer visible messages are buffered
+/// in `ChannelScheduler` and no newer non-recalled visible event exists in SQLite after `target_id`.
+/// Logical `reply_to_event_id` in `OutboundPersistencePlan` stays intact for DB lineage & Recall safety.
+async fn apply_dynamic_quote_policy(
+    engine: &Arc<SocialEngine>,
+    scheduler: &ChannelScheduler,
+    action: &mut OutboundAction,
+) {
+    let (scope, reply_slot) = match action {
+        OutboundAction::Text {
+            scope,
+            reply_to_event_id,
+            ..
+        }
+        | OutboundAction::Sticker {
+            scope,
+            reply_to_event_id,
+            ..
+        } => (scope.clone(), reply_to_event_id),
+        _ => return,
+    };
+    let Some(target_id) = reply_slot.clone() else {
+        return;
+    };
+    if !engine.effective_content_limits(&scope).dynamic_quote_reply {
+        return;
+    }
+    if scheduler.has_pending_visible_messages(&scope.to_key()) {
+        return;
+    }
+    let mem = Arc::clone(&engine.memory);
+    let sc = scope.clone();
+    let tid = target_id.clone();
+    let has_newer =
+        tokio::task::spawn_blocking(move || mem.has_newer_visible_event_after(&sc, &tid))
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or(true);
+    if !has_newer {
+        *reply_slot = None;
+    }
+}
+
 async fn deliver_outbound(
     adapter: &Arc<dyn AdapterSeam>,
     action: OutboundAction,
@@ -1174,6 +1534,7 @@ mod tests {
             shadow: false,
             live_allow_scopes: None,
             max_concurrent_frames: 16,
+            proactive: ProactiveConfig::default(),
         };
 
         let (runtime, handle) = AgentRuntime::new(engine, adapter, cfg);
@@ -1366,6 +1727,7 @@ mod tests {
             shadow: false,
             live_allow_scopes: None,
             max_concurrent_frames: 16,
+            proactive: ProactiveConfig::default(),
         };
         let (runtime, handle) = AgentRuntime::new(engine, adapter, cfg);
         let shutdown = CancellationToken::new();
@@ -1502,6 +1864,7 @@ mod tests {
             shadow: false,
             live_allow_scopes: None,
             max_concurrent_frames: 16,
+            proactive: ProactiveConfig::default(),
         };
         let (runtime, handle) = AgentRuntime::new(engine, adapter, cfg);
         let shutdown = CancellationToken::new();
@@ -1610,6 +1973,7 @@ mod tests {
             shadow: false,
             live_allow_scopes: None,
             max_concurrent_frames: 2,
+            proactive: ProactiveConfig::default(),
         };
         let (runtime, handle) = AgentRuntime::new(engine, adapter, cfg);
         let shutdown = CancellationToken::new();
@@ -1750,6 +2114,7 @@ mod tests {
             shadow: false,
             live_allow_scopes: None,
             max_concurrent_frames: 4,
+            proactive: ProactiveConfig::default(),
         };
 
         let (runtime, handle) = AgentRuntime::new(engine, adapter, cfg);
@@ -1830,5 +2195,299 @@ mod tests {
             sent.lock().unwrap().is_empty(),
             "recalling non-primary burst event e1 MUST cancel the detached slow task and send nothing!"
         );
+    }
+
+    #[tokio::test]
+    async fn mid_delay_recall_cancels_followup_sticker_without_losing_text_commit() {
+        let dir =
+            std::env::temp_dir().join(format!("just-martin-rt-mid-delay-{}", uuid::Uuid::new_v4()));
+        let fw = ScopeFirewall::default();
+        let store = Arc::new(
+            ScopedMemoryStore::open(dir.join("md.db"), dir.join("wiki"), fw.clone()).unwrap(),
+        );
+        let group = ActiveScope::group("test-sim", "md-1").unwrap();
+        let now = now_ms();
+        store
+            .append_inbound_event(
+                &InboundEvent {
+                    event_id: "ev-md-1".into(),
+                    seq: None,
+                    ts: now,
+                    platform: "test-sim".into(),
+                    scope: group.clone(),
+                    channel_id: "md-1".into(),
+                    actor_id: "u1".into(),
+                    actor_name: "老王".into(),
+                    trust_tier: TrustTier::Member,
+                    kind: InboundEventKind::Message,
+                    text: Some("原消息".into()),
+                    reply_to_event_id: None,
+                    target_event_id: None,
+                    mentions_bot: true,
+                    attachments: vec![],
+                    reply_context: None,
+                    forward_context: None,
+                    media_group_id: None,
+                },
+                0.5,
+            )
+            .unwrap();
+
+        let router = Arc::new(DecisionRouter::new(
+            vec![Arc::new(System0RulesProvider::new())],
+            Duration::from_millis(200),
+        ));
+        let engine = Arc::new(SocialEngine::new(
+            fw,
+            Arc::clone(&store),
+            router,
+            Arc::new(MockFastLlm),
+            "persona".into(),
+        ));
+        let sent = Arc::new(Mutex::new(Vec::<OutboundAction>::new()));
+        let adapter: Arc<dyn AdapterSeam> = Arc::new(RecordingAdapter::new(Arc::clone(&sent)));
+
+        // Simulate Text already committed with platform `message_id`, then Recall arrives DURING the
+        // 350ms follow-up sticker pacing delay!
+        let plan = crate::cognition::OutboundPersistencePlan {
+            scope: group.clone(),
+            channel_id: "md-1".into(),
+            reply_to_event_id: "ev-md-1".into(),
+            source_event_ids: vec!["ev-md-1".into()],
+            primary_actor_id: "u1".into(),
+            primary_tier: TrustTier::Member,
+            text: "刚回的文字".into(),
+            artifact_placeholder: None,
+            corrective_hint: None,
+            now_ts: now,
+        };
+        engine
+            .commit_outbound_delivery(&plan, Some("plat-text-77"))
+            .await
+            .unwrap();
+
+        let store_bg = Arc::clone(&store);
+        let group_bg = group.clone();
+        let recall_task = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            let _ =
+                store_bg.tombstone_recall(&group_bg, "ev-md-1", "u1", TrustTier::Member, now + 80);
+        });
+
+        let followup = OutboundAction::Sticker {
+            scope: group.clone(),
+            channel_id: "md-1".into(),
+            phash: "p1".into(),
+            sticker_scope: group.to_key(),
+            file_path: "x.png".into(),
+            platform_ref: None,
+            media_kind: "sticker".into(),
+            mime_type: "image/png".into(),
+            is_animated: false,
+            vibe_label: Some("无语".into()),
+            reply_to_event_id: None,
+            message_thread_id: None,
+            topic_anchor_event_id: Some("ev-md-1".into()),
+            delay_before_ms: Some(300),
+        };
+        deliver_followup_sticker(
+            &engine,
+            &adapter,
+            followup,
+            &["ev-md-1".to_string()],
+            1,
+            &CancellationToken::new(),
+        )
+        .await;
+        recall_task.await.unwrap();
+
+        // Follow-up sticker MUST NOT be sent after mid-delay recall, while Text's message_id stays committed
+        // and SingleActorLoopGuard was incremented ONLY ONCE (for Text, not double-counted)!
+        assert!(
+            sent.lock().unwrap().is_empty(),
+            "mid-delay recall must suppress follow-up sticker delivery"
+        );
+        assert!(
+            store.is_reply_to_bot(&group, "plat-text-77").unwrap(),
+            "Text platform message_id must remain committed"
+        );
+        let lg = store.load_loop_guard_entries(16).unwrap();
+        let streak = lg
+            .iter()
+            .find(|(sc, a, _, _)| sc == &group.to_key() && a == "u1")
+            .map(|(_, _, s, _)| *s)
+            .unwrap_or(0);
+        assert_eq!(streak, 1, "SingleActorLoopGuard must count once, not twice");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn dynamic_quote_reply_suppresses_quiet_quote_and_keeps_interrupted_quote() {
+        struct DummyLlm;
+        #[async_trait]
+        impl LlmSeam for DummyLlm {
+            async fn generate_text(
+                &self,
+                _input: GenerateTextInput,
+            ) -> Result<GenerateTextOutput, SeamError> {
+                Ok(GenerateTextOutput {
+                    text: "在".into(),
+                    usage: TokenUsage::default(),
+                })
+            }
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "just_martin_dyn_quote_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let store = Arc::new(
+            ScopedMemoryStore::open(
+                dir.join("events.db"),
+                dir.join("memory"),
+                ScopeFirewall::default(),
+            )
+            .unwrap(),
+        );
+        let group = ActiveScope::group("qq", "591789178").unwrap();
+        let now = now_ms();
+        let ev1 = InboundEvent {
+            event_id: "ev-q1".into(),
+            seq: None,
+            ts: now,
+            platform: "qq".into(),
+            scope: group.clone(),
+            channel_id: "591789178".into(),
+            actor_id: "u1".into(),
+            actor_name: "Alice".into(),
+            trust_tier: TrustTier::Member,
+            kind: InboundEventKind::Message,
+            text: Some("在吗".into()),
+            reply_to_event_id: None,
+            target_event_id: None,
+            mentions_bot: true,
+            attachments: vec![],
+            reply_context: None,
+            forward_context: None,
+            media_group_id: None,
+        };
+        store.append_inbound_event(&ev1, 0.5).unwrap();
+
+        let (scheduler, _rx) =
+            ChannelScheduler::new(DebounceConfig::default(), ScopeFirewall::default());
+        let engine = Arc::new(SocialEngine::new(
+            ScopeFirewall::default(),
+            Arc::clone(&store),
+            Arc::new(DecisionRouter::new(vec![], Duration::from_millis(500))),
+            Arc::new(DummyLlm),
+            "persona".into(),
+        ));
+
+        // 1. Quiet linear turn (no newer DB message, no buffered message) -> strips quote box!
+        let mut quiet_action = OutboundAction::Text {
+            scope: group.clone(),
+            channel_id: "591789178".into(),
+            text: "在".into(),
+            reply_to_event_id: Some("ev-q1".into()),
+            typing_delay_ms: None,
+        };
+        apply_dynamic_quote_policy(&engine, &scheduler, &mut quiet_action).await;
+        match quiet_action {
+            OutboundAction::Text {
+                reply_to_event_id, ..
+            } => assert_eq!(
+                reply_to_event_id, None,
+                "quiet linear reply must suppress redundant quote box"
+            ),
+            _ => unreachable!(),
+        }
+
+        // 2. Another message sitting in ChannelScheduler debounce buffer -> KEEPS quote box!
+        let mut ev_buf = ev1.clone();
+        ev_buf.event_id = "ev-buf".into();
+        ev_buf.actor_id = "u2".into();
+        ev_buf.actor_name = "Bob".into();
+        ev_buf.text = Some("插句话".into());
+        scheduler.ingest(ev_buf);
+        let mut buffered_action = OutboundAction::Text {
+            scope: group.clone(),
+            channel_id: "591789178".into(),
+            text: "在".into(),
+            reply_to_event_id: Some("ev-q1".into()),
+            typing_delay_ms: None,
+        };
+        apply_dynamic_quote_policy(&engine, &scheduler, &mut buffered_action).await;
+        match buffered_action {
+            OutboundAction::Text {
+                reply_to_event_id, ..
+            } => assert_eq!(
+                reply_to_event_id.as_deref(),
+                Some("ev-q1"),
+                "buffered intervening message must keep quote box"
+            ),
+            _ => unreachable!(),
+        }
+
+        // 3. Intervening persisted message in SQLite -> KEEPS quote box even with empty scheduler!
+        let (clean_sched, _rx2) =
+            ChannelScheduler::new(DebounceConfig::default(), ScopeFirewall::default());
+        let mut ev2 = ev1.clone();
+        ev2.event_id = "ev-q2".into();
+        ev2.ts = now + 2_000;
+        ev2.actor_id = "u2".into();
+        ev2.actor_name = "Bob".into();
+        ev2.text = Some("中午吃啥".into());
+        store.append_inbound_event(&ev2, 0.2).unwrap();
+        let mut interrupted_action = OutboundAction::Text {
+            scope: group.clone(),
+            channel_id: "591789178".into(),
+            text: "在".into(),
+            reply_to_event_id: Some("ev-q1".into()),
+            typing_delay_ms: None,
+        };
+        apply_dynamic_quote_policy(&engine, &clean_sched, &mut interrupted_action).await;
+        match interrupted_action {
+            OutboundAction::Text {
+                reply_to_event_id, ..
+            } => assert_eq!(
+                reply_to_event_id.as_deref(),
+                Some("ev-q1"),
+                "persisted intervening message must keep quote box"
+            ),
+            _ => unreachable!(),
+        }
+
+        // 4. `dynamic_quote_reply = false` -> ALWAYS keeps quote box even on latest message!
+        let engine_off = Arc::new(
+            SocialEngine::new(
+                ScopeFirewall::default(),
+                Arc::clone(&store),
+                Arc::new(DecisionRouter::new(vec![], Duration::from_millis(500))),
+                Arc::new(DummyLlm),
+                "persona".into(),
+            )
+            .with_content_limits(crate::config::ContentLimits {
+                dynamic_quote_reply: false,
+                ..Default::default()
+            }),
+        );
+        let mut off_action = OutboundAction::Text {
+            scope: group.clone(),
+            channel_id: "591789178".into(),
+            text: "吃面".into(),
+            reply_to_event_id: Some("ev-q2".into()),
+            typing_delay_ms: None,
+        };
+        apply_dynamic_quote_policy(&engine_off, &clean_sched, &mut off_action).await;
+        match off_action {
+            OutboundAction::Text {
+                reply_to_event_id, ..
+            } => assert_eq!(
+                reply_to_event_id.as_deref(),
+                Some("ev-q2"),
+                "disabling dynamic_quote_reply must keep quote box"
+            ),
+            _ => unreachable!(),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

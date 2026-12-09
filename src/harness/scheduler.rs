@@ -278,6 +278,23 @@ impl ChannelScheduler {
         (Self { inner }, rx)
     }
 
+    /// Returns `true` if `scope_key` currently has any visible inbound message/poke waiting in the
+    /// debounce buffer (used by send-time Dynamic Quoting so replies still attach a quote box when
+    /// another speaker chimed in right before delivery).
+    pub fn has_pending_visible_messages(&self, scope_key: &str) -> bool {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.buffers.get(scope_key).is_some_and(|b| {
+            b.events.iter().any(|e| {
+                matches!(
+                    e.kind,
+                    InboundEventKind::Message
+                        | InboundEventKind::Poke
+                        | InboundEventKind::MemberJoin
+                )
+            })
+        })
+    }
+
     pub fn ingest(&self, ev: InboundEvent) {
         let scope_key = ev.scope.to_key();
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());

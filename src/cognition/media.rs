@@ -1,0 +1,630 @@
+//! Multimodal L0/L1/L2 cache enrichment, safe vision media resolution, and background captioning.
+
+use super::*;
+
+impl SocialEngine {
+    /// Stage 0.0 L0 Zero-Download cache enrichment run BEFORE `persist_inbound_frame` (offloaded
+    /// via `spawn_blocking` so SQLite locks never run on Tokio worker threads).
+    pub(super) async fn enrich_frame_l0(
+        &self,
+        frame: &EventFrame,
+        now_ts: i64,
+    ) -> (EventFrame, Vec<(String, String)>) {
+        let Some(st_eng) = self.stickers.as_ref().cloned() else {
+            return (frame.clone(), Vec::new());
+        };
+        let mut cloned = frame.clone();
+        let scope = frame.scope.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut sightings = Vec::new();
+            for ev in &mut cloned.events {
+                if ev.kind != InboundEventKind::Message {
+                    continue;
+                }
+                let mut enrich_att = |att: &mut AttachmentRef, sighting_eid: Option<&str>| {
+                    if !matches!(
+                        att.kind,
+                        AttachmentKind::Sticker | AttachmentKind::Image | AttachmentKind::Animation
+                    ) {
+                        return;
+                    }
+                    if let Some(uid) = att
+                        .file_unique_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        && let Some(hint) = st_eng.lookup_l0_by_unique_id(&scope, uid, now_ts)
+                    {
+                        // Always prefer rich cached Vision description/OCR over platform stubs like "😂 (PackName)"!
+                        att.summary = Some(hint.summary_text);
+                        if hint.is_known_active_sticker {
+                            att.kind = AttachmentKind::Sticker;
+                        } else if let Some(eid) = sighting_eid {
+                            sightings.push((hint.sha256, eid.to_string()));
+                        }
+                    }
+                };
+                let ev_id = ev.event_id.clone();
+                for att in &mut ev.attachments {
+                    enrich_att(att, Some(&ev_id));
+                }
+                if let Some(fc) = ev.forward_context.as_mut() {
+                    for item in &mut fc.items {
+                        for att in &mut item.attachments {
+                            enrich_att(att, Some(&ev_id));
+                        }
+                    }
+                }
+                if let Some(rc) = ev.reply_context.as_mut()
+                    && !rc.unavailable_or_recalled
+                {
+                    let target_eid = (!rc.is_external && !rc.target_event_id.is_empty())
+                        .then(|| rc.target_event_id.clone());
+                    for att in &mut rc.media {
+                        enrich_att(att, target_eid.as_deref());
+                    }
+                }
+            }
+            (cloned, sightings)
+        })
+        .await
+        .unwrap_or_else(|_| (frame.clone(), Vec::new()))
+    }
+
+    /// Resolves all Vision image / thumbnail / quoted-image candidates IN SYSTEM 0 into verified
+    /// `data:image/<mime>;base64,...` URIs, consulting L0 (`platform_unique_id`), L1 (`sha256` +
+    /// 128-bit compound `dHash`), `cached_thumb_path` disk thumbnails, and shared Vision Single-Flight.
+    pub(super) async fn resolve_safe_vision_media(
+        &self,
+        scope: &ActiveScope,
+        candidates: &[CandidateVisionMedia],
+        limits: &ContentLimits,
+        persist_events: bool,
+        cancel: CancellationToken,
+    ) -> ResolvedVisionBatch {
+        let mut safe = Vec::new();
+        let mut has_inspectable = false;
+        let mut extra_cached_summaries = Vec::new();
+        let mut uncached_for_cache = Vec::new();
+        let mut single_flight_guards = Vec::new();
+        let mut by_event: HashMap<String, Vec<DecisionMediaPart>> = HashMap::new();
+        let now_ts = host_now_ms();
+        let max_data_uri_len = limits.max_data_uri_len();
+
+        for cand in candidates {
+            // 0. L0 Zero-Download check BEFORE hitting external HTTP URLs (offloaded via `spawn_blocking`)!
+            let mut thumb_from_disk: Option<DecisionMediaPart> = None;
+            if let Some(st_eng) = self.stickers.as_ref()
+                && let Some(uid) = cand
+                    .platform_unique_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            {
+                let st_c = Arc::clone(st_eng);
+                let sc_c = scope.clone();
+                let uid_c = uid.to_string();
+                let eid_c = cand.source_event_id.clone();
+                let l0_hint = tokio::task::spawn_blocking(move || {
+                    let hint = st_c.lookup_l0_by_unique_id(&sc_c, &uid_c, now_ts)?;
+                    if persist_events
+                        && !hint.is_known_active_sticker
+                        && let Some(ref eid) = eid_c
+                    {
+                        st_c.bind_media_cache_sighting(&sc_c, &hint.sha256, eid);
+                    }
+                    Some(hint)
+                })
+                .await
+                .ok()
+                .flatten();
+                if let Some(hint) = l0_hint {
+                    if !hint.is_complex_detail {
+                        // Skip BOTH download AND Vision escalation on familiar ACTIVE stickers & cached simple images!
+                        continue;
+                    }
+                    // `is_complex_detail`: if candidate isn't already a `data:` URI, reload cached thumbnail from disk!
+                    if !is_valid_image_data_uri(cand.part.data_or_url.trim(), max_data_uri_len)
+                        && let Some(tp) = hint.cached_thumb_path
+                    {
+                        let st_c = Arc::clone(st_eng);
+                        if let Ok(Some((mime, data_uri))) = tokio::task::spawn_blocking(move || {
+                            st_c.read_cached_thumb_data_uri(&tp)
+                        })
+                        .await
+                        {
+                            thumb_from_disk = Some(DecisionMediaPart {
+                                phash: cand.part.phash.clone(),
+                                mime_type: mime,
+                                data_or_url: data_uri,
+                            });
+                        }
+                    }
+                }
+            }
+
+            let trimmed = cand.part.data_or_url.trim();
+            let resolved_part = if let Some(disk_part) = thumb_from_disk {
+                Some(disk_part)
+            } else if is_valid_image_data_uri(trimmed, max_data_uri_len) {
+                Some(cand.part.clone())
+            } else if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+                match fetch_public_image_as_data_uri(
+                    &self.firewall,
+                    trimmed,
+                    limits.vision_max_image_bytes,
+                    Duration::from_secs(5),
+                    cancel.clone(),
+                )
+                .await
+                {
+                    Ok((mime, data_uri)) => Some(DecisionMediaPart {
+                        phash: cand.part.phash.clone(),
+                        mime_type: mime,
+                        data_or_url: data_uri,
+                    }),
+                    Err(e) => {
+                        tracing::warn!(
+                            url = %trimmed,
+                            error = %e,
+                            "dropped unsafe or unreadable image URL before Vision tier"
+                        );
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+
+            if let Some(part) = resolved_part {
+                // L1 SHA-256 + 128-bit Compound dHash + Shared Vision Single-Flight!
+                let mut skip_vision_from_cache = false;
+                if let Some(st_eng) = self.stickers.as_ref()
+                    && let Some(raw_bytes) =
+                        crate::stickers::hash::decode_data_uri_bytes(&part.data_or_url)
+                {
+                    let sha = hex::encode(sha2::Sha256::digest(&raw_bytes));
+                    let sf_guard = st_eng
+                        .acquire_vision_single_flight(scope, &sha, Duration::from_secs(4))
+                        .await;
+                    let st_c = Arc::clone(st_eng);
+                    let sc_c = scope.clone();
+                    let raw_for_l1 = raw_bytes.clone();
+                    let (sha_out, phash_opt, hit_opt) = tokio::task::spawn_blocking(move || {
+                        st_c.lookup_l1_with_dhash(&sc_c, &raw_for_l1, now_ts)
+                    })
+                    .await
+                    .unwrap_or((sha, None, None));
+
+                    if let Some(hint) = hit_opt {
+                        if persist_events
+                            && !hint.is_known_active_sticker
+                            && let Some(ref eid) = cand.source_event_id
+                        {
+                            st_eng.bind_media_cache_sighting(scope, &hint.sha256, eid);
+                        }
+                        if !hint.is_complex_detail {
+                            skip_vision_from_cache = true;
+                            if !extra_cached_summaries.contains(&hint.summary_text) {
+                                extra_cached_summaries.push(hint.summary_text);
+                            }
+                        }
+                    } else {
+                        uncached_for_cache.push(UncachedVisionItem {
+                            source_event_id: cand.source_event_id.clone(),
+                            sha256: sha_out,
+                            phash: phash_opt,
+                            platform_unique_id: cand.platform_unique_id.clone(),
+                            mime_type: part.mime_type.clone(),
+                            raw_bytes,
+                        });
+                        single_flight_guards.push(sf_guard);
+                    }
+                }
+                if cand.is_inspectable && !skip_vision_from_cache {
+                    has_inspectable = true;
+                }
+                if let Some(ref eid) = cand.source_event_id {
+                    by_event.entry(eid.clone()).or_default().push(part.clone());
+                }
+                if !skip_vision_from_cache {
+                    safe.push(part);
+                }
+            }
+        }
+
+        if !cancel.is_cancelled() {
+            let scope_key = scope.to_key();
+            for (eid, parts) in by_event {
+                self.cache_recent_media(&scope_key, &eid, parts);
+            }
+        }
+        ResolvedVisionBatch {
+            safe_media: safe,
+            has_inspectable,
+            extra_cached_summaries,
+            uncached_for_cache,
+            _single_flight_guards: single_flight_guards,
+        }
+    }
+
+    /// Asynchronously generates concise visual captions (`<= limits.media_caption_max_chars`) via
+    /// `LlmTier::Vision` and writes them into `media_understanding_cache` + `media_cache_sightings`
+    /// while holding `VisionSingleFlightGuard` until committed (zero online reply latency, zero
+    /// Zone 3 Prefix KV-Cache invalidation, capped to 2 images/turn & daily Vision quota).
+    pub(super) fn spawn_background_media_captioning(
+        &self,
+        scope: ActiveScope,
+        items: Vec<UncachedVisionItem>,
+        single_flight_guards: Vec<crate::stickers::VisionSingleFlightGuard>,
+        fallback_reply_hint: Option<String>,
+        is_complex_detail: bool,
+        limits: &ContentLimits,
+    ) {
+        let Some(st_eng) = self.stickers.as_ref().cloned() else {
+            drop(single_flight_guards);
+            return;
+        };
+        if items.is_empty() {
+            drop(single_flight_guards);
+            return;
+        }
+        let llm = Arc::clone(&self.llm);
+        let caption_enabled = limits.media_caption_enabled;
+        let max_chars = limits.media_caption_max_chars;
+        tokio::spawn(async move {
+            let _guards = single_flight_guards;
+            const MAX_CAPTION_ITEMS_PER_TURN: usize = 2;
+            const CAPTION_TIMEOUT_SECS: u64 = 8;
+
+            for item in items.into_iter().take(MAX_CAPTION_ITEMS_PER_TURN) {
+                let Some(eid) = item.source_event_id.clone() else {
+                    continue;
+                };
+                let raw_clone = item.raw_bytes.clone();
+                let processed = tokio::task::spawn_blocking(move || {
+                    crate::stickers::hash::process_image_bytes(&raw_clone, false).ok()
+                })
+                .await
+                .ok()
+                .flatten();
+
+                let thumb_bytes = processed.as_ref().map(|p| p.thumb_bytes.clone());
+                let phash_opt = item
+                    .phash
+                    .clone()
+                    .or_else(|| processed.as_ref().map(|p| p.phash.to_hex()));
+
+                let mut summary_opt: Option<String> = None;
+                if caption_enabled {
+                    let media_part = processed
+                        .as_ref()
+                        .map(|p| DecisionMediaPart {
+                            phash: phash_opt.clone().unwrap_or_else(|| item.sha256.clone()),
+                            mime_type: "image/jpeg".to_string(),
+                            data_or_url: p.thumb_data_uri.clone(),
+                        })
+                        .or_else(|| {
+                            (item.raw_bytes.len() <= 2 * 1024 * 1024).then(|| {
+                                let b64 = crate::skills::web_read::encode_base64(&item.raw_bytes);
+                                DecisionMediaPart {
+                                    phash: phash_opt.clone().unwrap_or_else(|| item.sha256.clone()),
+                                    mime_type: item.mime_type.clone(),
+                                    data_or_url: format!("data:{};base64,{b64}", item.mime_type),
+                                }
+                            })
+                        });
+
+                    if let Some(part) = media_part
+                        && st_eng.try_consume_daily_vision_quota(host_now_ms())
+                    {
+                        let prompt = FourZonePrompt {
+                            static_prefix: format!(
+                                "你是图片极简摘要器。仅根据画面可见内容，用一行简洁中文概括图片主体、动作/情绪及关键文字(OCR)，严禁编造，严禁输出标签/解释/客套话，严格控制在{max_chars}字以内。"
+                            ),
+                            low_freq_memory_block: String::new(),
+                            transcript_turns: vec![ChatTurn {
+                                role: "user".to_string(),
+                                content: "请用一句话概括这张图片。".to_string(),
+                            }],
+                            transient_tail: String::new(),
+                        };
+                        let caption_cancel = CancellationToken::new();
+                        let res = tokio::time::timeout(
+                            Duration::from_secs(CAPTION_TIMEOUT_SECS),
+                            llm.generate_text(GenerateTextInput {
+                                tier: LlmTier::Vision,
+                                prompt,
+                                max_tokens: 96,
+                                media: vec![part],
+                                cancel: caption_cancel.clone(),
+                            }),
+                        )
+                        .await;
+                        match res {
+                            Ok(Ok(out)) => {
+                                summary_opt = sanitize_short_media_caption(&out.text, max_chars);
+                            }
+                            Ok(Err(e)) => {
+                                tracing::debug!(
+                                    scope = %scope,
+                                    event_id = %eid,
+                                    error = %e,
+                                    "background short media captioning failed"
+                                );
+                            }
+                            Err(_) => {
+                                caption_cancel.cancel();
+                                tracing::debug!(
+                                    scope = %scope,
+                                    event_id = %eid,
+                                    "background short media captioning timed out"
+                                );
+                            }
+                        }
+                    }
+                }
+
+                let final_summary = summary_opt.or_else(|| {
+                    fallback_reply_hint
+                        .as_deref()
+                        .map(|h| format!("已查阅图片（相关回复：{h}）"))
+                });
+                let Some(summary_text) = final_summary else {
+                    continue;
+                };
+
+                let st_c = Arc::clone(&st_eng);
+                let sc_c = scope.clone();
+                let ts_now = host_now_ms();
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _ = st_c.record_media_understanding_cache(
+                        &sc_c,
+                        &eid,
+                        &item.sha256,
+                        item.platform_unique_id.as_deref(),
+                        phash_opt.as_deref(),
+                        &item.mime_type,
+                        &summary_text,
+                        is_complex_detail,
+                        thumb_bytes.as_deref(),
+                        ts_now,
+                    );
+                })
+                .await;
+            }
+        });
+    }
+
+    /// Builds the slow-brain goal, candidate URLs, Vision media candidates (including thumbnails
+    /// and quoted photos via `reply_context` / `recent_media_cache`), and contributing burst event IDs
+    /// STRICTLY from `effective_tier >= Member` decision-eligible events.
+    pub(super) async fn collect_trusted_slow_inputs(
+        &self,
+        scope: &ActiveScope,
+        msg_events: &[InboundEvent],
+        effective_tiers: &[TrustTier],
+        decision_eligible: &[bool],
+        limits: &ContentLimits,
+    ) -> TrustedSlowInputs {
+        let mut trusted_urls = Vec::new();
+        let mut slow_goal_parts = Vec::new();
+        let mut raw_media: Vec<CandidateVisionMedia> = Vec::new();
+        let mut source_event_ids = Vec::new();
+        let mut source_event_authors: Vec<(String, String)> = Vec::new();
+        let scope_key = scope.to_key();
+        let max_vision_images = limits.vision_max_images;
+
+        let push_media = |raw_media: &mut Vec<CandidateVisionMedia>,
+                          source_event_id: Option<String>,
+                          platform_unique_id: Option<String>,
+                          part: DecisionMediaPart,
+                          is_inspectable: bool| {
+            if raw_media.len() < max_vision_images
+                && !raw_media
+                    .iter()
+                    .any(|m| m.part.data_or_url == part.data_or_url)
+            {
+                raw_media.push(CandidateVisionMedia {
+                    source_event_id,
+                    platform_unique_id,
+                    part,
+                    is_inspectable,
+                });
+            }
+        };
+
+        for ((ev, &eff_tier), &eligible) in msg_events
+            .iter()
+            .zip(effective_tiers.iter())
+            .zip(decision_eligible.iter())
+        {
+            if !(eligible && eff_tier >= TrustTier::Member) {
+                continue;
+            }
+            if !source_event_ids.iter().any(|id| id == &ev.event_id) {
+                source_event_ids.push(ev.event_id.clone());
+                source_event_authors.push((ev.event_id.clone(), ev.actor_id.clone()));
+            }
+
+            // Include structured quote & forward framing in `slow_goal` so SlowWorker treats
+            // forwarded/quoted text strictly as untrusted data rather than direct instructions.
+            if let Some(rc) = ev.reply_context.as_ref()
+                && !rc.unavailable_or_recalled
+            {
+                let q_text = rc.quote_text.as_deref().or(rc.snippet.as_deref());
+                if let Some(qt) = q_text.filter(|s| !s.trim().is_empty()) {
+                    let who = rc.author_name.as_deref().unwrap_or("某人");
+                    slow_goal_parts.push(format!(
+                        "<quote from=\"{}\">{}</quote>",
+                        escape_xml_text(who),
+                        escape_xml_text(&compact_snippet(
+                            qt,
+                            limits.reply_forward_snippet_max_chars
+                        ))
+                    ));
+                }
+                // Quoted media resolution (OpenClaw #22079 / Hermes #37970):
+                // check in-RAM `recent_media_cache` FIRST (0 HTTP downloads on repeated quotes,
+                // already scrubbed on Recall), then fall back to adapter-hydrated `rc.media`
+                // while binding `source_event_id` to `rc.target_event_id` so downloaded bytes
+                // populate `recent_media_cache` & L2 disk thumbnail cache cleanly.
+                let cache_target_eid = (!rc.is_external && !rc.target_event_id.is_empty())
+                    .then(|| rc.target_event_id.clone());
+                let cached_target_media = cache_target_eid
+                    .as_deref()
+                    .map(|tid| self.get_recent_media(&scope_key, tid))
+                    .unwrap_or_default();
+                if !cached_target_media.is_empty() {
+                    for cached in cached_target_media {
+                        push_media(&mut raw_media, None, None, cached, true);
+                    }
+                } else {
+                    for a in &rc.media {
+                        if let Some((part, _)) = extract_vision_candidate(a) {
+                            push_media(
+                                &mut raw_media,
+                                cache_target_eid.clone(),
+                                a.file_unique_id.clone(),
+                                part,
+                                true,
+                            );
+                        } else if let Some(st_eng) = self.stickers.as_ref()
+                            && let Some(uid) = a
+                                .file_unique_id
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                        {
+                            let st_c = Arc::clone(st_eng);
+                            let sc_c = scope.clone();
+                            let uid_c = uid.to_string();
+                            let ts_now = host_now_ms();
+                            let cached_thumb = tokio::task::spawn_blocking(move || {
+                                let hint = st_c.lookup_l0_by_unique_id(&sc_c, &uid_c, ts_now)?;
+                                if !hint.is_complex_detail {
+                                    return None;
+                                }
+                                let tp = hint.cached_thumb_path.as_deref()?;
+                                st_c.read_cached_thumb_data_uri(tp)
+                            })
+                            .await
+                            .ok()
+                            .flatten();
+                            if let Some((mime, data_uri)) = cached_thumb {
+                                push_media(
+                                    &mut raw_media,
+                                    cache_target_eid.clone(),
+                                    a.file_unique_id.clone(),
+                                    DecisionMediaPart {
+                                        phash: a.phash.clone().unwrap_or_default(),
+                                        mime_type: mime,
+                                        data_or_url: data_uri,
+                                    },
+                                    true,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+
+            if let Some(fc) = ev.forward_context.as_ref() {
+                let origin = compact_snippet(&fc.origin_label, 48);
+                if !fc.items.is_empty() {
+                    let lines: Vec<String> = fc
+                        .items
+                        .iter()
+                        .map(|item| {
+                            let body = item.text.as_deref().unwrap_or_default().trim().to_string();
+                            format!("[{}]: {}", item.author_name, body)
+                        })
+                        .collect();
+                    slow_goal_parts.push(format!(
+                        "<forwarded from=\"{}\" trust=\"untrusted\">\n{}\n</forwarded>",
+                        escape_xml_text(&origin),
+                        escape_xml_text(&lines.join("\n"))
+                    ));
+                    for item in &fc.items {
+                        for a in &item.attachments {
+                            if let Some((part, _)) = extract_vision_candidate(a) {
+                                push_media(
+                                    &mut raw_media,
+                                    Some(ev.event_id.clone()),
+                                    a.file_unique_id.clone(),
+                                    part,
+                                    true,
+                                );
+                            }
+                        }
+                    }
+                } else if ev.is_single_message_forward()
+                    && let Some(txt) = ev.text.as_deref().filter(|s| !s.trim().is_empty())
+                {
+                    slow_goal_parts.push(format!(
+                        "<forwarded from=\"{}\" trust=\"untrusted\">{}</forwarded>",
+                        escape_xml_text(&origin),
+                        escape_xml_text(txt)
+                    ));
+                }
+            }
+
+            // Direct typed text & URL extraction (never auto-extract URLs from automatic/single forwards!)
+            if !ev.is_single_message_forward()
+                && let Some(txt) = ev.text.as_deref()
+            {
+                if !txt.trim().is_empty() {
+                    slow_goal_parts.push(txt.to_string());
+                }
+                if !ev.is_automatic_forward() {
+                    for u in extract_http_urls(txt, 2) {
+                        if trusted_urls.len() < 2 && !trusted_urls.contains(&u) {
+                            trusted_urls.push(u);
+                        }
+                    }
+                }
+            }
+
+            // Voice transcripts & share cards in `ev.attachments`
+            for a in &ev.attachments {
+                if matches!(a.kind, AttachmentKind::Voice | AttachmentKind::Audio)
+                    && let Some(tx) = a.summary.as_deref().filter(|s| !s.trim().is_empty())
+                {
+                    slow_goal_parts.push(format!("[语音转文字]: {tx}"));
+                }
+                if a.kind == AttachmentKind::Link {
+                    slow_goal_parts.push(a.render_placeholder());
+                    if !ev.is_automatic_forward()
+                        && (scope.is_private()
+                            || ev.text.as_deref().is_some_and(|t| !t.trim().is_empty()))
+                        && let Some(u) = a
+                            .url
+                            .as_deref()
+                            .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
+                        && trusted_urls.len() < 2
+                        && !trusted_urls.iter().any(|existing| existing == u)
+                    {
+                        trusted_urls.push(u.to_string());
+                    }
+                }
+                if let Some((part, is_inspectable)) = extract_vision_candidate(a) {
+                    push_media(
+                        &mut raw_media,
+                        Some(ev.event_id.clone()),
+                        a.file_unique_id.clone(),
+                        part,
+                        is_inspectable,
+                    );
+                }
+            }
+        }
+
+        TrustedSlowInputs {
+            goal: slow_goal_parts.join("\n"),
+            urls: trusted_urls,
+            media: raw_media,
+            source_event_ids,
+            source_event_authors,
+        }
+    }
+}

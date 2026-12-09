@@ -19,6 +19,7 @@ use crate::skills::mcp::security::{
 use crate::skills::mcp::transport::{
     McpRawTool, McpTransport, StdioTransport, StreamableHttpTransport,
 };
+use futures_util::stream::{FuturesUnordered, StreamExt};
 use serde::Deserialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -44,6 +45,9 @@ const BREAKER_OPEN_SECS: u64 = 30;
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct McpServersFile {
+    /// Optional override for `mcp_discover` dense cosine floor (default `(emb.min_cosine - 0.08).clamp(0.35, 0.55)`).
+    #[serde(default)]
+    pub discover_min_cosine: Option<f32>,
     #[serde(default)]
     pub servers: HashMap<String, McpServerConfig>,
 }
@@ -288,6 +292,18 @@ pub struct McpSyncServerSummary {
 }
 
 #[derive(Debug, Clone)]
+pub struct McpServerStatus {
+    pub server_id: String,
+    pub transport: McpTransportKind,
+    pub startup: McpStartupMode,
+    pub health: String,
+    pub breaker_open: bool,
+    pub approved: usize,
+    pub pending: usize,
+    pub quarantined: usize,
+}
+
+#[derive(Debug, Clone)]
 pub struct McpResolvedTool {
     pub canonical_id: String,
     pub server_id: String,
@@ -373,7 +389,21 @@ impl ReadOnlyTtlCache {
             }
             return None;
         }
-        self.entries.get(key).map(|e| e.value.clone())
+        // True LRU refresh: bump generation and push key to back of `order` on hit.
+        if let Some(entry) = self.entries.get_mut(key) {
+            self.next_gen = self.next_gen.wrapping_add(1);
+            entry.generation = self.next_gen;
+            let val = entry.value.clone();
+            self.order.push_back((key.to_string(), self.next_gen));
+            // Compact stale generation markers periodically so `order` stays O(entries).
+            if self.order.len() > MAX_TTL_CACHE_ENTRIES * 4 {
+                let entries = &self.entries;
+                self.order
+                    .retain(|(k, g)| entries.get(k).is_some_and(|e| e.generation == *g));
+            }
+            return Some(val);
+        }
+        None
     }
 
     fn insert(&mut self, key: String, value: String, ttl: Duration, now: Instant) {
@@ -419,6 +449,7 @@ pub struct McpGateway {
     memory: Arc<ScopedMemoryStore>,
     firewall: ScopeFirewall,
     embedding: Option<Arc<dyn EmbeddingSeam>>,
+    discover_min_cosine: Option<f32>,
     servers: HashMap<String, Arc<ServerRuntime>>,
     catalog: StdMutex<Vec<CatalogToolEntry>>,
     last_data_version: AtomicI64,
@@ -466,10 +497,15 @@ impl McpGateway {
             );
         }
         let dv = memory.pragma_data_version().unwrap_or(0);
+        let discover_min_cosine = cfg_file
+            .discover_min_cosine
+            .filter(|v| v.is_finite())
+            .map(|v| v.clamp(0.05, 0.95));
         let gw = Self {
             memory,
             firewall,
             embedding,
+            discover_min_cosine,
             servers,
             catalog: StdMutex::new(Vec::new()),
             last_data_version: AtomicI64::new(dv),
@@ -576,6 +612,37 @@ impl McpGateway {
         }
     }
 
+    /// Syncs `mcp_tools_fts` for every configured server using full enriched catalog metadata
+    /// (including configured `aliases`) so `on_demand` hydrated servers and CLI `mcp approve` updates
+    /// are immediately searchable by alias and description via SQLite FTS5 BM25.
+    fn sync_catalog_fts_from_entries(&self, entries: &[CatalogToolEntry]) {
+        let mut by_server: HashMap<&str, Vec<(String, String)>> = self
+            .servers
+            .keys()
+            .map(|sid| (sid.as_str(), Vec::new()))
+            .collect();
+        for e in entries {
+            if e.pin_status != McpPinStatus::Approved {
+                continue;
+            }
+            let raw = format!(
+                "{} {} {} {} {}",
+                e.server_id,
+                e.tool_name,
+                e.description,
+                e.param_names.join(" "),
+                e.aliases.join(" ")
+            );
+            by_server
+                .entry(e.server_id.as_str())
+                .or_default()
+                .push((e.canonical_id.clone(), raw));
+        }
+        for (sid, approved_fts) in by_server {
+            let _ = self.memory.sync_mcp_server_fts(sid, &approved_fts);
+        }
+    }
+
     /// Hydrates `self.catalog` directly from persisted `mcp_tool_pins` so `startup: "on_demand"`
     /// servers work immediately at boot without spawning idle subprocesses.
     fn hydrate_catalog_from_pins(&self) {
@@ -590,6 +657,7 @@ impl McpGateway {
             hydrated.push(self.build_catalog_entry_from_pin(&pin, &rt.cfg));
         }
         hydrated.sort_by(|a, b| a.canonical_id.cmp(&b.canonical_id));
+        self.sync_catalog_fts_from_entries(&hydrated);
         let mut cat = self.catalog.lock().unwrap_or_else(|e| e.into_inner());
         *cat = hydrated;
     }
@@ -624,13 +692,13 @@ impl McpGateway {
         ids
     }
 
-    /// Initializes and syncs all configured servers (respecting `startup == Eager` unless `force_all == true`),
-    /// runs the Recursive Schema Metadata Firewall, verifies/updates SHA-256 `mcp_tool_pins`,
-    /// and optionally embeds approved tool summaries into `memory_embeddings('mcp_tool')`.
+    /// Initializes and syncs all configured servers CONCURRENTLY (respecting `startup == Eager`
+    /// unless `force_all == true`), runs the Recursive Schema Metadata Firewall, verifies/updates
+    /// SHA-256 `mcp_tool_pins` + `mcp_tools_fts`, and backfills `memory_embeddings('mcp_tool')`.
     pub async fn sync_servers(&self, force_all: bool) -> Vec<McpSyncServerSummary> {
-        let mut summaries = Vec::new();
         let mut ids: Vec<String> = self.servers.keys().cloned().collect();
         ids.sort();
+        let mut futs = FuturesUnordered::new();
         for sid in ids {
             let Some(rt) = self.servers.get(&sid) else {
                 continue;
@@ -641,8 +709,14 @@ impl McpGateway {
             {
                 continue;
             }
-            summaries.push(self.sync_one_server(&sid, rt).await);
+            let rt_c = Arc::clone(rt);
+            futs.push(async move { self.sync_one_server(&sid, &rt_c).await });
         }
+        let mut summaries = Vec::new();
+        while let Some(sum) = futs.next().await {
+            summaries.push(sum);
+        }
+        summaries.sort_by(|a, b| a.server_id.cmp(&b.server_id));
         let _ = self.backfill_tool_embeddings().await;
         summaries
     }
@@ -714,7 +788,7 @@ impl McpGateway {
             .collect();
 
         let pin_policy = cfg.effective_pin_policy();
-        let mut new_entries = Vec::new();
+        let mut new_entries: Vec<CatalogToolEntry> = Vec::new();
         let mut seen_canonical = HashSet::new();
         let mut approved = 0usize;
         let mut pending = 0usize;
@@ -765,8 +839,32 @@ impl McpGateway {
                     server = server_id,
                     tool = %raw.name,
                     canonical_id = %canonical_id,
-                    "duplicate canonical MCP tool ID collision; skipping tool"
+                    "duplicate canonical MCP tool ID collision; failing closed and quarantining colliding entries"
                 );
+                // Fail closed: also quarantine the earlier colliding entry so neither ambiguous tool executes!
+                if let Some(prev_entry) = new_entries
+                    .iter_mut()
+                    .find(|e| e.canonical_id == canonical_id)
+                {
+                    if prev_entry.pin_status == McpPinStatus::Approved {
+                        approved = approved.saturating_sub(1);
+                    } else if prev_entry.pin_status == McpPinStatus::Pending {
+                        pending = pending.saturating_sub(1);
+                    }
+                    if prev_entry.pin_status != McpPinStatus::Quarantined {
+                        quarantined += 1;
+                    }
+                    prev_entry.pin_status = McpPinStatus::Quarantined;
+                    prev_entry.quarantine_reason = Some("canonical_id_collision".to_string());
+                    let _ = self.memory.set_mcp_tool_pin_status(
+                        server_id,
+                        Some(&prev_entry.tool_name),
+                        McpPinStatus::Quarantined,
+                        Some("canonical_id_collision"),
+                        now_ts,
+                        false,
+                    );
+                }
                 quarantined += 1;
                 continue;
             }
@@ -939,6 +1037,24 @@ impl McpGateway {
             });
         }
 
+        // Sync SQLite `mcp_tools_fts` with enriched catalog text (including configured aliases)
+        let approved_fts: Vec<(String, String)> = new_entries
+            .iter()
+            .filter(|e| e.pin_status == McpPinStatus::Approved)
+            .map(|e| {
+                let raw = format!(
+                    "{} {} {} {} {}",
+                    e.server_id,
+                    e.tool_name,
+                    e.description,
+                    e.param_names.join(" "),
+                    e.aliases.join(" ")
+                );
+                (e.canonical_id.clone(), raw)
+            })
+            .collect();
+        let _ = self.memory.sync_mcp_server_fts(server_id, &approved_fts);
+
         // Replace this server's catalog entries and sort lexicographically for deterministic KV-Cache!
         {
             let mut cat = self.catalog.lock().unwrap_or_else(|e| e.into_inner());
@@ -976,37 +1092,41 @@ impl McpGateway {
             .into_iter()
             .map(|p| ((p.server_id.clone(), p.tool_name.clone()), p))
             .collect();
-        let mut cat = self.catalog.lock().unwrap_or_else(|e| e.into_inner());
-        let mut seen_keys: HashSet<(String, String)> = HashSet::new();
-        for entry in cat.iter_mut() {
-            let key = (entry.server_id.clone(), entry.tool_name.clone());
-            seen_keys.insert(key.clone());
-            if let Some(pin) = pin_map.get(&key) {
-                entry.pin_status = pin.status;
-                entry.quarantine_reason = pin.quarantine_reason.clone();
-                if entry.schema_sha256 != pin.schema_sha256
+        let snapshot: Vec<CatalogToolEntry> = {
+            let mut cat = self.catalog.lock().unwrap_or_else(|e| e.into_inner());
+            let mut seen_keys: HashSet<(String, String)> = HashSet::new();
+            for entry in cat.iter_mut() {
+                let key = (entry.server_id.clone(), entry.tool_name.clone());
+                seen_keys.insert(key.clone());
+                if let Some(pin) = pin_map.get(&key) {
+                    entry.pin_status = pin.status;
+                    entry.quarantine_reason = pin.quarantine_reason.clone();
+                    if entry.schema_sha256 != pin.schema_sha256
+                        && let Some(rt) = self.servers.get(&pin.server_id)
+                    {
+                        *entry = self.build_catalog_entry_from_pin(pin, &rt.cfg);
+                    }
+                } else {
+                    entry.pin_status = McpPinStatus::Quarantined;
+                    entry.quarantine_reason = Some("pin_missing".to_string());
+                }
+            }
+            // Hydrate any newly synced/approved pins (e.g., from CLI `mcp sync` + `mcp approve` on an on_demand server!)
+            let mut added = false;
+            for (key, pin) in &pin_map {
+                if !seen_keys.contains(key)
                     && let Some(rt) = self.servers.get(&pin.server_id)
                 {
-                    *entry = self.build_catalog_entry_from_pin(pin, &rt.cfg);
+                    cat.push(self.build_catalog_entry_from_pin(pin, &rt.cfg));
+                    added = true;
                 }
-            } else {
-                entry.pin_status = McpPinStatus::Quarantined;
-                entry.quarantine_reason = Some("pin_missing".to_string());
             }
-        }
-        // Hydrate any newly synced/approved pins (e.g., from CLI `mcp sync` + `mcp approve` on an on_demand server!)
-        let mut added = false;
-        for (key, pin) in &pin_map {
-            if !seen_keys.contains(key)
-                && let Some(rt) = self.servers.get(&pin.server_id)
-            {
-                cat.push(self.build_catalog_entry_from_pin(pin, &rt.cfg));
-                added = true;
+            if added {
+                cat.sort_by(|a, b| a.canonical_id.cmp(&b.canonical_id));
             }
-        }
-        if added {
-            cat.sort_by(|a, b| a.canonical_id.cmp(&b.canonical_id));
-        }
+            cat.clone()
+        };
+        self.sync_catalog_fts_from_entries(&snapshot);
         self.last_data_version.store(cur_dv, Ordering::SeqCst);
     }
 
@@ -1113,7 +1233,10 @@ impl McpGateway {
         specs
     }
 
-    /// True when at least one non-hot (or catalog) MCP tool is authorized for `(scope, effective_tier, complexity)`.
+    /// True when at least one authorized **non-hot** (`catalog`-tier) MCP tool—or a `hot` tool
+    /// overflowing `MAX_HOT_MCP_TOOLS`—exists for `(scope, effective_tier, complexity)`.
+    /// Skipping `mcp_discover`/`mcp_invoke` when all authorized tools are already exposed `hot`
+    /// saves prompt tokens and preserves KV-cache!
     pub fn has_catalog_tools_for(
         &self,
         scope: &ActiveScope,
@@ -1126,10 +1249,26 @@ impl McpGateway {
         self.refresh_pins_if_changed();
         let has_existing = {
             let cat = self.catalog.lock().unwrap_or_else(|e| e.into_inner());
-            cat.iter().any(|e| {
-                e.is_authorized_for(scope, effective_tier, complexity)
-                    && !self.server_breaker_open(&e.server_id)
-            })
+            let mut hot_count = 0usize;
+            let mut found = false;
+            for e in cat.iter() {
+                if !e.is_authorized_for(scope, effective_tier, complexity)
+                    || self.server_breaker_open(&e.server_id)
+                {
+                    continue;
+                }
+                if e.exposure == McpExposure::Hot {
+                    hot_count += 1;
+                    if hot_count > MAX_HOT_MCP_TOOLS {
+                        found = true;
+                        break;
+                    }
+                } else {
+                    found = true;
+                    break;
+                }
+            }
+            found
         };
         has_existing || self.has_unsynced_lazy_on_demand_server(scope, effective_tier)
     }
@@ -1336,7 +1475,8 @@ impl McpGateway {
             return Ok("<mcp_catalog_hits empty=\"true\"/>".to_string());
         }
 
-        // 2. Lexical rank over `jieba-rs` segmented terms
+        // 2. Lexical rank: SQLite FTS5 BM25 (`mcp_tools_fts`, strictly pre-filtered to authorized IDs)
+        //    supplemented by exact server/tool/alias substring signals.
         let q_terms: Vec<String> = self
             .memory
             .segment_terms_for_query(query)
@@ -1346,7 +1486,24 @@ impl McpGateway {
             .collect();
         let q_lower = query.to_ascii_lowercase();
 
-        let mut lex_scores: Vec<(usize, f64)> = Vec::new();
+        let allowed_cids: Vec<String> = eligible.iter().map(|e| e.canonical_id.clone()).collect();
+        let cid_to_idx: HashMap<&str, usize> = eligible
+            .iter()
+            .enumerate()
+            .map(|(idx, e)| (e.canonical_id.as_str(), idx))
+            .collect();
+        let fts_hits = self
+            .memory
+            .search_mcp_tools_fts(&allowed_cids, &q_terms, 24)
+            .unwrap_or_default();
+        let mut fts_ranks: Vec<usize> = Vec::with_capacity(fts_hits.len());
+        for (cid, _) in &fts_hits {
+            if let Some(&idx) = cid_to_idx.get(cid.as_str()) {
+                fts_ranks.push(idx);
+            }
+        }
+
+        let mut exact_scores: Vec<(usize, f64)> = Vec::new();
         for (idx, entry) in eligible.iter().enumerate() {
             let mut score = 0.0_f64;
             if q_lower.contains(&entry.server_id.to_ascii_lowercase()) {
@@ -1360,21 +1517,11 @@ impl McpGateway {
                     score += 3.5;
                 }
             }
-            let entry_set: HashSet<String> = entry
-                .search_terms
-                .iter()
-                .map(|t| t.to_ascii_lowercase())
-                .collect();
-            for qt in &q_terms {
-                if entry_set.contains(qt) {
-                    score += if qt.chars().count() >= 3 { 1.5 } else { 0.8 };
-                }
-            }
             if score > 0.0 {
-                lex_scores.push((idx, score));
+                exact_scores.push((idx, score));
             }
         }
-        lex_scores.sort_by(|a, b| b.1.total_cmp(&a.1));
+        exact_scores.sort_by(|a, b| b.1.total_cmp(&a.1));
 
         // 3. Optional Stage B dense cosine rank (`memory_embeddings['mcp_tool']`)
         let mut dense_scores: Vec<(usize, f32)> = Vec::new();
@@ -1391,7 +1538,9 @@ impl McpGateway {
                 && let Some(q_vec) = out.vectors.first()
                 && let Ok(stored) = self.memory.load_mcp_tool_embeddings(&out.model_fingerprint)
             {
-                let floor = (out.min_cosine - 0.08).clamp(0.35, 0.55);
+                let floor = self
+                    .discover_min_cosine
+                    .unwrap_or_else(|| (out.min_cosine - 0.08).clamp(0.35, 0.55));
                 for (idx, entry) in eligible.iter().enumerate() {
                     if let Some((_, vec_i8)) = stored.get(&entry.canonical_id)
                         && let Some(sim) = cosine_i8_unit(vec_i8, q_vec)
@@ -1404,14 +1553,17 @@ impl McpGateway {
             }
         }
 
-        // 4. RRF fusion (k = 40)
+        // 4. RRF fusion (k = 40): SQLite FTS5 BM25 + exact alias/name matches + Stage B dense vectors
         const RRF_K: f64 = 40.0;
         let mut fused: HashMap<usize, f64> = HashMap::new();
-        for (rank, (idx, _)) in lex_scores.iter().enumerate() {
-            *fused.entry(*idx).or_insert(0.0) += 1.0 / (RRF_K + (rank as f64) + 1.0);
+        for (rank, &idx) in fts_ranks.iter().enumerate() {
+            *fused.entry(idx).or_insert(0.0) += 1.0 / (RRF_K + (rank as f64) + 1.0);
         }
-        for (rank, (idx, _)) in dense_scores.iter().enumerate() {
-            *fused.entry(*idx).or_insert(0.0) += 1.0 / (RRF_K + (rank as f64) + 1.0);
+        for (rank, &(idx, _)) in exact_scores.iter().enumerate() {
+            *fused.entry(idx).or_insert(0.0) += 0.85 / (RRF_K + (rank as f64) + 1.0);
+        }
+        for (rank, &(idx, _)) in dense_scores.iter().enumerate() {
+            *fused.entry(idx).or_insert(0.0) += 1.0 / (RRF_K + (rank as f64) + 1.0);
         }
         let mut ranked: Vec<(usize, f64)> = fused.into_iter().collect();
         ranked.sort_by(|a, b| {
@@ -1419,22 +1571,43 @@ impl McpGateway {
                 .then_with(|| eligible[a.0].canonical_id.cmp(&eligible[b.0].canonical_id))
         });
 
-        // 5. Render XML dropping whole `<hit>` elements cleanly to stay <= MAX_DISCOVER_XML_CHARS
+        // 5. Render XML strictly staying `<= MAX_DISCOVER_XML_CHARS` (even on the first large tool)
+        //    by compacting an oversized single schema or dropping whole `<hit>` elements cleanly.
         let mut hit_blocks = Vec::new();
         let mut used_chars = 48usize;
         for (idx, _) in ranked.into_iter().take(limit) {
             let e = &eligible[idx];
             let schema_str = serde_json::to_string(&e.input_schema).unwrap_or_default();
-            let block = format!(
+            let mut block = format!(
                 "  <hit tool_id=\"{}\" mutability=\"{}\" summary=\"{}\">{}</hit>",
                 escape_xml_text(&e.canonical_id),
                 escape_xml_text(e.mutability.as_str()),
                 escape_xml_text(&e.description),
                 escape_xml_text(&schema_str),
             );
-            let block_chars = block.chars().count() + 1;
-            if !hit_blocks.is_empty() && used_chars + block_chars > MAX_DISCOVER_XML_CHARS {
-                break;
+            let mut block_chars = block.chars().count() + 1;
+            if used_chars + block_chars > MAX_DISCOVER_XML_CHARS {
+                if hit_blocks.is_empty() {
+                    let compact_schema = serde_json::json!({
+                        "type": "object",
+                        "required": e.input_schema.get("required").cloned().unwrap_or(serde_json::json!([])),
+                        "params": e.param_names,
+                    })
+                    .to_string();
+                    block = format!(
+                        "  <hit tool_id=\"{}\" mutability=\"{}\" summary=\"{}\">{}</hit>",
+                        escape_xml_text(&e.canonical_id),
+                        escape_xml_text(e.mutability.as_str()),
+                        escape_xml_text(&e.description),
+                        escape_xml_text(&compact_schema),
+                    );
+                    block_chars = block.chars().count() + 1;
+                    if used_chars + block_chars > MAX_DISCOVER_XML_CHARS {
+                        continue;
+                    }
+                } else {
+                    break;
+                }
             }
             used_chars += block_chars;
             hit_blocks.push(block);
@@ -1867,6 +2040,133 @@ impl McpGateway {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
+    }
+
+    /// Returns per-server health, circuit-breaker state, and tool pin counts
+    /// (`approved / pending / quarantined`) for `just-martin mcp list`.
+    /// When `probe_ping == true`, actively sends MCP `ping` to live/eager servers.
+    pub async fn server_statuses(&self, probe_ping: bool) -> Vec<McpServerStatus> {
+        self.refresh_pins_if_changed();
+        let pins = self.memory.load_mcp_tool_pins().unwrap_or_default();
+        let mut ids: Vec<String> = self.servers.keys().cloned().collect();
+        ids.sort();
+        let mut out = Vec::with_capacity(ids.len());
+        for sid in ids {
+            let Some(rt) = self.servers.get(&sid) else {
+                continue;
+            };
+            let breaker_open = self.server_breaker_open(&sid);
+            let (mut approved, mut pending, mut quarantined) = (0usize, 0usize, 0usize);
+            for p in pins.iter().filter(|p| p.server_id == sid) {
+                match p.status {
+                    McpPinStatus::Approved => approved += 1,
+                    McpPinStatus::Pending => pending += 1,
+                    McpPinStatus::Quarantined => quarantined += 1,
+                }
+            }
+            let active_transport = {
+                let g = rt.shared.lock().await;
+                g.as_ref().map(|p| Arc::clone(&p.transport))
+            };
+            let health = if breaker_open {
+                "degraded (breaker open)".to_string()
+            } else if let Some(t) = active_transport {
+                if !t.is_alive() {
+                    "disconnected".to_string()
+                } else if probe_ping {
+                    match t.ping(Duration::from_secs(3)).await {
+                        Ok(()) => "healthy (ping ok)".to_string(),
+                        Err(e) => format!("unhealthy ({e})"),
+                    }
+                } else {
+                    "connected".to_string()
+                }
+            } else if probe_ping && rt.cfg.startup == McpStartupMode::Eager {
+                let timeout = Duration::from_millis(rt.cfg.timeout_ms.clamp(1_000, 10_000));
+                match self.acquire_shared_transport(&sid, rt, timeout).await {
+                    Ok((t, _)) => match t.ping(Duration::from_secs(3)).await {
+                        Ok(()) => "healthy (ping ok)".to_string(),
+                        Err(e) => format!("unhealthy ({e})"),
+                    },
+                    Err(e) => format!("unreachable ({e})"),
+                }
+            } else {
+                "idle (on_demand)".to_string()
+            };
+            out.push(McpServerStatus {
+                server_id: sid,
+                transport: rt.cfg.transport,
+                startup: rt.cfg.startup,
+                health,
+                breaker_open,
+                approved,
+                pending,
+                quarantined,
+            });
+        }
+        out
+    }
+
+    /// Reads an optional MCP resource (`resources/read`) from an authorized server under
+    /// scope/tier gating, circuit-breaker accounting, and XML sandboxing.
+    pub async fn read_resource(
+        &self,
+        server_id: &str,
+        uri: &str,
+        scope: &ActiveScope,
+        effective_tier: TrustTier,
+        cancel: CancellationToken,
+    ) -> Result<String, String> {
+        let Some(rt) = self.servers.get(server_id).cloned() else {
+            return Err("server unavailable or unauthorized in this scope".to_string());
+        };
+        if effective_tier < rt.cfg.min_trust_tier || !rt.cfg.scope_policy.allows(scope) {
+            return Err("server unavailable or unauthorized in this scope".to_string());
+        }
+        if self.server_breaker_open(server_id) {
+            return Err(format!(
+                "MCP server `{server_id}` circuit breaker is temporarily open"
+            ));
+        }
+        let _permit = tokio::select! {
+            _ = cancel.cancelled() => return Err("cancelled".to_string()),
+            p = rt.sem.acquire() => p.map_err(|_| "MCP server semaphore closed".to_string())?,
+        };
+        let timeout = Duration::from_millis(rt.cfg.timeout_ms.clamp(1_000, 60_000));
+        let (transport, _) = match self
+            .acquire_transport_for_scope(server_id, &rt, scope, timeout)
+            .await
+        {
+            Ok(pair) => pair,
+            Err(e) => {
+                rt.breaker
+                    .lock()
+                    .unwrap_or_else(|x| x.into_inner())
+                    .record(Instant::now(), false);
+                return Err(e);
+            }
+        };
+        let text = match transport.read_resource(uri, timeout, cancel).await {
+            Ok(t) => {
+                rt.breaker
+                    .lock()
+                    .unwrap_or_else(|x| x.into_inner())
+                    .record(Instant::now(), true);
+                t
+            }
+            Err(e) => {
+                rt.breaker
+                    .lock()
+                    .unwrap_or_else(|x| x.into_inner())
+                    .record(Instant::now(), false);
+                return Err(e);
+            }
+        };
+        Ok(format_sandboxed_mcp_result(
+            server_id,
+            "resources/read",
+            &text,
+        ))
     }
 }
 

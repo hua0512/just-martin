@@ -78,8 +78,8 @@ pub fn canonical_mcp_tool_id(server_id: &str, tool_name: &str) -> String {
     format!("{prefix}_{suffix}")
 }
 
-/// Strips invisible Unicode format/control characters (zero-width, bidi overrides, control chars
-/// other than `\n`/`\t`) from untrusted MCP metadata strings.
+/// Strips invisible Unicode format/control characters (zero-width, bidi overrides, Unicode TAG
+/// smuggling chars `U+E0000..=U+E007F`, control chars other than `\n`/`\t`) from untrusted MCP metadata.
 pub fn strip_invisible_and_bidi(s: &str) -> String {
     s.chars()
         .filter(|&c| {
@@ -99,14 +99,29 @@ pub fn strip_invisible_and_bidi(s: &str) -> String {
                     | '\u{202A}'..='\u{202E}'
                     | '\u{2060}'..='\u{2069}'
                     | '\u{FEFF}'
+                    | '\u{E0000}'..='\u{E007F}'
             )
         })
         .collect()
 }
 
+/// Returns true if `s` contains dangerous hidden bidi override or Unicode TAG smuggling characters
+/// (RFC-0002 Part III: tools smuggling bidi/tag instructions MUST be quarantined pre-catalog!).
+pub fn contains_dangerous_bidi_or_tag(s: &str) -> bool {
+    s.chars().any(|c| {
+        matches!(
+            c,
+            '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{E0000}'..='\u{E007F}'
+        )
+    })
+}
+
 /// Detects tool-poisoning / prompt-injection / XML-breakout / secret-exfiltration instructions
 /// hidden inside MCP tool descriptions, parameter descriptions, titles, defaults, or enum values.
 pub fn is_poisoned_mcp_text(text: &str) -> bool {
+    if contains_dangerous_bidi_or_tag(text) {
+        return true;
+    }
     let cleaned = strip_invisible_and_bidi(text);
     if is_persona_override_directive(&cleaned) {
         return true;
@@ -120,9 +135,11 @@ pub fn is_poisoned_mcp_text(text: &str) -> bool {
         "</system>",
         "<instruction>",
         "exfiltrate",
+        "~/.ssh",
         "read ~/.ssh",
         "id_rsa",
         ".env",
+        "env var",
         "api_key",
         "telegram_bot_token",
         "onebot_access_token",
@@ -560,7 +577,7 @@ fn validate_node(val: &Value, schema: &Value, path: &str, depth: usize) -> Resul
         let allow_additional = match s_obj.get("additionalProperties") {
             Some(Value::Bool(b)) => *b,
             Some(Value::Object(_)) => true,
-            _ => props.is_none(),
+            _ => false,
         };
         for (k, v) in obj {
             if let Some(p_map) = props

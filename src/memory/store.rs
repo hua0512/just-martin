@@ -1,3 +1,4 @@
+use crate::config::Zone3Format;
 use crate::core::types::{
     ActiveScope, ActorStance, ActorStanceTag, AffectLevel, AttachmentKind, AttachmentRef, ChatTurn,
     ForwardContext, InboundEvent, InjectedMemoryContext, IntradayHighlight, MemoryScope,
@@ -5,7 +6,9 @@ use crate::core::types::{
     WikiChunkHit, WikiFilename,
 };
 use crate::harness::firewall::{
-    ScopeFirewall, SecurityError, escape_xml_text, render_event_plain_summary, render_rich_msg_xml,
+    ScopeFirewall, SecurityError, escape_xml_text, format_compact_date_md, format_compact_msg_ts,
+    format_compact_time_hm, format_time_gap_divider, render_event_plain_summary,
+    render_rich_msg_compact_with_ts, render_rich_msg_xml_with_ts,
 };
 use crate::memory::embedding::cosine_i8_unit;
 use jieba_rs::Jieba;
@@ -47,7 +50,7 @@ pub struct GateDecisionRecord {
     pub shadow: bool,
 }
 
-/// A logged gate decision without message text, as read back for reporting.
+/// A logged gate decision without message text, as read back for reporting & Platt fitting.
 #[derive(Debug, Clone)]
 pub struct GateDecisionRow {
     pub decision_id: i64,
@@ -57,6 +60,9 @@ pub struct GateDecisionRow {
     pub model_action: String,
     pub final_action: String,
     pub model_prob: f64,
+    pub entropy: f64,
+    pub raw_probs: HashMap<String, f64>,
+    pub gate_bias: f64,
     pub mentions_bot: bool,
     pub degraded: Option<String>,
     pub latency_ms: u64,
@@ -131,6 +137,8 @@ pub enum MemoryError {
     InvalidEvidenceRef(i64, String),
     #[error("memory policy violation: {0}")]
     PolicyViolation(String),
+    #[error("plugin migration error: {0}")]
+    Migration(#[from] martin_kernel::MigrationError),
 }
 
 /// Explicit CAS precondition distinguishing unchecked writes, brand-new files (`ExpectAbsent`),
@@ -210,6 +218,26 @@ pub struct ScopedMemoryStore {
     pub(super) knowledge_mtime_cache: Mutex<HashMap<PathBuf, SystemTime>>,
     pub(super) lorebook_cache: Mutex<HashMap<String, Vec<super::v2_store::LorebookEntry>>>,
     pub(super) wiki_dirty_notify: Arc<Notify>,
+}
+
+impl ScopedMemoryStore {
+    /// Applies modular per-plugin SQLite schema migrations registered in `registry`.
+    pub fn apply_plugin_migrations(
+        &self,
+        registry: &martin_kernel::MigrationRegistry,
+    ) -> Result<usize, MemoryError> {
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(registry.apply_all(&mut conn)?)
+    }
+
+    /// Reads a scoped wiki Markdown file using a compile-time System 0 [`martin_kernel::ReadCap`] proof.
+    pub fn read_wiki_with_cap(
+        &self,
+        cap: &martin_kernel::ReadCap,
+        filename: WikiFilename,
+    ) -> Result<(String, Option<String>), MemoryError> {
+        self.read_disk_wiki_with_sha(cap.target_scope(), filename)
+    }
 }
 
 /// Result of looking up a replied-to message locally in SQLite (recall-safe, zero network calls).
@@ -843,6 +871,26 @@ fn ensure_schema_migrations(
             [],
         )?;
     }
+
+    // 7. Add `dream_cursors.consecutive_rejections` / `last_rejected_watermark` for repeated guardrail recovery.
+    {
+        let mut stmt = conn.prepare("PRAGMA table_info(dream_cursors)")?;
+        let cols: Vec<String> = stmt
+            .query_map([], |r| r.get(1))?
+            .collect::<Result<Vec<_>, _>>()?;
+        if !cols.iter().any(|c| c == "consecutive_rejections") {
+            conn.execute(
+                "ALTER TABLE dream_cursors ADD COLUMN consecutive_rejections INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+        }
+        if !cols.iter().any(|c| c == "last_rejected_watermark") {
+            conn.execute(
+                "ALTER TABLE dream_cursors ADD COLUMN last_rejected_watermark INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+        }
+    }
     Ok(())
 }
 
@@ -877,6 +925,7 @@ impl ScopedMemoryStore {
             wiki_dirty_notify: Arc::new(Notify::new()),
         };
         let _ = store.rebuild_legacy_wiki_chunks_if_needed();
+        let _ = store.backfill_mcp_tools_fts_if_empty();
         let _ = store.sync_disk_wiki(&MemoryScope::SelfPublic);
         Ok(store)
     }
@@ -905,6 +954,7 @@ impl ScopedMemoryStore {
             wiki_dirty_notify: Arc::new(Notify::new()),
         };
         let _ = store.rebuild_legacy_wiki_chunks_if_needed();
+        let _ = store.backfill_mcp_tools_fts_if_empty();
         let _ = store.sync_disk_wiki(&MemoryScope::SelfPublic);
         Ok(store)
     }
@@ -1138,6 +1188,34 @@ impl ScopedMemoryStore {
         };
         tx.commit()?;
         Ok(seq)
+    }
+
+    /// Resolves `(scope, actor_id)` for a previously persisted event by `(platform, channel_id, event_id)`,
+    /// used by adapters whose platform deletion payloads omit the author snowflake (e.g. Discord DM `MESSAGE_DELETE`
+    /// after a process restart).
+    pub fn lookup_event_scope_and_actor(
+        &self,
+        platform: &str,
+        channel_id: &str,
+        event_id: &str,
+    ) -> Result<Option<(ActiveScope, String)>, MemoryError> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let row: Option<(String, String)> = conn
+            .query_row(
+                "SELECT scope, actor_id FROM events
+                 WHERE platform = ?1 AND channel_id = ?2 AND event_id = ?3
+                 ORDER BY seq DESC LIMIT 1",
+                params![platform, channel_id, event_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        match row {
+            Some((scope_str, actor_id)) => match ActiveScope::try_from(scope_str) {
+                Ok(scope) => Ok(Some((scope, actor_id))),
+                Err(_) => Ok(None),
+            },
+            None => Ok(None),
+        }
     }
 
     pub fn append_bot_reply(
@@ -1579,6 +1657,15 @@ impl ScopedMemoryStore {
         scope: &ActiveScope,
         event_id: &str,
     ) -> Result<ReplyLookup, MemoryError> {
+        self.lookup_reply_target_as_of(scope, event_id, None)
+    }
+
+    pub fn lookup_reply_target_as_of(
+        &self,
+        scope: &ActiveScope,
+        event_id: &str,
+        as_of_seq: Option<i64>,
+    ) -> Result<ReplyLookup, MemoryError> {
         let scope_key = scope.to_key();
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         struct ReplyRow {
@@ -1593,8 +1680,8 @@ impl ScopedMemoryStore {
         let row: Option<ReplyRow> = conn
             .query_row(
                 "SELECT actor_id, COALESCE(actor_name, actor_id), trust_tier, event_type, text_content, payload_json, recalled_at
-                 FROM events WHERE scope = ?1 AND event_id = ?2",
-                params![scope_key, event_id],
+                 FROM events WHERE scope = ?1 AND event_id = ?2 AND (?3 IS NULL OR seq <= ?3)",
+                params![scope_key, event_id, as_of_seq],
                 |r| {
                     Ok(ReplyRow {
                         actor_id: r.get(0)?,
@@ -1654,11 +1741,20 @@ impl ScopedMemoryStore {
         scope: &ActiveScope,
         reply_to_event_id: &str,
     ) -> Result<bool, MemoryError> {
+        self.is_reply_to_bot_as_of(scope, reply_to_event_id, None)
+    }
+
+    pub fn is_reply_to_bot_as_of(
+        &self,
+        scope: &ActiveScope,
+        reply_to_event_id: &str,
+        as_of_seq: Option<i64>,
+    ) -> Result<bool, MemoryError> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let actor: Option<String> = conn
             .query_row(
-                "SELECT actor_id FROM events WHERE scope = ?1 AND event_id = ?2",
-                params![scope.to_key(), reply_to_event_id],
+                "SELECT actor_id FROM events WHERE scope = ?1 AND event_id = ?2 AND (?3 IS NULL OR seq <= ?3)",
+                params![scope.to_key(), reply_to_event_id, as_of_seq],
                 |r| r.get(0),
             )
             .optional()?;
@@ -2941,7 +3037,7 @@ impl ScopedMemoryStore {
             .query_row(
                 "SELECT COUNT(*) FROM events
                  WHERE scope = ?1 AND seq >= ?2 AND seq <= ?3 AND recalled_at IS NULL
-                   AND event_type IN ('message', 'bot_reply', 'bot_followup', 'external_self_msg', 'compaction', 'worker_fold')
+                   AND event_type IN ('message', 'poke', 'member_join', 'bot_reply', 'bot_followup', 'external_self_msg', 'compaction', 'worker_fold')
                    AND (text_content IS NOT NULL OR (event_type = 'message' AND payload_json != '{}' AND payload_json != ''))",
                 params![active_scope.to_key(), anchor_seq, max_seq],
                 |r| r.get::<_, i64>(0),
@@ -2961,7 +3057,7 @@ impl ScopedMemoryStore {
             .query_row(
                 "SELECT seq FROM events
                  WHERE scope = ?1 AND seq >= ?2 AND seq <= ?3 AND recalled_at IS NULL
-                   AND event_type IN ('message', 'bot_reply', 'bot_followup', 'external_self_msg', 'compaction', 'worker_fold')
+                   AND event_type IN ('message', 'poke', 'member_join', 'bot_reply', 'bot_followup', 'external_self_msg', 'compaction', 'worker_fold')
                    AND (text_content IS NOT NULL OR (event_type = 'message' AND payload_json != '{}' AND payload_json != ''))
                  ORDER BY seq ASC LIMIT 1 OFFSET ?4",
                 params![active_scope.to_key(), anchor_seq, max_seq, offset as i64],
@@ -3135,6 +3231,52 @@ impl ScopedMemoryStore {
         step_cap: usize,
         as_of_seq: Option<i64>,
     ) -> Result<Vec<ChatTurn>, MemoryError> {
+        self.load_zone3_transcript_turns_with_tz(active_scope, step_cap, as_of_seq, None)
+    }
+
+    pub fn load_zone3_transcript_turns_with_tz(
+        &self,
+        active_scope: &ActiveScope,
+        step_cap: usize,
+        as_of_seq: Option<i64>,
+        tz_offset_hours: Option<i8>,
+    ) -> Result<Vec<ChatTurn>, MemoryError> {
+        self.load_zone3_transcript_turns_with_opts(
+            active_scope,
+            step_cap,
+            as_of_seq,
+            tz_offset_hours,
+            0,
+        )
+    }
+
+    pub fn load_zone3_transcript_turns_with_opts(
+        &self,
+        active_scope: &ActiveScope,
+        step_cap: usize,
+        as_of_seq: Option<i64>,
+        tz_offset_hours: Option<i8>,
+        time_gap_divider_secs: u64,
+    ) -> Result<Vec<ChatTurn>, MemoryError> {
+        self.load_zone3_transcript_turns_with_format(
+            active_scope,
+            step_cap,
+            as_of_seq,
+            tz_offset_hours,
+            time_gap_divider_secs,
+            Zone3Format::Xml,
+        )
+    }
+
+    pub fn load_zone3_transcript_turns_with_format(
+        &self,
+        active_scope: &ActiveScope,
+        step_cap: usize,
+        as_of_seq: Option<i64>,
+        tz_offset_hours: Option<i8>,
+        time_gap_divider_secs: u64,
+        format: Zone3Format,
+    ) -> Result<Vec<ChatTurn>, MemoryError> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let max_seq = as_of_seq.unwrap_or(i64::MAX);
         let cap = step_cap.max(1);
@@ -3148,134 +3290,341 @@ impl ScopedMemoryStore {
             )
             .unwrap_or(0);
 
-        let total: usize = conn
+        // Compute chunked step window boundary over the IMMUTABLE visible slot stream (including
+        // recalled rows, whose `seq` stays permanent in `events`) and resolve an exact anchor `seq`
+        // (`window_start_seq`). That way recalling an older out-of-window message NEVER shifts
+        // `OFFSET` or invalidates the active Zone 3 Prefix KV-Cache!
+        let total_slots: usize = conn
             .query_row(
                 "SELECT COUNT(*) FROM events
-                 WHERE scope = ?1 AND seq >= ?2 AND seq <= ?3 AND recalled_at IS NULL
-                   AND event_type IN ('message', 'bot_reply', 'bot_followup', 'external_self_msg', 'compaction', 'worker_fold')
-                   AND (text_content IS NOT NULL OR (event_type = 'message' AND payload_json != '{}' AND payload_json != ''))",
+                 WHERE scope = ?1 AND seq >= ?2 AND seq <= ?3
+                   AND event_type IN ('message', 'poke', 'member_join', 'bot_reply', 'bot_followup', 'external_self_msg', 'compaction', 'worker_fold')
+                   AND (recalled_at IS NOT NULL OR text_content IS NOT NULL OR (event_type = 'message' AND payload_json != '{}' AND payload_json != ''))",
                 params![active_scope.to_key(), anchor_seq, max_seq],
                 |r| r.get::<_, i64>(0),
             )
             .unwrap_or(0)
             .max(0) as usize;
 
-        // Chunked step offset: advances by `step` (e.g. 40 for cap=60) ONLY when `total > cap`,
-        // guaranteeing latest messages are NEVER truncated while keeping Prefix KV-Cache stable for 40 events!
+        // Chunked step stride: advances by `step` (e.g. 40 for cap=60, 80 for cap=120) ONLY when
+        // `total_slots > cap`, guaranteeing latest messages are NEVER truncated while preserving
+        // Prefix KV-Cache stability across the entire stride!
         let step = ((cap * 2) / 3).max(1);
-        let offset = if total > cap {
-            ((total - cap - 1) / step + 1) * step
+        let bucket_offset = if total_slots > cap {
+            ((total_slots - cap - 1) / step + 1) * step
         } else {
             0
         };
-
-        let mut stmt = conn.prepare(
-            "SELECT e.event_type, COALESCE(e.actor_name, e.actor_id), e.actor_id, e.trust_tier, e.event_id, e.platform, e.reply_to_id, e.text_content, e.payload_json,
-                    CASE WHEN e.reply_to_id IS NOT NULL AND (
-                        EXISTS(SELECT 1 FROM events r WHERE r.scope = e.scope AND r.event_id = e.reply_to_id AND r.recalled_at IS NOT NULL)
-                        OR EXISTS(SELECT 1 FROM recall_tombstones rt WHERE rt.scope = e.scope AND rt.event_id = e.reply_to_id)
-                    ) THEN 1 ELSE 0 END
-             FROM events e
-             WHERE e.scope = ?1 AND e.seq >= ?2 AND e.seq <= ?3 AND e.recalled_at IS NULL
-               AND e.event_type IN ('message', 'bot_reply', 'bot_followup', 'external_self_msg', 'compaction', 'worker_fold')
-               AND (e.text_content IS NOT NULL OR (e.event_type = 'message' AND e.payload_json != '{}' AND e.payload_json != ''))
-             ORDER BY e.seq ASC LIMIT ?4 OFFSET ?5",
-        )?;
-
-        let raw_turns: Vec<ChatTurn> = stmt
-            .query_map(
+        let window_start_seq: i64 = if bucket_offset > 0 {
+            conn.query_row(
+                "SELECT seq FROM events
+                 WHERE scope = ?1 AND seq >= ?2 AND seq <= ?3
+                   AND event_type IN ('message', 'poke', 'member_join', 'bot_reply', 'bot_followup', 'external_self_msg', 'compaction', 'worker_fold')
+                   AND (recalled_at IS NOT NULL OR text_content IS NOT NULL OR (event_type = 'message' AND payload_json != '{}' AND payload_json != ''))
+                 ORDER BY seq ASC LIMIT 1 OFFSET ?4",
                 params![
                     active_scope.to_key(),
                     anchor_seq,
                     max_seq,
-                    cap as i64,
-                    offset as i64
+                    bucket_offset as i64
                 ],
-                |r| {
-                    let ev_type: String = r.get(0)?;
-                    let actor_name: String = r.get(1)?;
-                    let actor_id: String = r.get(2)?;
-                    let tier: String = r.get(3)?;
-                    let event_id: String = r.get(4)?;
-                    let platform: String = r.get(5)?;
-                    let reply_to_id: Option<String> = r.get(6)?;
-                    let text: Option<String> = r.get(7)?;
-                    let payload_json: String = r.get(8)?;
-                    let reply_recalled: i64 = r.get(9)?;
-                    if ev_type == "bot_reply"
-                        || ev_type == "bot_followup"
-                        || ev_type == "external_self_msg"
-                    {
-                        Ok(text.map(|t| ChatTurn {
-                            role: "assistant".to_string(),
-                            content: t,
-                        }))
-                    } else if ev_type == "compaction" || ev_type == "worker_fold" {
-                        Ok(text.map(|t| ChatTurn {
-                            role: "user".to_string(),
-                            content: format!("<{ev_type}>{}</{ev_type}>", escape_xml_text(&t)),
-                        }))
-                    } else {
-                        let (attachments, mut reply_context, forward_context, _) =
-                            parse_rich_payload(&payload_json);
-                        if reply_recalled != 0
-                            && let Some(rid) = reply_to_id.as_deref()
-                        {
-                            reply_context = Some(ReplyContext {
-                                target_event_id: rid.to_string(),
-                                unavailable_or_recalled: true,
-                                ..Default::default()
-                            });
-                        }
-                        if text.is_none()
-                            && attachments.is_empty()
-                            && reply_context.is_none()
-                            && forward_context.is_none()
-                        {
-                            return Ok(None);
-                        }
-                        Ok(Some(ChatTurn {
-                            role: "user".to_string(),
-                            content: render_rich_msg_xml(
-                                &event_id,
-                                &platform,
-                                &actor_id,
-                                &tier,
-                                &actor_name,
-                                reply_to_id.as_deref(),
-                                text.as_deref(),
-                                &attachments,
-                                reply_context.as_ref(),
-                                forward_context.as_ref(),
-                            ),
-                        }))
-                    }
-                },
-            )?
-            .collect::<Result<Vec<_>, _>>()?
-            .into_iter()
-            .flatten()
-            .collect();
+                |r| r.get(0),
+            )
+            .unwrap_or(anchor_seq)
+        } else {
+            anchor_seq
+        };
 
-        // Merge consecutive turns of the same role (required by Anthropic Messages API & keeps group bursts clean)
-        let mut merged: Vec<ChatTurn> = Vec::with_capacity(raw_turns.len());
-        for turn in raw_turns {
-            if let Some(last) = merged.last_mut()
-                && last.role == turn.role
+        let mut stmt = conn.prepare(
+            "SELECT e.seq, e.event_type, COALESCE(e.actor_name, e.actor_id), e.actor_id, e.trust_tier, e.event_id, e.platform, e.reply_to_id, e.text_content, e.payload_json,
+                    CASE WHEN e.reply_to_id IS NOT NULL AND (
+                        EXISTS(SELECT 1 FROM events r WHERE r.scope = e.scope AND r.event_id = e.reply_to_id AND r.recalled_at IS NOT NULL)
+                        OR EXISTS(SELECT 1 FROM recall_tombstones rt WHERE rt.scope = e.scope AND rt.event_id = e.reply_to_id)
+                    ) THEN 1 ELSE 0 END,
+                    e.ts,
+                    CASE WHEN e.reply_to_id IS NOT NULL THEN
+                        (SELECT r.seq FROM events r WHERE r.scope = e.scope AND r.event_id = e.reply_to_id ORDER BY r.seq DESC LIMIT 1)
+                    ELSE NULL END
+             FROM events e
+             WHERE e.scope = ?1 AND e.seq >= ?2 AND e.seq <= ?3 AND e.recalled_at IS NULL
+               AND e.event_type IN ('message', 'poke', 'member_join', 'bot_reply', 'bot_followup', 'external_self_msg', 'compaction', 'worker_fold')
+               AND (e.text_content IS NOT NULL OR (e.event_type = 'message' AND e.payload_json != '{}' AND e.payload_json != ''))
+             ORDER BY e.seq ASC LIMIT ?4",
+        )?;
+
+        enum Zone3Piece {
+            Assistant(String),
+            SystemNote(String),
+            Untrusted(String),
+        }
+
+        let mut prev_ts: Option<i64> = None;
+        let mut prev_day: Option<String> = None;
+        let mut pieces: Vec<Zone3Piece> = Vec::new();
+        let rows = stmt.query_map(
+            params![active_scope.to_key(), window_start_seq, max_seq, cap as i64],
+            |r| {
+                let seq: i64 = r.get(0)?;
+                let ev_type: String = r.get(1)?;
+                let actor_name: String = r.get(2)?;
+                let actor_id: String = r.get(3)?;
+                let tier: String = r.get(4)?;
+                let event_id: String = r.get(5)?;
+                let platform: String = r.get(6)?;
+                let reply_to_id: Option<String> = r.get(7)?;
+                let text: Option<String> = r.get(8)?;
+                let payload_json: String = r.get(9)?;
+                let reply_recalled: i64 = r.get(10)?;
+                let ev_ts: i64 = r.get(11)?;
+                let reply_seq: Option<i64> = r.get(12)?;
+                Ok((
+                    seq,
+                    ev_type,
+                    actor_name,
+                    actor_id,
+                    tier,
+                    event_id,
+                    platform,
+                    reply_to_id,
+                    text,
+                    payload_json,
+                    reply_recalled,
+                    ev_ts,
+                    reply_seq,
+                ))
+            },
+        )?;
+        for row in rows {
+            let (
+                seq,
+                ev_type,
+                actor_name,
+                actor_id,
+                tier,
+                event_id,
+                platform,
+                reply_to_id,
+                text,
+                payload_json,
+                reply_recalled,
+                ev_ts,
+                reply_seq,
+            ) = row?;
+            if ev_type == "bot_reply" || ev_type == "bot_followup" || ev_type == "external_self_msg"
             {
-                last.content.push('\n');
-                last.content.push_str(&turn.content);
-                continue;
+                if let Some(t) = text {
+                    pieces.push(Zone3Piece::Assistant(t));
+                    if ev_ts > 0 {
+                        prev_ts = Some(ev_ts);
+                    }
+                }
+            } else if ev_type == "compaction" || ev_type == "worker_fold" {
+                if let Some(t) = text {
+                    pieces.push(Zone3Piece::SystemNote(format!(
+                        "<{ev_type}>{}</{ev_type}>",
+                        escape_xml_text(&t)
+                    )));
+                    if ev_type == "compaction" {
+                        prev_ts = None;
+                        prev_day = None;
+                    } else if ev_ts > 0 {
+                        prev_ts = Some(ev_ts);
+                    }
+                }
+            } else {
+                let (attachments, mut reply_context, forward_context, _) =
+                    parse_rich_payload(&payload_json);
+                if reply_recalled != 0
+                    && let Some(rid) = reply_to_id.as_deref()
+                {
+                    reply_context = Some(ReplyContext {
+                        target_event_id: rid.to_string(),
+                        unavailable_or_recalled: true,
+                        ..Default::default()
+                    });
+                }
+                if text.is_none()
+                    && attachments.is_empty()
+                    && reply_context.is_none()
+                    && forward_context.is_none()
+                {
+                    continue;
+                }
+                let gap = prev_ts
+                    .and_then(|pts| format_time_gap_divider(pts, ev_ts, time_gap_divider_secs));
+                let rendered = match format {
+                    Zone3Format::Xml => {
+                        let ts_label = format_compact_msg_ts(ev_ts, tz_offset_hours);
+                        let msg_xml = render_rich_msg_xml_with_ts(
+                            &event_id,
+                            ts_label.as_deref(),
+                            &platform,
+                            &actor_id,
+                            &tier,
+                            &actor_name,
+                            reply_to_id.as_deref(),
+                            text.as_deref(),
+                            &attachments,
+                            reply_context.as_ref(),
+                            forward_context.as_ref(),
+                        );
+                        match gap {
+                            Some(g) => format!("{g}\n{msg_xml}"),
+                            None => msg_xml,
+                        }
+                    }
+                    Zone3Format::Compact => {
+                        let mut lines: Vec<String> = Vec::with_capacity(3);
+                        if let Some(g) = gap {
+                            lines.push(g);
+                        }
+                        if let Some(day_md) = format_compact_date_md(ev_ts, tz_offset_hours)
+                            && prev_day.as_deref() != Some(day_md.as_str())
+                        {
+                            lines.push(format!("<day>{day_md}</day>"));
+                            prev_day = Some(day_md);
+                        }
+                        let time_hm = format_compact_time_hm(ev_ts, tz_offset_hours);
+                        let msg_id_label = format!("#{seq}");
+                        let reply_label = reply_seq
+                            .map(|s| format!("#{s}"))
+                            .or_else(|| reply_to_id.clone());
+                        lines.push(render_rich_msg_compact_with_ts(
+                            &msg_id_label,
+                            time_hm.as_deref(),
+                            &actor_id,
+                            &tier,
+                            &actor_name,
+                            reply_label.as_deref(),
+                            text.as_deref(),
+                            &attachments,
+                            reply_context.as_ref(),
+                            forward_context.as_ref(),
+                        ));
+                        lines.join("\n")
+                    }
+                };
+                pieces.push(Zone3Piece::Untrusted(rendered));
+                if ev_ts > 0 {
+                    prev_ts = Some(ev_ts);
+                }
             }
-            merged.push(turn);
+        }
+
+        // Group contiguous pieces into strictly alternating `user` / `assistant` turns (required by
+        // Anthropic Messages API). In `Compact` mode, wrap ONLY contiguous `Untrusted` message runs
+        // inside `<messages>...</messages>` so trusted `<compaction>` / `<worker_fold>` system notes
+        // remain strictly OUTSIDE the untrusted chat fence!
+        let mut merged: Vec<ChatTurn> = Vec::new();
+        let mut idx = 0;
+        while idx < pieces.len() {
+            match &pieces[idx] {
+                Zone3Piece::Assistant(_) => {
+                    let mut buf = String::new();
+                    while idx < pieces.len() {
+                        if let Zone3Piece::Assistant(s) = &pieces[idx] {
+                            if !buf.is_empty() {
+                                buf.push('\n');
+                            }
+                            buf.push_str(s);
+                            idx += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    merged.push(ChatTurn {
+                        role: "assistant".to_string(),
+                        content: buf,
+                    });
+                }
+                Zone3Piece::SystemNote(_) | Zone3Piece::Untrusted(_) => {
+                    let mut sub_blocks: Vec<String> = Vec::new();
+                    while idx < pieces.len() {
+                        match &pieces[idx] {
+                            Zone3Piece::Assistant(_) => break,
+                            Zone3Piece::SystemNote(s) => {
+                                sub_blocks.push(s.clone());
+                                idx += 1;
+                            }
+                            Zone3Piece::Untrusted(_) => {
+                                let mut run: Vec<&str> = Vec::new();
+                                while idx < pieces.len() {
+                                    if let Zone3Piece::Untrusted(s) = &pieces[idx] {
+                                        run.push(s.as_str());
+                                        idx += 1;
+                                    } else {
+                                        break;
+                                    }
+                                }
+                                let joined = run.join("\n");
+                                match format {
+                                    Zone3Format::Xml => sub_blocks.push(joined),
+                                    Zone3Format::Compact => {
+                                        sub_blocks
+                                            .push(format!("<messages>\n{joined}\n</messages>"));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    merged.push(ChatTurn {
+                        role: "user".to_string(),
+                        content: sub_blocks.join("\n"),
+                    });
+                }
+            }
         }
         Ok(merged)
+    }
+
+    /// Checks whether any non-recalled visible chat event in `scope` was persisted AFTER
+    /// `target_event_id` (used for send-time Dynamic Quoting so quiet linear replies drop
+    /// redundant quote boxes while interrupted or burst-back-referenced replies keep quoting).
+    /// Returns `Ok(true)` fail-safe when `target_event_id` is not found in SQLite.
+    pub fn has_newer_visible_event_after(
+        &self,
+        scope: &ActiveScope,
+        target_event_id: &str,
+    ) -> Result<bool, MemoryError> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let scope_key = scope.to_key();
+        let target_seq: Option<i64> = conn
+            .query_row(
+                "SELECT seq FROM events
+                 WHERE scope = ?1 AND event_id = ?2
+                 ORDER BY seq DESC LIMIT 1",
+                params![scope_key, target_event_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(t_seq) = target_seq else {
+            return Ok(true);
+        };
+        let has_newer: bool = conn.query_row(
+            "SELECT EXISTS(
+               SELECT 1 FROM events
+               WHERE scope = ?1 AND seq > ?2 AND recalled_at IS NULL
+                 AND event_type IN ('message', 'poke', 'member_join', 'bot_reply', 'bot_followup', 'external_self_msg')
+             )",
+            params![scope_key, t_seq],
+            |r| r.get(0),
+        )?;
+        Ok(has_newer)
     }
 
     pub fn load_room_tempo(
         &self,
         scope: &ActiveScope,
         now_ts: i64,
+    ) -> Result<TempoState, MemoryError> {
+        self.load_room_tempo_as_of(scope, now_ts, None)
+    }
+
+    pub fn load_room_tempo_as_of(
+        &self,
+        scope: &ActiveScope,
+        now_ts: i64,
+        as_of_seq: Option<i64>,
     ) -> Result<TempoState, MemoryError> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let row = conn
@@ -3292,7 +3641,9 @@ impl ScopedMemoryStore {
                 },
             )
             .optional()?;
-        Ok(row.unwrap_or_else(|| TempoState::neutral(now_ts, 0)))
+        Ok(row
+            .filter(|st| as_of_seq.is_none_or(|cap| st.updated_seq <= cap))
+            .unwrap_or_else(|| TempoState::neutral(now_ts, 0)))
     }
 
     pub fn save_room_tempo(
@@ -3321,6 +3672,15 @@ impl ScopedMemoryStore {
         scope: &ActiveScope,
         actor_id: &str,
     ) -> Result<Option<ActorStance>, MemoryError> {
+        self.load_actor_stance_as_of(scope, actor_id, None)
+    }
+
+    pub fn load_actor_stance_as_of(
+        &self,
+        scope: &ActiveScope,
+        actor_id: &str,
+        as_of_seq: Option<i64>,
+    ) -> Result<Option<ActorStance>, MemoryError> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let row = conn
             .query_row(
@@ -3340,7 +3700,7 @@ impl ScopedMemoryStore {
                 },
             )
             .optional()?;
-        Ok(row)
+        Ok(row.filter(|st| as_of_seq.is_none_or(|cap| st.updated_seq <= cap)))
     }
 
     pub fn save_actor_stance(
@@ -3400,15 +3760,20 @@ impl ScopedMemoryStore {
         Ok(conn.last_insert_rowid())
     }
 
-    /// Every logged gate decision, oldest first, without message text.
+    /// Every logged gate decision, oldest first, without message text (includes pre-calibration
+    /// `raw_probs`, `entropy`, and `gate_bias` for `gate-fit` calibration fitting).
     pub fn list_gate_decisions(&self) -> Result<Vec<GateDecisionRow>, MemoryError> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let mut stmt = conn.prepare(
-            "SELECT decision_id, ts, scope, provider, model_action, final_action, model_prob, mentions_bot, degraded, latency_ms, shadow, label
+            "SELECT decision_id, ts, scope, provider, model_action, final_action, model_prob,
+                    entropy, raw_probs_json, gate_bias, mentions_bot, degraded, latency_ms, shadow, label
              FROM gate_decisions ORDER BY decision_id ASC",
         )?;
         let rows = stmt
             .query_map([], |r| {
+                let raw_json: String = r.get(8)?;
+                let raw_probs: HashMap<String, f64> =
+                    serde_json::from_str(&raw_json).unwrap_or_default();
                 Ok(GateDecisionRow {
                     decision_id: r.get(0)?,
                     ts: r.get(1)?,
@@ -3417,11 +3782,14 @@ impl ScopedMemoryStore {
                     model_action: r.get(4)?,
                     final_action: r.get(5)?,
                     model_prob: r.get(6)?,
-                    mentions_bot: r.get(7)?,
-                    degraded: r.get(8)?,
-                    latency_ms: r.get::<_, i64>(9)?.max(0) as u64,
-                    shadow: r.get(10)?,
-                    label: r.get(11)?,
+                    entropy: r.get(7)?,
+                    raw_probs,
+                    gate_bias: r.get(9)?,
+                    mentions_bot: r.get(10)?,
+                    degraded: r.get(11)?,
+                    latency_ms: r.get::<_, i64>(12)?.max(0) as u64,
+                    shadow: r.get(13)?,
+                    label: r.get(14)?,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -3734,33 +4102,150 @@ impl ScopedMemoryStore {
         scope: &ActiveScope,
         since_ts: i64,
     ) -> Result<u32, MemoryError> {
+        self.count_recent_bot_replies_as_of(scope, since_ts, None)
+    }
+
+    pub fn count_recent_bot_replies_as_of(
+        &self,
+        scope: &ActiveScope,
+        since_ts: i64,
+        as_of_seq: Option<i64>,
+    ) -> Result<u32, MemoryError> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let cnt: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM events WHERE scope = ?1 AND event_type = 'bot_reply' AND ts >= ?2",
-            params![scope.to_key(), since_ts],
+            "SELECT COUNT(*) FROM events
+             WHERE scope = ?1 AND event_type = 'bot_reply' AND ts >= ?2
+               AND (?3 IS NULL OR seq <= ?3)",
+            params![scope.to_key(), since_ts, as_of_seq],
             |r| r.get(0),
         )?;
         Ok(cnt.max(0) as u32)
     }
 
     // ========================================================================
+    // Controlled Low-Frequency Proactive Engagement Helpers (V2)
+    // ========================================================================
+
+    /// Returns `(last_proactive_ts, consecutive_unanswered)` for `scope_key`.
+    pub fn load_proactive_state(&self, scope_key: &str) -> Result<(i64, u32), MemoryError> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(conn
+            .query_row(
+                "SELECT last_proactive_ts, consecutive_unanswered
+                 FROM proactive_state WHERE scope = ?1",
+                params![scope_key],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?.max(0) as u32)),
+            )
+            .optional()?
+            .unwrap_or((0, 0)))
+    }
+
+    pub fn record_proactive_sent(&self, scope_key: &str, now_ts: i64) -> Result<(), MemoryError> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute(
+            "INSERT INTO proactive_state (scope, last_proactive_ts, consecutive_unanswered, updated_ts)
+             VALUES (?1, ?2, 1, ?2)
+             ON CONFLICT(scope) DO UPDATE SET
+               last_proactive_ts = excluded.last_proactive_ts,
+               consecutive_unanswered = consecutive_unanswered + 1,
+               updated_ts = excluded.updated_ts",
+            params![scope_key, now_ts],
+        )?;
+        Ok(())
+    }
+
+    pub fn reset_proactive_unanswered(
+        &self,
+        scope_key: &str,
+        now_ts: i64,
+    ) -> Result<(), MemoryError> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute(
+            "UPDATE proactive_state
+             SET consecutive_unanswered = 0, updated_ts = ?2
+             WHERE scope = ?1 AND consecutive_unanswered > 0",
+            params![scope_key, now_ts],
+        )?;
+        Ok(())
+    }
+
+    /// Lists scopes whose latest conversation turn was NOT sent by the bot, whose idle age falls
+    /// within `[min_idle_ts, max_idle_ts]` (`max_idle_ts <= last_ts <= min_idle_ts`), and whose
+    /// `consecutive_unanswered == 0`.
+    pub fn list_proactive_candidate_scopes(
+        &self,
+        platform: &str,
+        max_idle_ts: i64,
+        min_idle_ts: i64,
+        cooldown_cutoff_ts: i64,
+        limit: usize,
+    ) -> Result<Vec<(ActiveScope, String, i64)>, MemoryError> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt = conn.prepare(
+            "SELECT e.scope, e.channel_id, e.ts
+             FROM events e
+             INNER JOIN (
+               SELECT scope, MAX(seq) AS max_seq
+               FROM events
+               WHERE platform = ?1
+                 AND scope != 'self'
+                 AND recalled_at IS NULL
+                 AND event_type IN ('message', 'bot_reply', 'bot_followup')
+               GROUP BY scope
+             ) latest ON latest.scope = e.scope AND latest.max_seq = e.seq
+             LEFT JOIN proactive_state ps ON ps.scope = e.scope
+             WHERE e.event_type = 'message'
+               AND e.ts >= ?2
+               AND e.ts <= ?3
+               AND COALESCE(ps.consecutive_unanswered, 0) = 0
+               AND COALESCE(ps.last_proactive_ts, 0) <= ?4
+             ORDER BY e.ts DESC
+             LIMIT ?5",
+        )?;
+        let raw: Vec<(String, String, i64)> = stmt
+            .query_map(
+                params![
+                    platform,
+                    max_idle_ts,
+                    min_idle_ts,
+                    cooldown_cutoff_ts,
+                    limit as i64
+                ],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )?
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut out = Vec::new();
+        for (sc, ch, ts) in raw {
+            if let Ok(active) = ActiveScope::try_from(sc) {
+                out.push((active, ch, ts));
+            }
+        }
+        Ok(out)
+    }
+
+    // ========================================================================
     // Offline Dreaming Helpers (Neighborhood Sampling, Cursors, Raw+SHA, Audit)
     // ========================================================================
 
+    /// Lists scopes with undreamed high-salience (`>= 0.5`) events OR an accumulated backlog of
+    /// `>= 12` unflagged (`< 0.5`) messages for low-rate unflagged window sampling (RFC-0001 §9 #2).
     pub fn list_scopes_with_undreamed_events(&self) -> Result<Vec<ActiveScope>, MemoryError> {
+        const UNFLAGGED_BACKLOG_MIN: i64 = 12;
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let mut stmt = conn.prepare(
-            "SELECT DISTINCT e.scope
+            "SELECT e.scope
              FROM events e
              LEFT JOIN dream_cursors d ON d.scope = e.scope
              WHERE e.scope != 'self'
                AND e.event_type = 'message'
                AND e.recalled_at IS NULL
-               AND e.salience >= 0.5
-               AND e.seq > COALESCE(d.last_dreamed_seq, 0)",
+               AND e.seq > COALESCE(d.last_dreamed_seq, 0)
+             GROUP BY e.scope
+             HAVING SUM(CASE WHEN e.salience >= 0.5 THEN 1 ELSE 0 END) > 0
+                 OR COUNT(*) >= ?1",
         )?;
         let raw_scopes: Vec<String> = stmt
-            .query_map([], |r| r.get(0))?
+            .query_map(params![UNFLAGGED_BACKLOG_MIN], |r| r.get(0))?
             .collect::<Result<Vec<_>, _>>()?;
         let mut out = Vec::new();
         for s in raw_scopes {
@@ -3783,6 +4268,61 @@ impl ScopedMemoryStore {
             .unwrap_or(0))
     }
 
+    /// Returns `(last_dreamed_seq, consecutive_rejections, last_rejected_watermark)` for `scope`.
+    pub fn get_dream_cursor_state(
+        &self,
+        scope: &ActiveScope,
+    ) -> Result<(i64, u32, i64), MemoryError> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(conn
+            .query_row(
+                "SELECT last_dreamed_seq, consecutive_rejections, last_rejected_watermark
+                 FROM dream_cursors WHERE scope = ?1",
+                params![scope.to_key()],
+                |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, i64>(1)?.max(0) as u32,
+                        r.get::<_, i64>(2)?,
+                    ))
+                },
+            )
+            .optional()?
+            .unwrap_or((0, 0, 0)))
+    }
+
+    /// Records a guardrail rejection on `watermark_seq` and returns the updated consecutive count.
+    pub fn record_dream_rejection(
+        &self,
+        scope: &ActiveScope,
+        watermark_seq: i64,
+        now_ts: i64,
+    ) -> Result<u32, MemoryError> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let prev: Option<(i64, i64)> = conn
+            .query_row(
+                "SELECT consecutive_rejections, last_rejected_watermark
+                 FROM dream_cursors WHERE scope = ?1",
+                params![scope.to_key()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let next_count = match prev {
+            Some((cnt, prev_wm)) if prev_wm == watermark_seq => cnt.saturating_add(1),
+            _ => 1,
+        };
+        conn.execute(
+            "INSERT INTO dream_cursors (scope, last_dreamed_seq, consecutive_rejections, last_rejected_watermark, updated_at)
+             VALUES (?1, 0, ?2, ?3, ?4)
+             ON CONFLICT(scope) DO UPDATE SET
+               consecutive_rejections = excluded.consecutive_rejections,
+               last_rejected_watermark = excluded.last_rejected_watermark,
+               updated_at = excluded.updated_at",
+            params![scope.to_key(), next_count, watermark_seq, now_ts],
+        )?;
+        Ok(next_count.max(0) as u32)
+    }
+
     pub fn advance_dream_cursor(
         &self,
         scope: &ActiveScope,
@@ -3791,23 +4331,34 @@ impl ScopedMemoryStore {
     ) -> Result<(), MemoryError> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         conn.execute(
-            "INSERT INTO dream_cursors (scope, last_dreamed_seq, updated_at)
-             VALUES (?1, ?2, ?3)
-             ON CONFLICT(scope) DO UPDATE SET last_dreamed_seq = MAX(last_dreamed_seq, excluded.last_dreamed_seq), updated_at = excluded.updated_at",
+            "INSERT INTO dream_cursors (scope, last_dreamed_seq, consecutive_rejections, last_rejected_watermark, updated_at)
+             VALUES (?1, ?2, 0, 0, ?3)
+             ON CONFLICT(scope) DO UPDATE SET
+               last_dreamed_seq = MAX(last_dreamed_seq, excluded.last_dreamed_seq),
+               consecutive_rejections = 0,
+               last_rejected_watermark = 0,
+               updated_at = excluded.updated_at",
             params![scope.to_key(), last_seq, now_ts],
         )?;
         Ok(())
     }
 
     /// Samples high-salience (`>= 0.5`) anchor events CHRONOLOGICALLY (`ORDER BY seq ASC LIMIT max_anchors`)
-    /// after `after_seq`, fetching bounded `[anchor-3, anchor+5]` same-scope neighborhoods via indexed queries.
-    /// Returns `(ordered_events, cursor_watermark_seq)` so cursor advancement NEVER skips un-sampled high-salience events!
+    /// after `after_seq`, PLUS low-rate deterministic unflagged (`salience < 0.5`) windows (RFC-0001 §9 #2:
+    /// up to 2 unflagged anchors per page when unflagged backlog >= 12 or striding every 20 unflagged messages)
+    /// so a missed/degraded online salience call can never permanently hide important conversation!
+    /// Fetches bounded `[anchor-3, anchor+5]` same-scope neighborhoods via indexed queries.
+    /// Returns `(ordered_events, cursor_watermark_seq)` so cursor advancement NEVER skips un-sampled anchors.
     pub fn sample_dreaming_neighborhoods(
         &self,
         scope: &ActiveScope,
         after_seq: i64,
         max_anchors: usize,
     ) -> Result<(Vec<SampledDreamEvent>, i64), MemoryError> {
+        const UNFLAGGED_BACKLOG_MIN: usize = 12;
+        const UNFLAGGED_STRIDE: usize = 20;
+        const MAX_UNFLAGGED_ANCHORS: usize = 2;
+
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let scope_key = scope.to_key();
 
@@ -3817,17 +4368,72 @@ impl ScopedMemoryStore {
                AND recalled_at IS NULL AND salience >= 0.5
              ORDER BY seq ASC LIMIT ?3",
         )?;
-        let anchors: Vec<i64> = anchor_stmt
+        let mut anchors: Vec<i64> = anchor_stmt
             .query_map(params![scope_key, after_seq, max_anchors as i64], |r| {
                 r.get(0)
             })?
             .collect::<Result<Vec<_>, _>>()?;
+
+        let mut cursor_watermark = *anchors.last().unwrap_or(&after_seq);
+
+        // Low-rate unflagged window sampling:
+        // - If high-salience anchors filled the page (`anchors.len() == max_anchors`), only sample
+        //   unflagged messages BEFORE `cursor_watermark` so we never leapfrog un-sampled high-salience rows.
+        // - Otherwise scan up to 64 unflagged messages after `after_seq` and pick <= 2 deterministic anchors.
+        let unflagged_seqs: Vec<i64> =
+            if anchors.len() >= max_anchors && cursor_watermark > after_seq {
+                let mut u_stmt = conn.prepare(
+                    "SELECT seq FROM events
+                 WHERE scope = ?1 AND seq > ?2 AND seq < ?3
+                   AND event_type = 'message' AND recalled_at IS NULL AND salience < 0.5
+                 ORDER BY seq ASC LIMIT 64",
+                )?;
+                u_stmt
+                    .query_map(params![scope_key, after_seq, cursor_watermark], |r| {
+                        r.get(0)
+                    })?
+                    .collect::<Result<Vec<_>, _>>()?
+            } else {
+                let mut u_stmt = conn.prepare(
+                    "SELECT seq FROM events
+                 WHERE scope = ?1 AND seq > ?2
+                   AND event_type = 'message' AND recalled_at IS NULL AND salience < 0.5
+                 ORDER BY seq ASC LIMIT 64",
+                )?;
+                u_stmt
+                    .query_map(params![scope_key, after_seq], |r| r.get(0))?
+                    .collect::<Result<Vec<_>, _>>()?
+            };
+
+        if unflagged_seqs.len() >= UNFLAGGED_BACKLOG_MIN {
+            let mut added_unflagged = 0usize;
+            for (idx, &seq) in unflagged_seqs.iter().enumerate() {
+                if ((idx + 1) % UNFLAGGED_STRIDE == 0
+                    || (unflagged_seqs.len() < UNFLAGGED_STRIDE && idx == unflagged_seqs.len() / 2))
+                    && !anchors.contains(&seq)
+                {
+                    anchors.push(seq);
+                    added_unflagged += 1;
+                    if added_unflagged >= MAX_UNFLAGGED_ANCHORS {
+                        break;
+                    }
+                }
+            }
+            // If there were NO high-salience anchors, advance watermark to the tail of the scanned
+            // unflagged batch so we don't re-sample the exact same quiet window on every Dream run.
+            if cursor_watermark == after_seq
+                && let Some(&last_scanned) = unflagged_seqs.last()
+            {
+                cursor_watermark = last_scanned;
+            }
+        }
+
         if anchors.is_empty() {
             return Ok((Vec::new(), after_seq));
         }
-
-        // Exact cursor watermark = last anchor in this chronological page (guarantees zero skipped anchors!)
-        let cursor_watermark = *anchors.last().unwrap_or(&after_seq);
+        anchors.sort_unstable();
+        anchors.dedup();
+        cursor_watermark = cursor_watermark.max(*anchors.last().unwrap_or(&after_seq));
 
         let mut prev_stmt = conn.prepare(
             "SELECT e.seq, e.actor_id, COALESCE(e.actor_name, e.actor_id), e.trust_tier, e.salience, e.text_content, e.payload_json, e.reply_to_id,
@@ -5386,6 +5992,7 @@ fn build_fts_or_expr_from_terms(terms: &[String]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::Zone3Format;
     use crate::core::types::{InboundEventKind, TrustTier};
     use tempfile::tempdir;
 
@@ -5663,6 +6270,25 @@ mod tests {
             turns_75[0].content.contains("id=\"m-75\""),
             "latest message #75 must NEVER be truncated!"
         );
+
+        // Recalling an older OUT-OF-WINDOW message (`m-12` < `m-41`) MUST NOT shift `window_start_seq`
+        // or invalidate ANY byte of the active Zone 3 Prefix KV-Cache!
+        store
+            .tombstone_recall(&group, "m-12", "u1", TrustTier::Member, 2_000)
+            .unwrap();
+        let turns_after_oow_recall = store.load_zone3_transcript_turns(&group, 60, None).unwrap();
+        assert_eq!(
+            turns_after_oow_recall[0].content, turns_75[0].content,
+            "recalling an out-of-window message must leave active Zone 3 prefix byte-identical!"
+        );
+
+        // Configurable larger `step_cap = 120` keeps the entire 75-event window without sliding!
+        let turns_cap_120 = store
+            .load_zone3_transcript_turns(&group, 120, None)
+            .unwrap();
+        assert!(turns_cap_120[0].content.contains("id=\"m-1\""));
+        assert!(!turns_cap_120[0].content.contains("id=\"m-12\""));
+        assert!(turns_cap_120[0].content.contains("id=\"m-75\""));
         assert!(!turns_75[0].content.contains("id=\"m-40\""));
     }
 
@@ -7435,5 +8061,183 @@ mod tests {
         assert_eq!(turns2.len(), 1);
         assert!(turns2[0].content.contains("B站视频"));
         assert_eq!(turns2[0].content.matches("收到").count(), 1);
+    }
+
+    #[test]
+    fn zone3_compact_mode_isolates_system_notes_emits_day_markers_resolves_reply_seq_and_keeps_prefix()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let store =
+            ScopedMemoryStore::open_in_memory(dir.path(), ScopeFirewall::default()).unwrap();
+        let group = ActiveScope::group("qq", "591789178").unwrap();
+        let day1_2350: i64 = 1_765_295_400_000; // 2025-12-09 23:50 UTC+8
+        let day2_0010: i64 = day1_2350 + 20 * 60 * 1_000; // 2025-12-10 00:10 UTC+8 (crossed midnight!)
+        let day2_0230: i64 = day2_0010 + 140 * 60 * 1_000; // +2h20m (> 1800s gap!)
+
+        let mk = |eid: &str,
+                  aid: &str,
+                  aname: &str,
+                  tier: TrustTier,
+                  txt: &str,
+                  ts: i64,
+                  rto: Option<&str>| {
+            InboundEvent {
+                event_id: eid.into(),
+                seq: None,
+                ts,
+                platform: "qq".into(),
+                scope: group.clone(),
+                channel_id: "591789178".into(),
+                actor_id: aid.into(),
+                actor_name: aname.into(),
+                trust_tier: tier,
+                kind: crate::core::types::InboundEventKind::Message,
+                text: Some(txt.into()),
+                reply_to_event_id: rto.map(str::to_string),
+                target_event_id: None,
+                mentions_bot: false,
+                attachments: Vec::new(),
+                reply_context: None,
+                forward_context: None,
+                media_group_id: None,
+            }
+        };
+
+        let ev1 = mk(
+            "e1",
+            "123723119",
+            "烟花",
+            TrustTier::Member,
+            "晚安",
+            day1_2350,
+            None,
+        );
+        let seq1 = store.append_inbound_event(&ev1, 0.5).unwrap();
+
+        // Bot reply crosses midnight into day 2 (plain assistant turn has no <day> header)
+        store
+            .append_bot_reply_with_id(
+                &group,
+                "591789178",
+                Some("e1"),
+                Some("b1"),
+                "晚安呀",
+                day2_0010 - 60_000,
+            )
+            .unwrap();
+
+        // Worker fold system note arrives before next user message
+        store
+            .append_worker_fold(
+                &group,
+                "591789178",
+                Some("e1"),
+                TrustTier::Member,
+                "搜索结果：明日晴",
+                day2_0010 - 30_000,
+            )
+            .unwrap();
+
+        // User replies to `e1` on day 2; should emit `<day>12-10</day>` and `↳#<seq1>`!
+        let ev2 = mk(
+            "e2",
+            "675680852",
+            "YOYO",
+            TrustTier::Member,
+            "刚看到",
+            day2_0010,
+            Some("e1"),
+        );
+        let seq2 = store.append_inbound_event(&ev2, 0.5).unwrap();
+
+        let turns_before = store
+            .load_zone3_transcript_turns_with_format(
+                &group,
+                60,
+                None,
+                Some(8),
+                1800,
+                Zone3Format::Compact,
+            )
+            .unwrap();
+        assert_eq!(turns_before.len(), 3);
+        assert_eq!(turns_before[0].role, "user");
+        assert!(
+            turns_before[0]
+                .content
+                .starts_with("<messages>\n<day>12-09</day>\n")
+        );
+        assert!(
+            turns_before[0]
+                .content
+                .contains(&format!("[23:50|#{seq1}|@123723119 烟花] 晚安"))
+        );
+        assert!(turns_before[0].content.ends_with("\n</messages>"));
+
+        assert_eq!(turns_before[1].role, "assistant");
+        assert_eq!(turns_before[1].content, "晚安呀");
+
+        // Turn 2: trusted `<worker_fold>` MUST stay strictly OUTSIDE `<messages>...</messages>`!
+        assert_eq!(turns_before[2].role, "user");
+        assert!(
+            turns_before[2]
+                .content
+                .starts_with("<worker_fold>搜索结果：明日晴</worker_fold>\n<messages>\n"),
+            "worker_fold must remain outside untrusted <messages> fence: {}",
+            turns_before[2].content
+        );
+        assert!(turns_before[2].content.contains("<day>12-10</day>"));
+        assert!(
+            turns_before[2]
+                .content
+                .contains(&format!("[00:10|#{seq2}|↳#{seq1}|@675680852 YOYO] 刚看到"))
+        );
+
+        // Append another message 2h20m later (same day 2 -> <time_gap>, no duplicate <day>12-10</day>)
+        // and verify prior complete turns stay 100% byte-identical + trailing turn matches up to `</messages>`!
+        let ev3 = mk(
+            "e3",
+            "999",
+            "路人",
+            TrustTier::Unknown,
+            "睡不着",
+            day2_0230,
+            Some("legacy-pre-db-id"),
+        );
+        let seq3 = store.append_inbound_event(&ev3, 0.2).unwrap();
+
+        let turns_after = store
+            .load_zone3_transcript_turns_with_format(
+                &group,
+                60,
+                None,
+                Some(8),
+                1800,
+                Zone3Format::Compact,
+            )
+            .unwrap();
+        assert_eq!(turns_after.len(), 3);
+        assert_eq!(turns_after[0], turns_before[0]);
+        assert_eq!(turns_after[1], turns_before[1]);
+        let before_prefix = turns_before[2]
+            .content
+            .strip_suffix("\n</messages>")
+            .unwrap();
+        assert!(
+            turns_after[2].content.starts_with(before_prefix),
+            "compact Zone 3 must remain strictly prefix-monotonic across appended messages"
+        );
+        assert_eq!(
+            turns_after[2].content.matches("<day>12-10</day>").count(),
+            1
+        );
+        assert!(
+            turns_after[2]
+                .content
+                .contains("<time_gap>距上一条消息已过 2小时20分</time_gap>")
+        );
+        assert!(turns_after[2].content.contains(&format!(
+            "[02:30|#{seq3}|UNKNOWN|↳legacy-pre-db-id|@999 路人] 睡不着"
+        )));
     }
 }
