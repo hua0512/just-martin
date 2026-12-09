@@ -249,6 +249,7 @@ struct LocalPrefetch {
     scope_latest_seq: i64,
     alias_collisions: Vec<AliasCollisionWarning>,
     lorebook_hits: Vec<LorebookMatch>,
+    jargon_hits: Vec<crate::memory::jargon::JargonHit>,
     recent_media_captions: Vec<RecentMediaCaption>,
 }
 
@@ -301,6 +302,8 @@ pub struct SocialEngine {
     plugin_host: Option<Arc<martin_agent::PluginHost>>,
     /// Optional non-blocking LLM usage metering & daily budget shedding sink (RFC-0004 Pillar 2).
     telemetry: Option<Arc<crate::telemetry::TelemetrySink>>,
+    /// Shared active platform adapter handle used for on-demand `read_attachment` & gated short-video downloads.
+    attachment_adapter: crate::skills::SharedAdapterSlot,
 }
 
 impl TurnOutcome {
@@ -330,7 +333,10 @@ impl SocialEngine {
         llm: Arc<dyn LlmSeam>,
         static_persona: String,
     ) -> Self {
-        let slow_worker = SlowWorker::new(firewall.clone(), Arc::clone(&memory), Arc::clone(&llm));
+        let attachment_adapter: crate::skills::SharedAdapterSlot =
+            Arc::new(std::sync::RwLock::new(None));
+        let slow_worker = SlowWorker::new(firewall.clone(), Arc::clone(&memory), Arc::clone(&llm))
+            .with_attachment_adapter_slot(Arc::clone(&attachment_adapter));
         let persona = Arc::new(PersonaRegistry::neutral_fallback(static_persona));
         Self {
             firewall,
@@ -362,7 +368,16 @@ impl SocialEngine {
             events: martin_agent::EventBus::default(),
             plugin_host: None,
             telemetry: None,
+            attachment_adapter,
         }
+    }
+
+    /// Attaches the live platform adapter for on-demand `read_attachment` and gated short-video downloads.
+    pub fn attach_adapter(&self, adapter: Arc<dyn crate::core::seams::AdapterSeam>) {
+        *self
+            .attachment_adapter
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = Some(adapter);
     }
 
     pub fn with_telemetry(mut self, telemetry: Option<Arc<crate::telemetry::TelemetrySink>>) -> Self {
@@ -795,6 +810,7 @@ impl SocialEngine {
             scope_latest_seq,
             alias_collisions,
             lorebook_hits,
+            jargon_hits,
             recent_media_captions,
         } = self
             .prefetch_local_context(
@@ -805,6 +821,7 @@ impl SocialEngine {
                 msg_last_seq_opt,
                 as_of_seq,
                 limits.zone3_step_cap,
+                limits.jargon_enabled,
                 now_ts,
                 rate_now_ts,
             )
@@ -1019,12 +1036,14 @@ impl SocialEngine {
         // Resolve ALL image / thumbnail / quoted-image attachments IN SYSTEM 0 into verified
         // `data:image/<mime>;base64,...` URIs BEFORE Stage 1 AND Stage 2 (100% Anti-SSRF + magic-byte +
         // 3-Tier L0/L1/L2 scoped image cache + shared Vision Single-Flight!).
+        let is_addressed_or_dm = mentions_bot || frame.scope.is_private();
         let vision_batch = self
             .resolve_safe_vision_media(
                 &frame.scope,
                 &trusted_inputs.media,
                 &limits,
                 persist_events,
+                is_addressed_or_dm,
                 cancel.clone(),
             )
             .await;
@@ -1844,6 +1863,7 @@ impl SocialEngine {
                         &pre_recalled,
                         &alias_collisions,
                         &lorebook_hits,
+                        &jargon_hits,
                         use_memory,
                         persist_events,
                     );
@@ -2040,6 +2060,7 @@ impl SocialEngine {
                     &final_recalled,
                     &alias_collisions,
                     &lorebook_hits,
+                    &jargon_hits,
                     use_memory,
                     persist_events,
                 );
@@ -2476,6 +2497,7 @@ impl SocialEngine {
         msg_last_seq_opt: Option<i64>,
         as_of_seq: Option<i64>,
         zone3_step_cap: usize,
+        jargon_enabled: bool,
         now_ts: i64,
         rate_now_ts: i64,
     ) -> Result<LocalPrefetch, BoxError> {
@@ -2614,6 +2636,35 @@ impl SocialEngine {
                 } else {
                     Vec::new()
                 };
+                let jargon_hits = if jargon_enabled && scope_c.is_group() && as_of_seq.is_none() {
+                    let lore_keys: Vec<(String, String)> =
+                        lorebook_hits.iter().map(|lm| lm.key.clone()).collect();
+                    let mut covered: std::collections::HashSet<String> =
+                        mem2.lorebook_triggers_for_keys(&lore_keys);
+                    for lm in &lorebook_hits {
+                        let heading_l = lm.hit.heading.trim().to_lowercase();
+                        if !heading_l.is_empty() {
+                            covered.insert(heading_l.clone());
+                            for tok in heading_l.split(|c: char| {
+                                c.is_whitespace()
+                                    || matches!(c, '/' | '、' | ',' | '，' | '|' | ':' | '：' | '(' | ')' | '（' | '）')
+                            }) {
+                                let t = tok.trim();
+                                if t.chars().count() >= 2 {
+                                    covered.insert(t.to_string());
+                                }
+                            }
+                        }
+                    }
+                    mem2.match_scope_jargon(
+                        &scope_c,
+                        &query_text,
+                        &covered,
+                        crate::memory::jargon::JARGON_MAX_ZONE4_ITEMS,
+                    )
+                } else {
+                    Vec::new()
+                };
                 let zone3_start_seq =
                     mem2.zone3_window_start_seq(&scope_c, zone3_step_cap, as_of_seq)?;
                 let recent_context =
@@ -2702,6 +2753,7 @@ impl SocialEngine {
                     scope_latest_seq: latest_seq,
                     alias_collisions,
                     lorebook_hits,
+                    jargon_hits,
                     recent_media_captions,
                 })
             },
@@ -2806,6 +2858,7 @@ impl SocialEngine {
         pre_recalled: &RecallResult,
         alias_collisions: &[AliasCollisionWarning],
         lorebook_hits: &[LorebookMatch],
+        jargon_hits: &[crate::memory::jargon::JargonHit],
         use_memory: bool,
         persist_events: bool,
     ) -> Vec<String> {
@@ -2888,6 +2941,9 @@ impl SocialEngine {
                 })
                 .collect();
             tail_parts.push(format!("[触发知识条目]\n{}", lines.join("\n")));
+        }
+        if let Some(glossary) = crate::memory::jargon::render_zone4_jargon_glossary(jargon_hits) {
+            tail_parts.push(glossary);
         }
         if use_memory
             && (!pre_recalled.wiki_chunks.is_empty()

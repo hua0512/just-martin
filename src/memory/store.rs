@@ -18,6 +18,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
@@ -202,6 +203,20 @@ pub struct PendingWikiEmbed {
     pub embed_text: String,
 }
 
+/// Cached extracted document text stored per `(scope, sha256)` in `attachment_text_cache`
+/// and atomically erased on `tombstone_recall`.
+#[derive(Debug, Clone)]
+pub struct CachedAttachmentText {
+    pub sha256: String,
+    pub file_name: String,
+    pub mime_type: String,
+    pub extracted_text: String,
+    pub char_count: usize,
+    pub truncated: bool,
+}
+
+type JargonCacheMap = HashMap<String, (i64, u64, Arc<super::jargon::ScopeJargonMatcher>)>;
+
 /// Zero-Split-Brain Scoped Memory Store:
 /// - SQLite owns immutable `events` + mechanical state (`room_tempo`, `actor_stance`, `worker_tasks`).
 /// - Disk Scoped Markdown (`data/memory/`) owns distilled long-term memory.
@@ -218,6 +233,8 @@ pub struct ScopedMemoryStore {
     mtime_cache: Mutex<HashMap<PathBuf, SystemTime>>,
     pub(super) knowledge_mtime_cache: Mutex<HashMap<PathBuf, SystemTime>>,
     pub(super) lorebook_cache: Mutex<HashMap<String, Vec<super::v2_store::LorebookEntry>>>,
+    jargon_matcher_cache: Mutex<JargonCacheMap>,
+    jargon_gen: AtomicU64,
     pub(super) wiki_dirty_notify: Arc<Notify>,
 }
 
@@ -1170,6 +1187,8 @@ impl ScopedMemoryStore {
             mtime_cache: Mutex::new(HashMap::new()),
             knowledge_mtime_cache: Mutex::new(HashMap::new()),
             lorebook_cache: Mutex::new(HashMap::new()),
+            jargon_matcher_cache: Mutex::new(HashMap::new()),
+            jargon_gen: AtomicU64::new(0),
             wiki_dirty_notify: Arc::new(Notify::new()),
         };
         let _ = store.rebuild_legacy_wiki_chunks_if_needed();
@@ -1200,6 +1219,8 @@ impl ScopedMemoryStore {
             mtime_cache: Mutex::new(HashMap::new()),
             knowledge_mtime_cache: Mutex::new(HashMap::new()),
             lorebook_cache: Mutex::new(HashMap::new()),
+            jargon_matcher_cache: Mutex::new(HashMap::new()),
+            jargon_gen: AtomicU64::new(0),
             wiki_dirty_notify: Arc::new(Notify::new()),
         };
         let _ = store.rebuild_legacy_wiki_chunks_if_needed();
@@ -1359,6 +1380,400 @@ impl ScopedMemoryStore {
             }
         }
         Ok((total, per_scope))
+    }
+
+    // =========================================================================
+    // RFC-0004 Pillar 3A: Offline Dreaming Auto-Jargon & Lazy `<0.2ms` Matcher
+    // =========================================================================
+
+    pub fn apply_dreaming_jargon_patches(
+        &self,
+        scope: &ActiveScope,
+        patches: &[super::jargon::JargonPatchCandidate],
+        forbidden_terms: &[String],
+        now_ts: i64,
+    ) -> Result<super::jargon::JargonUpsertSummary, MemoryError> {
+        if !scope.is_group() || patches.is_empty() {
+            return Ok(super::jargon::JargonUpsertSummary::default());
+        }
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let res = super::jargon::apply_dreaming_jargon_patches_in_conn(
+            &mut conn,
+            &scope.to_key(),
+            patches,
+            forbidden_terms,
+            now_ts,
+        )?;
+        if res.accepted > 0 {
+            self.jargon_gen.fetch_add(1, Ordering::AcqRel);
+        }
+        Ok(res)
+    }
+
+    /// Lazily compiles and caches a read-only `aho-corasick` matcher per group scope keyed by
+    /// `(PRAGMA data_version, local jargon_gen)` so both in-process Dreaming/Recall writes AND
+    /// out-of-process CLI edits invalidate immediately with `<0.2ms` online matching.
+    /// Returns all normalized frontmatter `triggers` & `secondary_triggers` for the matched Lorebook
+    /// `(kb_scope, filename)` keys so Zone 4 jargon deduplication skips terms already covered by Lorebook.
+    pub fn lorebook_triggers_for_keys(&self, keys: &[(String, String)]) -> HashSet<String> {
+        let mut out = HashSet::new();
+        if keys.is_empty() {
+            return out;
+        }
+        let cache = self
+            .lorebook_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for (kb_scope, filename) in keys {
+            if let Some(entries) = cache.get(kb_scope) {
+                for entry in entries {
+                    if entry.filename == *filename {
+                        for trig in entry.triggers.iter().chain(entry.secondary_triggers.iter()) {
+                            let norm = trig.trim().to_lowercase();
+                            if !norm.is_empty() {
+                                out.insert(norm);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    pub fn match_scope_jargon(
+        &self,
+        scope: &ActiveScope,
+        haystack: &str,
+        covered_terms_lower: &HashSet<String>,
+        max_items: usize,
+    ) -> Vec<super::jargon::JargonHit> {
+        if !scope.is_group() || haystack.trim().is_empty() || max_items == 0 {
+            return Vec::new();
+        }
+        let scope_key = scope.to_key();
+        let local_gen = self.jargon_gen.load(Ordering::Acquire);
+        let matcher: Arc<super::jargon::ScopeJargonMatcher> = {
+            let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+            let data_ver: i64 = conn
+                .query_row("PRAGMA data_version", [], |r| r.get(0))
+                .unwrap_or(0);
+            let cached = self
+                .jargon_matcher_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&scope_key)
+                .and_then(|(dv, lg, m)| (*dv == data_ver && *lg == local_gen).then(|| Arc::clone(m)));
+            if let Some(m) = cached {
+                m
+            } else {
+                let rows = super::jargon::load_active_jargon_for_scope_conn(&conn, &scope_key)
+                    .unwrap_or_default();
+                let compiled = Arc::new(super::jargon::ScopeJargonMatcher::compile(rows));
+                let mut cache = self
+                    .jargon_matcher_cache
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if cache.len() >= 128 && !cache.contains_key(&scope_key) {
+                    cache.clear();
+                }
+                cache.insert(scope_key, (data_ver, local_gen, Arc::clone(&compiled)));
+                compiled
+            }
+        };
+        matcher.match_text(haystack, covered_terms_lower, max_items)
+    }
+
+    pub fn list_scope_jargon(
+        &self,
+        scope_filter: Option<&str>,
+        status_filter: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<super::jargon::ScopeJargonRow>, MemoryError> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        super::jargon::list_scope_jargon_conn(&conn, scope_filter, status_filter, limit)
+    }
+
+    pub fn update_scope_jargon_admin(
+        &self,
+        jargon_id: i64,
+        status: Option<super::jargon::JargonStatus>,
+        meaning: Option<&str>,
+        now_ts: i64,
+    ) -> Result<bool, MemoryError> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let ok = super::jargon::update_scope_jargon_admin_conn(
+            &conn,
+            jargon_id,
+            status,
+            meaning,
+            now_ts,
+        )?;
+        if ok {
+            self.jargon_gen.fetch_add(1, Ordering::AcqRel);
+        }
+        Ok(ok)
+    }
+
+    // =========================================================================
+    // RFC-0004 Pillar 3B: On-Demand Attachment Text Cache & Lookup (Recall-Safe)
+    // =========================================================================
+
+    pub fn lookup_attachment_text_cache(
+        &self,
+        scope: &ActiveScope,
+        sha256_opt: Option<&str>,
+        unique_id_opt: Option<&str>,
+        bind_event_id_opt: Option<&str>,
+        now_ts: i64,
+    ) -> Result<Option<CachedAttachmentText>, MemoryError> {
+        let scope_key = scope.to_key();
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let row: Option<CachedAttachmentText> = if let Some(sha) = sha256_opt.filter(|s| !s.is_empty())
+        {
+            conn.query_row(
+                "SELECT sha256, file_name, mime_type, extracted_text, char_count, truncated
+                 FROM attachment_text_cache
+                 WHERE scope = ?1 AND sha256 = ?2",
+                params![scope_key, sha],
+                |r| {
+                    Ok(CachedAttachmentText {
+                        sha256: r.get(0)?,
+                        file_name: r.get(1)?,
+                        mime_type: r.get(2)?,
+                        extracted_text: r.get(3)?,
+                        char_count: r.get::<_, i64>(4)?.max(0) as usize,
+                        truncated: r.get::<_, i64>(5)? != 0,
+                    })
+                },
+            )
+            .optional()?
+        } else if let Some(uid) = unique_id_opt.filter(|s| !s.is_empty()) {
+            conn.query_row(
+                "SELECT sha256, file_name, mime_type, extracted_text, char_count, truncated
+                 FROM attachment_text_cache
+                 WHERE scope = ?1 AND platform_unique_id = ?2
+                 ORDER BY last_used_at DESC LIMIT 1",
+                params![scope_key, uid],
+                |r| {
+                    Ok(CachedAttachmentText {
+                        sha256: r.get(0)?,
+                        file_name: r.get(1)?,
+                        mime_type: r.get(2)?,
+                        extracted_text: r.get(3)?,
+                        char_count: r.get::<_, i64>(4)?.max(0) as usize,
+                        truncated: r.get::<_, i64>(5)? != 0,
+                    })
+                },
+            )
+            .optional()?
+        } else {
+            None
+        };
+
+        if let Some(ref hit) = row {
+            let _ = conn.execute(
+                "UPDATE attachment_text_cache SET last_used_at = ?1 WHERE scope = ?2 AND sha256 = ?3",
+                params![now_ts, scope_key, hit.sha256],
+            );
+            if let Some(eid) = bind_event_id_opt.filter(|s| !s.is_empty()) {
+                let is_recalled: bool = conn
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM events WHERE scope = ?1 AND event_id = ?2 AND recalled_at IS NOT NULL)
+                         OR EXISTS(SELECT 1 FROM recall_tombstones WHERE scope = ?1 AND event_id = ?2)",
+                        params![scope_key, eid],
+                        |r| r.get::<_, i64>(0),
+                    )
+                    .unwrap_or(0)
+                    != 0;
+                if !is_recalled {
+                    let _ = conn.execute(
+                        "INSERT OR IGNORE INTO attachment_cache_sightings (scope, sha256, event_id)
+                         VALUES (?1, ?2, ?3)",
+                        params![scope_key, hit.sha256, eid],
+                    );
+                }
+            }
+        }
+        Ok(row)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn store_attachment_text_cache(
+        &self,
+        scope: &ActiveScope,
+        event_id: &str,
+        sha256: &str,
+        platform_unique_id: Option<&str>,
+        file_name: &str,
+        mime_type: &str,
+        extracted_text: &str,
+        truncated: bool,
+        now_ts: i64,
+    ) -> Result<(), MemoryError> {
+        let scope_key = scope.to_key();
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = conn.transaction()?;
+        // Never cache text for an already-recalled or tombstoned event!
+        if !event_id.is_empty() {
+            let is_recalled: Option<Option<i64>> = tx
+                .query_row(
+                    "SELECT recalled_at FROM events WHERE scope = ?1 AND event_id = ?2",
+                    params![scope_key, event_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let has_tombstone: Option<i64> = tx
+                .query_row(
+                    "SELECT recalled_at FROM recall_tombstones WHERE scope = ?1 AND event_id = ?2 LIMIT 1",
+                    params![scope_key, event_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if is_recalled.flatten().is_some() || has_tombstone.is_some() {
+                return Ok(());
+            }
+        }
+        let capped_text: String = extracted_text.chars().take(32_000).collect();
+        let char_count = capped_text.chars().count() as i64;
+        let is_trunc = i64::from(truncated || extracted_text.chars().count() > 32_000);
+        tx.execute(
+            "INSERT INTO attachment_text_cache (
+               scope, sha256, platform_unique_id, file_name, mime_type,
+               extracted_text, char_count, truncated, created_at, last_used_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9)
+             ON CONFLICT(scope, sha256) DO UPDATE SET
+               platform_unique_id = COALESCE(excluded.platform_unique_id, attachment_text_cache.platform_unique_id),
+               file_name = excluded.file_name,
+               mime_type = excluded.mime_type,
+               extracted_text = excluded.extracted_text,
+               char_count = excluded.char_count,
+               truncated = excluded.truncated,
+               last_used_at = excluded.last_used_at",
+            params![
+                scope_key,
+                sha256,
+                platform_unique_id,
+                file_name,
+                mime_type,
+                capped_text,
+                char_count,
+                is_trunc,
+                now_ts
+            ],
+        )?;
+        if !event_id.is_empty() {
+            tx.execute(
+                "INSERT OR IGNORE INTO attachment_cache_sightings (scope, sha256, event_id)
+                 VALUES (?1, ?2, ?3)",
+                params![scope_key, sha256, event_id],
+            )?;
+        }
+        // Keep per-scope attachment cache bounded to 200 LRU entries.
+        tx.execute(
+            "DELETE FROM attachment_text_cache
+             WHERE scope = ?1 AND sha256 NOT IN (
+               SELECT sha256 FROM attachment_text_cache
+               WHERE scope = ?1 ORDER BY last_used_at DESC LIMIT 200
+             )",
+            params![scope_key],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Resolves a recent unrecalled `>= Member` `AttachmentKind::File` attachment in `scope` for
+    /// on-demand `read_attachment` (never returning recalled or `UNKNOWN` attachments).
+    pub fn find_recent_file_attachment(
+        &self,
+        scope: &ActiveScope,
+        event_id_opt: Option<&str>,
+        file_name_hint: Option<&str>,
+    ) -> Result<Option<(String, AttachmentRef)>, MemoryError> {
+        let scope_key = scope.to_key();
+        let needle_eid = event_id_opt.map(str::trim).filter(|s| !s.is_empty());
+        let needle_name = file_name_hint
+            .map(|s| s.trim().to_lowercase())
+            .filter(|s| !s.is_empty());
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt = conn.prepare(
+            "SELECT event_id, payload_json
+             FROM events
+             WHERE scope = ?1
+               AND recalled_at IS NULL
+               AND event_type = 'message'
+               AND trust_tier IN ('OWNER', 'TRUSTED', 'MEMBER')
+               AND (?2 IS NULL OR event_id = ?2)
+             ORDER BY seq DESC
+             LIMIT 40",
+        )?;
+        let rows: Vec<(String, String)> = stmt
+            .query_map(params![scope_key, needle_eid], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let matches_name = |att: &AttachmentRef| -> bool {
+            let Some(ref hint) = needle_name else {
+                return true;
+            };
+            att.file_name
+                .as_deref()
+                .is_some_and(|n| n.to_lowercase().contains(hint))
+        };
+
+        for (eid, payload_json) in rows {
+            let (atts, rc_opt, fc_opt, _) = parse_rich_payload(&payload_json);
+            for a in atts {
+                if a.kind == AttachmentKind::File && matches_name(&a) {
+                    return Ok(Some((eid, a)));
+                }
+            }
+            if let Some(rc) = rc_opt
+                && !rc.unavailable_or_recalled
+            {
+                let (target_eid, target_allowed) =
+                    if !rc.is_external && !rc.target_event_id.is_empty() {
+                        let target_recalled: bool = conn
+                            .query_row(
+                                "SELECT EXISTS(SELECT 1 FROM events WHERE scope = ?1 AND event_id = ?2 AND recalled_at IS NOT NULL)
+                                 OR EXISTS(SELECT 1 FROM recall_tombstones WHERE scope = ?1 AND event_id = ?2)",
+                                params![scope_key, rc.target_event_id],
+                                |r| r.get::<_, i64>(0),
+                            )
+                            .unwrap_or(0)
+                            != 0;
+                        let target_tier_ok: bool = conn
+                            .query_row(
+                                "SELECT trust_tier FROM events WHERE scope = ?1 AND event_id = ?2 LIMIT 1",
+                                params![scope_key, rc.target_event_id],
+                                |r| r.get::<_, String>(0),
+                            )
+                            .optional()?
+                            .is_none_or(|t| matches!(t.as_str(), "OWNER" | "TRUSTED" | "MEMBER"));
+                        (rc.target_event_id.clone(), !target_recalled && target_tier_ok)
+                    } else {
+                        (eid.clone(), true)
+                    };
+                if target_allowed {
+                    for a in rc.media {
+                        if a.kind == AttachmentKind::File && matches_name(&a) {
+                            return Ok(Some((target_eid, a)));
+                        }
+                    }
+                }
+            }
+            if let Some(fc) = fc_opt {
+                for item in fc.items {
+                    for a in item.attachments {
+                        if a.kind == AttachmentKind::File && matches_name(&a) {
+                            return Ok(Some((eid, a)));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(None)
     }
 
     /// Notification handle signaled whenever `wiki_chunks` changes (0ms non-blocking trigger for background `EmbeddingIndexer`).
@@ -2234,6 +2649,20 @@ impl ScopedMemoryStore {
                 redact_worker_tasks_for_event(&tx, &scope_key, target_event_id, None, now_ts)?;
                 redact_reply_quotes_for_event(&tx, &scope_key, target_event_id, None)?;
                 redact_edit_events_for_event(&tx, &scope_key, target_event_id, None, now_ts)?;
+                let jargon_touched = super::jargon::scrub_jargon_for_event_in_conn(
+                    &tx,
+                    &scope_key,
+                    target_event_id,
+                    Some(s),
+                )?;
+                if jargon_touched > 0 {
+                    self.jargon_gen.fetch_add(1, Ordering::AcqRel);
+                }
+                let _ = super::jargon::scrub_attachment_cache_for_event_in_conn(
+                    &tx,
+                    &scope_key,
+                    target_event_id,
+                )?;
                 let mut media_paths =
                     super::v2_store::scrub_stickers_and_media_cache_for_event_in_conn(
                         &tx,
@@ -2286,6 +2715,20 @@ impl ScopedMemoryStore {
                 )?;
                 if requester_filter.is_none() {
                     redact_worker_folds_for_event(&tx, &scope_key, target_event_id, now_ts)?;
+                    let jargon_touched = super::jargon::scrub_jargon_for_event_in_conn(
+                        &tx,
+                        &scope_key,
+                        target_event_id,
+                        None,
+                    )?;
+                    if jargon_touched > 0 {
+                        self.jargon_gen.fetch_add(1, Ordering::AcqRel);
+                    }
+                    let _ = super::jargon::scrub_attachment_cache_for_event_in_conn(
+                        &tx,
+                        &scope_key,
+                        target_event_id,
+                    )?;
                     let mut media_paths =
                         super::v2_store::scrub_stickers_and_media_cache_for_event_in_conn(
                             &tx,

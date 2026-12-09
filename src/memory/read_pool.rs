@@ -713,6 +713,17 @@ impl WebReadPool {
         let clamped = per_stratum.clamp(1, 50);
         self.with_readonly(|conn| sample_unlabeled_gate_decisions_conn(conn, clamped))
     }
+
+    pub fn query_scope_jargon(
+        &self,
+        scope_filter: Option<&str>,
+        status_filter: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<crate::memory::jargon::ScopeJargonRow>, MemoryError> {
+        self.with_readonly(|conn| {
+            crate::memory::jargon::list_scope_jargon_conn(conn, scope_filter, status_filter, limit)
+        })
+    }
 }
 
 #[cfg(test)]

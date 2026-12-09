@@ -823,6 +823,33 @@ impl AdapterSeam for DiscordAdapter {
         Ok(out)
     }
 
+    async fn fetch_attachment_bytes(
+        &self,
+        attachment: &AttachmentRef,
+        max_bytes: usize,
+        cancel: CancellationToken,
+    ) -> Result<Option<(Option<String>, Vec<u8>)>, SeamError> {
+        let Some(url) = attachment
+            .url
+            .as_deref()
+            .map(str::trim)
+            .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
+        else {
+            return Ok(None);
+        };
+        let fw = crate::harness::firewall::ScopeFirewall::default();
+        let (mime_hdr, bytes) = crate::skills::web_read::fetch_public_bytes_sandboxed(
+            &fw,
+            url,
+            max_bytes,
+            Duration::from_secs(10),
+            cancel,
+        )
+        .await
+        .map_err(|e| SeamError::Adapter(e.to_string()))?;
+        Ok(Some((mime_hdr.or_else(|| attachment.mime_type.clone()), bytes)))
+    }
+
     async fn set_typing(&self, channel_id: &str, _duration: Duration) -> Result<(), SeamError> {
         let base = self.cfg.api_base.trim_end_matches('/');
         let url = format!("{base}/channels/{channel_id}/typing");

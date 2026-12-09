@@ -1,7 +1,7 @@
 use crate::core::types::{
-    ActiveScope, DecisionAnswer, DecisionCapabilities, DecisionContext, DecisionMediaPart,
-    DecisionQuestion, FourZonePrompt, GroupAnnouncement, GroupRosterMember, InboundEvent, LlmTier,
-    OutboundAction, TokenUsage, TrustTier,
+    ActiveScope, AttachmentRef, DecisionAnswer, DecisionCapabilities, DecisionContext,
+    DecisionMediaPart, DecisionQuestion, FourZonePrompt, GroupAnnouncement, GroupRosterMember,
+    InboundEvent, LlmTier, OutboundAction, TokenUsage, TrustTier,
 };
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -103,6 +103,17 @@ pub trait AdapterSeam: Send + Sync {
             "fetch_group_announcements not supported on platform `{}`",
             self.platform()
         )))
+    }
+    /// On-demand sandboxed attachment byte download (RFC-0004 Pillar 3B).
+    /// Implementations MUST enforce `max_bytes`, IP-pinned Anti-SSRF (for HTTP CDNs), zero secret
+    /// URL leaks (e.g. Telegram `getFile`), and NEVER read arbitrary host `file://` or local paths.
+    async fn fetch_attachment_bytes(
+        &self,
+        _attachment: &AttachmentRef,
+        _max_bytes: usize,
+        _cancel: CancellationToken,
+    ) -> Result<Option<(Option<String>, Vec<u8>)>, SeamError> {
+        Ok(None)
     }
     fn parse_inbound(&self, raw: serde_json::Value) -> Result<InboundEvent, SeamError>;
 }

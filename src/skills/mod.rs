@@ -1,6 +1,7 @@
 //! System-0-sandboxed skills & `ToolExecutor` for Slow-Brain multi-step `run_tool_loop`.
 
 pub mod asr;
+pub mod attachment;
 pub mod cron;
 pub mod mcp;
 pub mod search;
@@ -8,8 +9,8 @@ pub mod web_read;
 
 use crate::config::ContentLimits;
 use crate::core::seams::{
-    EmbeddingPurpose, EmbeddingSeam, SearchDepth, SearchInput, SearchSeam, SearchTimeRange,
-    SearchTopic, ToolCallContext, ToolExecutor, ToolSpec,
+    AdapterSeam, EmbeddingPurpose, EmbeddingSeam, SearchDepth, SearchInput, SearchSeam,
+    SearchTimeRange, SearchTopic, ToolCallContext, ToolExecutor, ToolSpec,
 };
 use crate::core::types::{
     ActiveScope, MemoryScope, MentionTarget, TaskComplexity, TrustTier, WikiFilename,
@@ -21,10 +22,11 @@ use crate::memory::store::{
 };
 use crate::skills::mcp::McpGateway;
 use crate::skills::search::TavilySearchProvider;
-use crate::skills::web_read::fetch_public_url_sandboxed;
+use crate::skills::web_read::{fetch_public_bytes_sandboxed, fetch_public_url_sandboxed};
 use async_trait::async_trait;
-use std::sync::Arc;
+use sha2::Digest;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio_util::sync::CancellationToken;
 
@@ -53,6 +55,10 @@ pub fn builtin_skills() -> Vec<SkillDescriptor> {
         SkillDescriptor {
             id: "memory_recall",
             summary: "Search current scope + self/INDEX memory via FTS5 under ScopeFirewall",
+        },
+        SkillDescriptor {
+            id: "read_attachment",
+            summary: "On-demand sandboxed plain-text/CSV/JSON/.docx/.pdf attachment reader with per-scope recall-safe cache",
         },
         SkillDescriptor {
             id: "schedule_reminder",
@@ -226,6 +232,8 @@ pub struct SearchApiConfig {
     pub api_key: Option<String>,
 }
 
+pub type SharedAdapterSlot = Arc<RwLock<Option<Arc<dyn AdapterSeam>>>>;
+
 /// System-0-sandboxed tool executor injected into `LlmSeam::run_tool_loop`.
 /// Every call enforces `effective_tier`, `ScopeFirewall` IFC isolation, Anti-SSRF pinning,
 /// XML-safe pre-wrap truncation, bounded response body caps, and atomic per-scope/per-actor reminder caps.
@@ -235,6 +243,7 @@ pub struct SandboxedToolExecutor {
     search: Option<Arc<dyn SearchSeam>>,
     embedding: Option<Arc<dyn EmbeddingSeam>>,
     mcp: Option<Arc<McpGateway>>,
+    attachment_adapter: SharedAdapterSlot,
 }
 
 impl SandboxedToolExecutor {
@@ -266,6 +275,7 @@ impl SandboxedToolExecutor {
             search,
             embedding: None,
             mcp: None,
+            attachment_adapter: Arc::new(RwLock::new(None)),
         }
     }
 
@@ -281,6 +291,7 @@ impl SandboxedToolExecutor {
             search,
             embedding,
             mcp: None,
+            attachment_adapter: Arc::new(RwLock::new(None)),
         }
     }
 
@@ -297,7 +308,20 @@ impl SandboxedToolExecutor {
             search,
             embedding,
             mcp,
+            attachment_adapter: Arc::new(RwLock::new(None)),
         }
+    }
+
+    pub fn with_attachment_adapter_slot(mut self, slot: SharedAdapterSlot) -> Self {
+        self.attachment_adapter = slot;
+        self
+    }
+
+    pub fn attach_adapter(&self, adapter: Arc<dyn AdapterSeam>) {
+        *self
+            .attachment_adapter
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = Some(adapter);
     }
 
     /// Creates a per-`SlowWorker`-execution wrapper enforcing max 1 `schedule_reminder` per turn,
@@ -468,6 +492,19 @@ impl SandboxedToolExecutor {
                         "limit": { "type": "integer", "minimum": 1, "maximum": 5 }
                     },
                     "required": ["query"]
+                }),
+            },
+            ToolSpec {
+                name: "read_attachment".to_string(),
+                description: "Read and extract plain text on demand from a recent document/code/CSV/JSON/.docx/.pdf file attachment sent in this exact chat scope (supports pagination via `offset_chars` and keyword jump via `search_keyword`).".to_string(),
+                parameters_schema: serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "event_id": { "type": "string", "description": "Optional event_id of the message containing the attachment (defaults to the most recent readable file in this scope)" },
+                        "file_name": { "type": "string", "description": "Optional filename substring to select a specific recent file" },
+                        "offset_chars": { "type": "integer", "minimum": 0, "description": "Optional character offset for paginated reading (default 0)" },
+                        "search_keyword": { "type": "string", "description": "Optional keyword to jump directly to matching content inside the document" }
+                    }
                 }),
             },
         ];
@@ -772,6 +809,239 @@ impl SandboxedToolExecutor {
                 } else {
                     Ok(lines.join("\n"))
                 }
+            }
+            "read_attachment" => {
+                let event_id_opt = arguments["event_id"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let file_name_opt = arguments["file_name"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let offset_chars = arguments["offset_chars"].as_u64().unwrap_or(0) as usize;
+                let search_keyword = arguments["search_keyword"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+
+                // 1. Resolve recent unrecalled `>= Member` file attachment strictly in `ctx.active_scope`.
+                let mem_find = Arc::clone(&self.memory);
+                let scope_find = ctx.active_scope.clone();
+                let eid_find = event_id_opt.clone();
+                let fname_find = file_name_opt.clone();
+                let found = tokio::task::spawn_blocking(move || {
+                    mem_find
+                        .find_recent_file_attachment(
+                            &scope_find,
+                            eid_find.as_deref(),
+                            fname_find.as_deref(),
+                        )
+                        .map_err(|e| e.to_string())
+                })
+                .await
+                .map_err(|e| format!("join error: {e}"))??;
+
+                let Some((att_event_id, att)) = found else {
+                    return Err(
+                        "no readable file attachment found in this chat scope (files from recalled or untrusted messages are inaccessible)"
+                            .to_string(),
+                    );
+                };
+                if let Some(sz) = att.file_size
+                    && sz > limits.attachment_max_bytes as u64
+                {
+                    return Err(format!(
+                        "attachment exceeds size limit ({sz} > {} bytes)",
+                        limits.attachment_max_bytes
+                    ));
+                }
+
+                let display_name = att
+                    .file_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("attachment")
+                    .to_string();
+                let now = now_ms();
+
+                // 2. L0 zero-download lookup by `platform_unique_id` inside `attachment_text_cache`.
+                if let Some(uid) = att
+                    .file_unique_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let mem_l0 = Arc::clone(&self.memory);
+                    let scope_l0 = ctx.active_scope.clone();
+                    let uid_s = uid.to_string();
+                    let eid_s = att_event_id.clone();
+                    if let Ok(Ok(Some(cached))) = tokio::task::spawn_blocking(move || {
+                        mem_l0.lookup_attachment_text_cache(
+                            &scope_l0,
+                            None,
+                            Some(&uid_s),
+                            Some(&eid_s),
+                            now,
+                        )
+                    })
+                    .await
+                    {
+                        return Ok(attachment::slice_attachment_for_tool(
+                            &cached.file_name,
+                            &cached.mime_type,
+                            &cached.extracted_text,
+                            cached.truncated,
+                            offset_chars,
+                            search_keyword.as_deref(),
+                        ));
+                    }
+                }
+
+                // 3. On-demand sandboxed download (adapter-authenticated first, else Anti-SSRF public HTTP(S) ONLY;
+                //    `file://` and raw host filesystem paths are NEVER read directly).
+                let adapter_opt = self
+                    .attachment_adapter
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                let fetched_via_adapter = if let Some(adapter) = adapter_opt {
+                    adapter
+                        .fetch_attachment_bytes(&att, limits.attachment_max_bytes, cancel.clone())
+                        .await
+                        .map_err(|e| e.to_string())?
+                } else {
+                    None
+                };
+
+                let (mime_hint, bytes) = if let Some(pair) = fetched_via_adapter {
+                    pair
+                } else if let Some(url) = att.url.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                {
+                    if !(url.starts_with("http://") || url.starts_with("https://")) {
+                        return Err(
+                            "attachment download blocked: only public http(s):// URLs or adapter-managed file handles are allowed"
+                                .to_string(),
+                        );
+                    }
+                    let (ct, body) = fetch_public_bytes_sandboxed(
+                        &self.firewall,
+                        url,
+                        limits.attachment_max_bytes,
+                        Duration::from_secs(10),
+                        cancel.clone(),
+                    )
+                    .await
+                    .map_err(|e| e.to_string())?;
+                    (ct, body)
+                } else {
+                    return Err(
+                        "attachment has no downloadable public URL or active platform adapter handle"
+                            .to_string(),
+                    );
+                };
+
+                if bytes.len() > limits.attachment_max_bytes {
+                    return Err(format!(
+                        "attachment exceeds size limit ({} > {} bytes)",
+                        bytes.len(),
+                        limits.attachment_max_bytes
+                    ));
+                }
+
+                // 4. L1 SHA-256 cache check across re-uploads in the same scope.
+                let sha256 = hex::encode(sha2::Sha256::digest(&bytes));
+                {
+                    let mem_l1 = Arc::clone(&self.memory);
+                    let scope_l1 = ctx.active_scope.clone();
+                    let sha_s = sha256.clone();
+                    let eid_s = att_event_id.clone();
+                    if let Ok(Ok(Some(cached))) = tokio::task::spawn_blocking(move || {
+                        mem_l1.lookup_attachment_text_cache(
+                            &scope_l1,
+                            Some(&sha_s),
+                            None,
+                            Some(&eid_s),
+                            now,
+                        )
+                    })
+                    .await
+                    {
+                        return Ok(attachment::slice_attachment_for_tool(
+                            &cached.file_name,
+                            &cached.mime_type,
+                            &cached.extracted_text,
+                            cached.truncated,
+                            offset_chars,
+                            search_keyword.as_deref(),
+                        ));
+                    }
+                }
+
+                // 5. Sandboxed magic-verified text extraction off Tokio async workers.
+                let fname_ex = Some(display_name.clone());
+                let mime_ex = mime_hint.or_else(|| att.mime_type.clone());
+                let extracted = tokio::task::spawn_blocking(move || {
+                    attachment::extract_attachment_text(
+                        &bytes,
+                        fname_ex.as_deref(),
+                        mime_ex.as_deref(),
+                    )
+                })
+                .await
+                .map_err(|e| format!("join error: {e}"))??;
+
+                // 6. Verify the source event was not recalled mid-download, then persist into `attachment_text_cache`.
+                let mem_store = Arc::clone(&self.memory);
+                let scope_store = ctx.active_scope.clone();
+                let eid_store = att_event_id.clone();
+                let sha_store = sha256.clone();
+                let uid_store = att.file_unique_id.clone();
+                let name_store = display_name.clone();
+                let mime_store = extracted.mime_type.clone();
+                let text_store = extracted.text.clone();
+                let trunc_store = extracted.truncated;
+                let recalled_mid_flight = tokio::task::spawn_blocking(move || -> Result<bool, String> {
+                    if mem_store
+                        .is_event_recalled(&scope_store, &eid_store)
+                        .map_err(|e| e.to_string())?
+                    {
+                        return Ok(true);
+                    }
+                    mem_store
+                        .store_attachment_text_cache(
+                            &scope_store,
+                            &eid_store,
+                            &sha_store,
+                            uid_store.as_deref(),
+                            &name_store,
+                            &mime_store,
+                            &text_store,
+                            trunc_store,
+                            now,
+                        )
+                        .map_err(|e| e.to_string())?;
+                    Ok(false)
+                })
+                .await
+                .map_err(|e| format!("join error: {e}"))??;
+
+                if recalled_mid_flight {
+                    return Err("attachment message was recalled during download".to_string());
+                }
+
+                Ok(attachment::slice_attachment_for_tool(
+                    &display_name,
+                    &extracted.mime_type,
+                    &extracted.text,
+                    extracted.truncated,
+                    offset_chars,
+                    search_keyword.as_deref(),
+                ))
             }
             "schedule_reminder" => {
                 let msg = arguments["message"]

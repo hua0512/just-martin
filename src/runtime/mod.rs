@@ -352,6 +352,7 @@ impl AgentRuntime {
         adapter: Arc<dyn AdapterSeam>,
         cfg: RuntimeConfig,
     ) -> (Self, RuntimeHandle) {
+        engine.attach_adapter(Arc::clone(&adapter));
         let (scheduler, rx) = ChannelScheduler::new(cfg.debounce.clone(), engine.firewall.clone());
         let active_slow_cancels: ActiveSlowMap = Arc::new(Mutex::new(HashMap::new()));
         let handle = RuntimeHandle {
@@ -416,6 +417,7 @@ impl AgentRuntime {
                                 Arc::clone(&engine.memory),
                                 Arc::clone(&engine.llm),
                             )
+                            .with_persona(Some(Arc::clone(&engine.persona)))
                             .with_telemetry(engine.telemetry());
                             match runner.run_once(None, cancel.clone()).await {
                                 Ok(out) => {
@@ -425,6 +427,8 @@ impl AgentRuntime {
                                         cas_conflicts = out.cas_conflicts.len(),
                                         archived = out.archived_members,
                                         forgotten = out.forgotten_entries,
+                                        jargon_accepted = out.jargon_accepted,
+                                        jargon_promoted = out.jargon_promoted,
                                         rejected = out.scope_errors.len(),
                                         "scheduled dreaming run complete"
                                     );

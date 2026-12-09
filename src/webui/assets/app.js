@@ -426,6 +426,79 @@ async function loadScopeDetail(stem) {
   $("mask-save-status").textContent = data.masksWritable ? "" : "Read-only or in-memory persona";
 }
 
+async function loadJargon() {
+  const data = await apiGet("/api/v1/read/jargon?limit=200");
+  const tbody = $("jargon-table").querySelector("tbody");
+  clearEl(tbody);
+  for (const j of data.jargon || []) {
+    const tr = document.createElement("tr");
+    tr.append(
+      cell(j.jargonId, true),
+      cell(j.scope, true),
+      cell(j.term),
+      cell(j.meaning || (j.needsReverify ? "(needs reverify)" : "")),
+      cell(j.status, true),
+      cell(`${j.obsCount}/${j.distinctSpeakers}`, true),
+    );
+    const actTd = document.createElement("td");
+    if (state.allowMutations) {
+      const wrap = document.createElement("div");
+      wrap.className = "row";
+      wrap.style.marginTop = "0";
+      const pinBtn = document.createElement("button");
+      pinBtn.type = "button";
+      pinBtn.className = "btn primary";
+      pinBtn.textContent = "Pin";
+      pinBtn.addEventListener("click", async () => {
+        try {
+          await apiPost(`/api/v1/admin/jargon/${j.jargonId}/update`, { status: "PINNED" });
+          showToast(`Pinned #${j.jargonId}`);
+          await loadJargon();
+        } catch (e) {
+          showToast(`Pin failed: ${e.message}`);
+        }
+      });
+      const editBtn = document.createElement("button");
+      editBtn.type = "button";
+      editBtn.className = "btn ghost";
+      editBtn.textContent = "Edit";
+      editBtn.addEventListener("click", async () => {
+        const nextMeaning = window.prompt(`Edit meaning for "${j.term}":`, j.meaning || "");
+        if (nextMeaning == null || !nextMeaning.trim()) return;
+        try {
+          await apiPost(`/api/v1/admin/jargon/${j.jargonId}/update`, {
+            status: "PINNED",
+            meaning: nextMeaning.trim(),
+          });
+          showToast(`Pinned & updated #${j.jargonId}`);
+          await loadJargon();
+        } catch (e) {
+          showToast(`Edit failed: ${e.message}`);
+        }
+      });
+      const rejBtn = document.createElement("button");
+      rejBtn.type = "button";
+      rejBtn.className = "btn danger";
+      rejBtn.textContent = "Reject";
+      rejBtn.addEventListener("click", async () => {
+        try {
+          await apiPost(`/api/v1/admin/jargon/${j.jargonId}/update`, { status: "REJECTED" });
+          showToast(`Rejected #${j.jargonId}`);
+          await loadJargon();
+        } catch (e) {
+          showToast(`Reject failed: ${e.message}`);
+        }
+      });
+      wrap.append(pinBtn, editBtn, rejBtn);
+      actTd.appendChild(wrap);
+    } else {
+      actTd.textContent = "-";
+    }
+    tr.appendChild(actTd);
+    tbody.appendChild(tr);
+  }
+}
+
 async function loadReminders() {
   const hist = $("reminders-history-toggle").checked ? "true" : "false";
   const data = await apiGet(`/api/v1/read/reminders?history=${hist}`);
@@ -512,6 +585,7 @@ async function refreshActiveTab() {
   if (state.activeTab === "overview") return loadOverview();
   if (state.activeTab === "gate") return loadGate();
   if (state.activeTab === "scopes") return loadScopes();
+  if (state.activeTab === "jargon") return loadJargon();
   if (state.activeTab === "reminders") return loadReminders();
   if (state.activeTab === "config") return loadConfigAndPersona();
 }

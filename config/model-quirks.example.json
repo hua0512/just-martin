@@ -50,7 +50,12 @@
     "reminderMaxStalenessSecs": 1800,
     "outboundMaxMentions": 2,
     "pokeReplyMode": "reciprocal_only",
-    "pokeCooldownSecs": 60
+    "pokeCooldownSecs": 60,
+    "jargonEnabled": true,
+    "attachmentMaxBytes": 8388608,
+    "videoStoryboardEnabled": true,
+    "videoMaxDurationSecs": 45,
+    "videoMaxBytes": 12582912
   },
   "telemetry": {
     "globalDailyUsd": 10.0,

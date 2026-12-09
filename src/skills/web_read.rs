@@ -191,6 +191,82 @@ pub async fn fetch_public_image_as_data_uri(
     }
 }
 
+/// Downloads raw attachment / short-video bytes from a public `http(s)://` URL using `ScopeFirewall`'s
+/// IP-pinned, redirect-blocked, no-proxy HTTP client up to `max_bytes`.
+/// Strictly rejects `file://`, private/loopback/metadata IPs, and HTTP redirects.
+pub async fn fetch_public_bytes_sandboxed(
+    firewall: &ScopeFirewall,
+    raw_url: &str,
+    max_bytes: usize,
+    deadline: Duration,
+    cancel: CancellationToken,
+) -> Result<(Option<String>, Vec<u8>), WebReadError> {
+    let trimmed = raw_url.trim();
+    if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
+        return Err(WebReadError::Security(SecurityError::SsrfBlocked(
+            "only public http(s):// URLs are allowed for attachment download".to_string(),
+        )));
+    }
+    let fetch_fut = async {
+        let resolved = firewall.assert_url_safe(trimmed).await?;
+        let client = firewall.build_pinned_http_client(&resolved)?;
+        let mut resp = client
+            .get(resolved.url.clone())
+            .header(reqwest::header::USER_AGENT, "JustMartin-SafeAttachment/0.1")
+            .send()
+            .await
+            .map_err(|e| WebReadError::Http(e.to_string()))?;
+
+        if resp.status().is_redirection() {
+            return Err(WebReadError::Security(SecurityError::SsrfBlocked(
+                "HTTP redirect blocked by Anti-SSRF attachment policy".to_string(),
+            )));
+        }
+        if !resp.status().is_success() {
+            return Err(WebReadError::Http(format!("HTTP {}", resp.status())));
+        }
+        if let Some(cl) = resp.content_length()
+            && cl as usize > max_bytes
+        {
+            return Err(WebReadError::Http(format!(
+                "attachment exceeds {max_bytes}-byte safety cap"
+            )));
+        }
+        let mime_hdr = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(|ct| ct.split(';').next().unwrap_or("").trim().to_ascii_lowercase())
+            .filter(|ct| !ct.is_empty());
+
+        let mut buf = Vec::new();
+        while let Some(chunk) = resp
+            .chunk()
+            .await
+            .map_err(|e| WebReadError::Http(e.to_string()))?
+        {
+            if buf.len().saturating_add(chunk.len()) > max_bytes {
+                return Err(WebReadError::Http(format!(
+                    "attachment exceeds {max_bytes}-byte safety cap"
+                )));
+            }
+            buf.extend_from_slice(&chunk);
+        }
+        if buf.is_empty() {
+            return Err(WebReadError::Http("empty attachment body".to_string()));
+        }
+        Ok((mime_hdr, buf))
+    };
+
+    tokio::select! {
+        _ = cancel.cancelled() => Err(WebReadError::Cancelled),
+        res = tokio::time::timeout(deadline, fetch_fut) => match res {
+            Ok(inner) => inner,
+            Err(_) => Err(WebReadError::Timeout),
+        }
+    }
+}
+
 #[derive(Debug, Error)]
 pub enum WebReadError {
     #[error("security blocked: {0}")]

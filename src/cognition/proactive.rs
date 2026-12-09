@@ -198,6 +198,7 @@ impl SocialEngine {
             &RecallResult::default(),
             &[],
             &[],
+            &[],
             false,
             false,
         );

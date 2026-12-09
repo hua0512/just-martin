@@ -71,15 +71,17 @@ impl SocialEngine {
         .unwrap_or_else(|_| (frame.clone(), Vec::new()))
     }
 
-    /// Resolves all Vision image / thumbnail / quoted-image candidates IN SYSTEM 0 into verified
-    /// `data:image/<mime>;base64,...` URIs, consulting L0 (`platform_unique_id`), L1 (`sha256` +
-    /// 128-bit compound `dHash`), `cached_thumb_path` disk thumbnails, and shared Vision Single-Flight.
+    /// Resolves all Vision image / thumbnail / quoted-image / animated GIF-WebP & gated short-video
+    /// candidates IN SYSTEM 0 into verified `data:image/<mime>;base64,...` URIs, consulting L0
+    /// (`platform_unique_id`), L1 (`sha256` + 128-bit compound `dHash`), `cached_thumb_path` disk
+    /// thumbnails, and shared Vision Single-Flight.
     pub(super) async fn resolve_safe_vision_media(
         &self,
         scope: &ActiveScope,
         candidates: &[CandidateVisionMedia],
         limits: &ContentLimits,
         persist_events: bool,
+        is_addressed_or_dm: bool,
         cancel: CancellationToken,
     ) -> ResolvedVisionBatch {
         let mut safe = Vec::new();
@@ -143,8 +145,94 @@ impl SocialEngine {
                 }
             }
 
+            // Optional gated short-video 2×2 storyboard extraction (`>= Member` guaranteed by
+            // `collect_trusted_slow_inputs`, explicitly addressed or DM, within duration & byte caps,
+            // and `ffmpeg` available on PATH; falls back seamlessly to static cover thumbnail otherwise).
+            let mut video_storyboard_part: Option<DecisionMediaPart> = None;
+            if thumb_from_disk.is_none()
+                && let Some(ref vid_att) = cand.video_attachment
+                && limits.video_storyboard_enabled
+                && is_addressed_or_dm
+                && vid_att
+                    .duration_secs
+                    .is_none_or(|d| d <= limits.video_max_duration_secs)
+                && vid_att
+                    .file_size
+                    .is_none_or(|sz| sz <= limits.video_max_bytes as u64)
+                && crate::skills::attachment::find_ffmpeg_binary().is_some()
+            {
+                let adapter_opt = self
+                    .attachment_adapter
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                let fetched_bytes: Option<Vec<u8>> = if let Some(adapter) = adapter_opt {
+                    match adapter
+                        .fetch_attachment_bytes(vid_att, limits.video_max_bytes, cancel.clone())
+                        .await
+                    {
+                        Ok(Some((_mime, bytes))) => Some(bytes),
+                        Ok(None) => None,
+                        Err(e) => {
+                            tracing::debug!(error = %e, "short-video adapter download failed; falling back to cover");
+                            None
+                        }
+                    }
+                } else {
+                    None
+                };
+                let video_bytes = match fetched_bytes {
+                    Some(b) => Some(b),
+                    None => match vid_att
+                        .url
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
+                    {
+                        Some(u) => match crate::skills::web_read::fetch_public_bytes_sandboxed(
+                            &self.firewall,
+                            u,
+                            limits.video_max_bytes,
+                            Duration::from_secs(6),
+                            cancel.clone(),
+                        )
+                        .await
+                        {
+                            Ok((_ct, b)) => Some(b),
+                            Err(e) => {
+                                tracing::debug!(url = %u, error = %e, "short-video download failed; falling back to cover");
+                                None
+                            }
+                        },
+                        None => None,
+                    },
+                };
+                if let Some(vbytes) = video_bytes {
+                    match crate::skills::attachment::try_build_video_storyboard_jpeg(
+                        &vbytes,
+                        cancel.clone(),
+                    )
+                    .await
+                    {
+                        Ok(Some((_jpeg, data_uri))) => {
+                            video_storyboard_part = Some(DecisionMediaPart {
+                                phash: cand.part.phash.clone(),
+                                mime_type: "image/jpeg".to_string(),
+                                data_or_url: data_uri,
+                            });
+                        }
+                        Ok(None) => {}
+                        Err(e) => {
+                            tracing::debug!(error = %e, "short-video storyboard extraction failed; falling back to cover");
+                        }
+                    }
+                }
+            }
+
             let trimmed = cand.part.data_or_url.trim();
-            let resolved_part = if let Some(disk_part) = thumb_from_disk {
+            let resolved_part = if let Some(sb_part) = video_storyboard_part {
+                Some(sb_part)
+            } else if let Some(disk_part) = thumb_from_disk {
                 Some(disk_part)
             } else if is_valid_image_data_uri(trimmed, max_data_uri_len) {
                 Some(cand.part.clone())
@@ -176,7 +264,31 @@ impl SocialEngine {
                 None
             };
 
-            if let Some(part) = resolved_part {
+            if let Some(mut part) = resolved_part {
+                // Pure-Rust animated GIF / WebP 2×2 storyboard JPEG conversion (RFC-0004 Pillar 3B):
+                // converts multi-frame animations into a single <= 768x768 JPEG occupying strictly 1 Vision slot.
+                if matches!(part.mime_type.as_str(), "image/gif" | "image/webp")
+                    && let Some(raw_anim) =
+                        crate::stickers::hash::decode_data_uri_bytes(&part.data_or_url)
+                {
+                    match tokio::task::spawn_blocking(move || {
+                        crate::skills::attachment::try_build_animated_storyboard_jpeg(&raw_anim)
+                    })
+                    .await
+                    {
+                        Ok(Ok(Some((_jpeg, storyboard_uri)))) => {
+                            part.mime_type = "image/jpeg".to_string();
+                            part.data_or_url = storyboard_uri;
+                        }
+                        Ok(Ok(None)) => {}
+                        Ok(Err(e)) => {
+                            tracing::debug!(error = %e, "animated storyboard decode failed; keeping original image");
+                        }
+                        Err(e) => {
+                            tracing::debug!(error = %e, "animated storyboard task join failed; keeping original image");
+                        }
+                    }
+                }
                 // L1 SHA-256 + 128-bit Compound dHash + Shared Vision Single-Flight!
                 let mut skip_vision_from_cache = false;
                 if let Some(st_eng) = self.stickers.as_ref()
@@ -438,17 +550,20 @@ impl SocialEngine {
                           source_event_id: Option<String>,
                           platform_unique_id: Option<String>,
                           part: DecisionMediaPart,
-                          is_inspectable: bool| {
+                          is_inspectable: bool,
+                          video_attachment: Option<AttachmentRef>| {
             if raw_media.len() < max_vision_images
-                && !raw_media
-                    .iter()
-                    .any(|m| m.part.data_or_url == part.data_or_url)
+                && (part.data_or_url.is_empty()
+                    || !raw_media
+                        .iter()
+                        .any(|m| m.part.data_or_url == part.data_or_url))
             {
                 raw_media.push(CandidateVisionMedia {
                     source_event_id,
                     platform_unique_id,
                     part,
                     is_inspectable,
+                    video_attachment,
                 });
             }
         };
@@ -496,10 +611,19 @@ impl SocialEngine {
                     .unwrap_or_default();
                 if !cached_target_media.is_empty() {
                     for cached in cached_target_media {
-                        push_media(&mut raw_media, None, None, cached, true);
+                        push_media(&mut raw_media, None, None, cached, true, None);
                     }
                 } else {
                     for a in &rc.media {
+                        if a.kind == AttachmentKind::File {
+                            let fname = a.file_name.as_deref().unwrap_or("attachment");
+                            let ref_eid = cache_target_eid.as_deref().unwrap_or(&ev.event_id);
+                            slow_goal_parts.push(format!(
+                                "[附件可按需调用 read_attachment 阅读: event_id={} name={}]",
+                                ref_eid,
+                                compact_snippet(fname, 80)
+                            ));
+                        }
                         if let Some((part, _)) = extract_vision_candidate(a) {
                             push_media(
                                 &mut raw_media,
@@ -507,6 +631,7 @@ impl SocialEngine {
                                 a.file_unique_id.clone(),
                                 part,
                                 true,
+                                (a.kind == AttachmentKind::Video).then(|| a.clone()),
                             );
                         } else if let Some(st_eng) = self.stickers.as_ref()
                             && let Some(uid) = a
@@ -541,6 +666,7 @@ impl SocialEngine {
                                         data_or_url: data_uri,
                                     },
                                     true,
+                                    None,
                                 );
                             }
                         }
@@ -566,6 +692,14 @@ impl SocialEngine {
                     ));
                     for item in &fc.items {
                         for a in &item.attachments {
+                            if a.kind == AttachmentKind::File {
+                                let fname = a.file_name.as_deref().unwrap_or("attachment");
+                                slow_goal_parts.push(format!(
+                                    "[附件可按需调用 read_attachment 阅读: event_id={} name={}]",
+                                    ev.event_id,
+                                    compact_snippet(fname, 80)
+                                ));
+                            }
                             if let Some((part, _)) = extract_vision_candidate(a) {
                                 push_media(
                                     &mut raw_media,
@@ -573,6 +707,7 @@ impl SocialEngine {
                                     a.file_unique_id.clone(),
                                     part,
                                     true,
+                                    None,
                                 );
                             }
                         }
@@ -626,6 +761,14 @@ impl SocialEngine {
                         trusted_urls.push(u.to_string());
                     }
                 }
+                if a.kind == AttachmentKind::File {
+                    let fname = a.file_name.as_deref().unwrap_or("attachment");
+                    slow_goal_parts.push(format!(
+                        "[附件可按需调用 read_attachment 阅读: event_id={} name={}]",
+                        ev.event_id,
+                        compact_snippet(fname, 80)
+                    ));
+                }
                 if let Some((part, is_inspectable)) = extract_vision_candidate(a) {
                     push_media(
                         &mut raw_media,
@@ -633,6 +776,7 @@ impl SocialEngine {
                         a.file_unique_id.clone(),
                         part,
                         is_inspectable,
+                        (a.kind == AttachmentKind::Video).then(|| a.clone()),
                     );
                 }
             }

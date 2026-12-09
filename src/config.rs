@@ -37,6 +37,11 @@ pub const DEFAULT_REMINDER_MAX_HORIZON_DAYS: u32 = 180;
 pub const DEFAULT_REMINDER_MAX_STALENESS_SECS: u64 = 1_800;
 pub const DEFAULT_OUTBOUND_MAX_MENTIONS: usize = 2;
 pub const DEFAULT_POKE_COOLDOWN_SECS: u64 = 60;
+pub const DEFAULT_JARGON_ENABLED: bool = true;
+pub const DEFAULT_ATTACHMENT_MAX_BYTES: usize = 8 * 1024 * 1024;
+pub const DEFAULT_VIDEO_STORYBOARD_ENABLED: bool = true;
+pub const DEFAULT_VIDEO_MAX_DURATION_SECS: u32 = 45;
+pub const DEFAULT_VIDEO_MAX_BYTES: usize = 12 * 1024 * 1024;
 
 pub const HARD_CAP_FORWARD_MAX_DEPTH: usize = 6;
 pub const HARD_CAP_FORWARD_MAX_ITEMS: usize = 200;
@@ -66,6 +71,9 @@ pub const HARD_CAP_REMINDER_MAX_HORIZON_DAYS: u32 = 365;
 pub const HARD_CAP_REMINDER_MAX_STALENESS_SECS: u64 = 86_400;
 pub const HARD_CAP_OUTBOUND_MAX_MENTIONS: usize = 5;
 pub const HARD_CAP_POKE_COOLDOWN_SECS: u64 = 3_600;
+pub const HARD_CAP_ATTACHMENT_MAX_BYTES: usize = 20 * 1024 * 1024;
+pub const HARD_CAP_VIDEO_MAX_DURATION_SECS: u32 = 120;
+pub const HARD_CAP_VIDEO_MAX_BYTES: usize = 25 * 1024 * 1024;
 
 fn default_forward_max_depth() -> usize {
     DEFAULT_FORWARD_MAX_DEPTH
@@ -165,6 +173,21 @@ fn default_outbound_max_mentions() -> usize {
 }
 fn default_poke_cooldown_secs() -> u64 {
     DEFAULT_POKE_COOLDOWN_SECS
+}
+fn default_jargon_enabled() -> bool {
+    DEFAULT_JARGON_ENABLED
+}
+fn default_attachment_max_bytes() -> usize {
+    DEFAULT_ATTACHMENT_MAX_BYTES
+}
+fn default_video_storyboard_enabled() -> bool {
+    DEFAULT_VIDEO_STORYBOARD_ENABLED
+}
+fn default_video_max_duration_secs() -> u32 {
+    DEFAULT_VIDEO_MAX_DURATION_SECS
+}
+fn default_video_max_bytes() -> usize {
+    DEFAULT_VIDEO_MAX_BYTES
 }
 
 /// How System 0 / Stage 1 handles inbound platform `Poke` nudges directed at the bot.
@@ -351,6 +374,21 @@ pub struct ContentLimits {
     /// Per-actor cooldown in seconds between reciprocal pokes (`5..=3600`, default `60`).
     #[serde(default = "default_poke_cooldown_secs")]
     pub poke_cooldown_secs: u64,
+    /// Enables `<0.2ms` `aho-corasick` Zone 4 group jargon glossary injection (default `true`).
+    #[serde(default = "default_jargon_enabled")]
+    pub jargon_enabled: bool,
+    /// Maximum on-demand `read_attachment` download size in bytes (`256 KiB..=20 MiB`, default `8 MiB`).
+    #[serde(default = "default_attachment_max_bytes")]
+    pub attachment_max_bytes: usize,
+    /// Enables optional sandboxed `ffmpeg` short-video 2×2 storyboard extraction (graceful cover fallback if absent).
+    #[serde(default = "default_video_storyboard_enabled")]
+    pub video_storyboard_enabled: bool,
+    /// Maximum video duration eligible for storyboard extraction (`5..=120` secs, default `45`).
+    #[serde(default = "default_video_max_duration_secs")]
+    pub video_max_duration_secs: u32,
+    /// Maximum video download size for storyboard extraction (`1 MiB..=25 MiB`, default `12 MiB`).
+    #[serde(default = "default_video_max_bytes")]
+    pub video_max_bytes: usize,
 }
 
 impl Default for ContentLimits {
@@ -392,6 +430,11 @@ impl Default for ContentLimits {
             outbound_max_mentions: DEFAULT_OUTBOUND_MAX_MENTIONS,
             poke_reply_mode: PokeReplyMode::ReciprocalOnly,
             poke_cooldown_secs: DEFAULT_POKE_COOLDOWN_SECS,
+            jargon_enabled: DEFAULT_JARGON_ENABLED,
+            attachment_max_bytes: DEFAULT_ATTACHMENT_MAX_BYTES,
+            video_storyboard_enabled: DEFAULT_VIDEO_STORYBOARD_ENABLED,
+            video_max_duration_secs: DEFAULT_VIDEO_MAX_DURATION_SECS,
+            video_max_bytes: DEFAULT_VIDEO_MAX_BYTES,
         }
     }
 }
@@ -473,6 +516,16 @@ pub struct ContentLimitsOverride {
     pub poke_reply_mode: Option<PokeReplyMode>,
     #[serde(default)]
     pub poke_cooldown_secs: Option<u64>,
+    #[serde(default)]
+    pub jargon_enabled: Option<bool>,
+    #[serde(default)]
+    pub attachment_max_bytes: Option<usize>,
+    #[serde(default)]
+    pub video_storyboard_enabled: Option<bool>,
+    #[serde(default)]
+    pub video_max_duration_secs: Option<u32>,
+    #[serde(default)]
+    pub video_max_bytes: Option<usize>,
 }
 
 impl ContentLimitsOverride {
@@ -586,6 +639,21 @@ impl ContentLimitsOverride {
         if child.poke_cooldown_secs.is_some() {
             self.poke_cooldown_secs = child.poke_cooldown_secs;
         }
+        if child.jargon_enabled.is_some() {
+            self.jargon_enabled = child.jargon_enabled;
+        }
+        if child.attachment_max_bytes.is_some() {
+            self.attachment_max_bytes = child.attachment_max_bytes;
+        }
+        if child.video_storyboard_enabled.is_some() {
+            self.video_storyboard_enabled = child.video_storyboard_enabled;
+        }
+        if child.video_max_duration_secs.is_some() {
+            self.video_max_duration_secs = child.video_max_duration_secs;
+        }
+        if child.video_max_bytes.is_some() {
+            self.video_max_bytes = child.video_max_bytes;
+        }
     }
 }
 
@@ -682,6 +750,17 @@ impl ContentLimits {
             poke_cooldown_secs: self
                 .poke_cooldown_secs
                 .clamp(5, HARD_CAP_POKE_COOLDOWN_SECS),
+            jargon_enabled: self.jargon_enabled,
+            attachment_max_bytes: self
+                .attachment_max_bytes
+                .clamp(256 * 1024, HARD_CAP_ATTACHMENT_MAX_BYTES),
+            video_storyboard_enabled: self.video_storyboard_enabled,
+            video_max_duration_secs: self
+                .video_max_duration_secs
+                .clamp(5, HARD_CAP_VIDEO_MAX_DURATION_SECS),
+            video_max_bytes: self
+                .video_max_bytes
+                .clamp(1024 * 1024, HARD_CAP_VIDEO_MAX_BYTES),
         }
     }
 
@@ -795,6 +874,21 @@ impl ContentLimits {
         if let Some(v) = ov.poke_cooldown_secs {
             next.poke_cooldown_secs = v;
         }
+        if let Some(v) = ov.jargon_enabled {
+            next.jargon_enabled = v;
+        }
+        if let Some(v) = ov.attachment_max_bytes {
+            next.attachment_max_bytes = v;
+        }
+        if let Some(v) = ov.video_storyboard_enabled {
+            next.video_storyboard_enabled = v;
+        }
+        if let Some(v) = ov.video_max_duration_secs {
+            next.video_max_duration_secs = v;
+        }
+        if let Some(v) = ov.video_max_bytes {
+            next.video_max_bytes = v;
+        }
         next.sanitized()
     }
 
@@ -885,6 +979,11 @@ impl ContentLimits {
                 .as_deref()
                 .and_then(PokeReplyMode::parse),
             poke_cooldown_secs: parse_u64("JUST_MARTIN_POKE_COOLDOWN_SECS"),
+            jargon_enabled: parse_bool("JUST_MARTIN_JARGON_ENABLED"),
+            attachment_max_bytes: parse_usize("JUST_MARTIN_ATTACHMENT_MAX_BYTES"),
+            video_storyboard_enabled: parse_bool("JUST_MARTIN_VIDEO_STORYBOARD_ENABLED"),
+            video_max_duration_secs: parse_u32("JUST_MARTIN_VIDEO_MAX_DURATION_SECS"),
+            video_max_bytes: parse_usize("JUST_MARTIN_VIDEO_MAX_BYTES"),
         };
         self.apply_override(&ov)
     }

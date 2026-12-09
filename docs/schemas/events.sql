@@ -623,3 +623,74 @@ CREATE TABLE IF NOT EXISTS llm_usage_daily_rollup (
   est_cost_micro_usd  INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (day_utc, scope, role, model)
 );
+
+-- ============================================================================
+-- 13. Offline Dreaming Group Jargon Glossary & On-Demand Attachment Text Cache
+--     (RFC-0004 Pillar 3: Quorum-gated jargon + recall-cascading document cache)
+-- ============================================================================
+CREATE TABLE IF NOT EXISTS scope_jargon (
+  jargon_id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+  scope                     TEXT NOT NULL CHECK (scope LIKE 'group/%/%'),
+  term                      TEXT NOT NULL,
+  term_norm                 TEXT NOT NULL,
+  meaning                   TEXT NOT NULL,
+  status                    TEXT NOT NULL DEFAULT 'CANDIDATE'
+                              CHECK (status IN ('CANDIDATE', 'ACTIVE', 'PINNED', 'REJECTED')),
+  confidence                REAL NOT NULL DEFAULT 0.0,
+  obs_count                 INTEGER NOT NULL DEFAULT 1,
+  distinct_speakers         INTEGER NOT NULL DEFAULT 1,
+  meaning_source_seqs_json  TEXT NOT NULL DEFAULT '[]',
+  needs_reverify            INTEGER NOT NULL DEFAULT 0,
+  created_at                INTEGER NOT NULL,
+  last_seen_at              INTEGER NOT NULL,
+  UNIQUE (scope, term_norm)
+);
+
+CREATE INDEX IF NOT EXISTS idx_jargon_scope_active
+  ON scope_jargon(scope, status) WHERE status IN ('ACTIVE', 'PINNED');
+
+CREATE TABLE IF NOT EXISTS scope_jargon_sightings (
+  scope                     TEXT NOT NULL,
+  jargon_id                 INTEGER NOT NULL REFERENCES scope_jargon(jargon_id) ON DELETE CASCADE,
+  seq                       INTEGER NOT NULL,
+  event_id                  TEXT NOT NULL,
+  actor_id                  TEXT NOT NULL,
+  seen_at                   INTEGER NOT NULL,
+  PRIMARY KEY (scope, jargon_id, event_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_jargon_sightings_event
+  ON scope_jargon_sightings(scope, event_id);
+
+CREATE TABLE IF NOT EXISTS attachment_text_cache (
+  scope                     TEXT NOT NULL CHECK (
+                              scope LIKE 'group/%/%' OR scope LIKE 'private/%/%'
+                            ),
+  sha256                    TEXT NOT NULL,
+  platform_unique_id        TEXT,
+  file_name                 TEXT NOT NULL DEFAULT '',
+  mime_type                 TEXT NOT NULL DEFAULT 'application/octet-stream',
+  extracted_text            TEXT NOT NULL,
+  char_count                INTEGER NOT NULL DEFAULT 0,
+  truncated                 INTEGER NOT NULL DEFAULT 0,
+  created_at                INTEGER NOT NULL,
+  last_used_at              INTEGER NOT NULL,
+  PRIMARY KEY (scope, sha256)
+);
+
+CREATE INDEX IF NOT EXISTS idx_att_cache_scope_lru
+  ON attachment_text_cache(scope, last_used_at DESC);
+CREATE INDEX IF NOT EXISTS idx_att_cache_scope_unique_id
+  ON attachment_text_cache(scope, platform_unique_id)
+  WHERE platform_unique_id IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS attachment_cache_sightings (
+  scope                     TEXT NOT NULL,
+  sha256                    TEXT NOT NULL,
+  event_id                  TEXT NOT NULL,
+  PRIMARY KEY (scope, sha256, event_id),
+  FOREIGN KEY (scope, sha256) REFERENCES attachment_text_cache(scope, sha256) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_att_cache_sightings_event
+  ON attachment_cache_sightings(scope, event_id);

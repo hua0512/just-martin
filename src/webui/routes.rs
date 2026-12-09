@@ -97,6 +97,7 @@ pub fn build_router(state: Arc<WebAppState>) -> Router {
         .route("/api/v1/read/reminders", get(handle_reminders))
         .route("/api/v1/read/gate/report", get(handle_gate_report))
         .route("/api/v1/read/gate/samples", get(handle_gate_samples))
+        .route("/api/v1/read/jargon", get(handle_jargon_list))
         .route("/api/v1/read/config/safe", get(handle_safe_config))
         .route("/api/v1/read/persona/readonly", get(handle_persona_readonly))
         .route("/api/v1/read/stream", get(handle_sse_stream))
@@ -116,6 +117,10 @@ pub fn build_router(state: Arc<WebAppState>) -> Router {
         .route(
             "/api/v1/admin/scopes/{stem}/mask",
             post(handle_admin_save_scope_mask),
+        )
+        .route(
+            "/api/v1/admin/jargon/{jargon_id}/update",
+            post(handle_admin_update_jargon),
         )
         .layer(middleware::from_fn_with_state(
             Arc::clone(&auth_state),
@@ -843,6 +848,77 @@ async fn handle_admin_save_scope_mask(
         }))
         .into_response(),
         Ok(Err(msg)) => err_json(StatusCode::BAD_REQUEST, msg),
+        Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+struct JargonQuery {
+    scope: Option<String>,
+    status: Option<String>,
+    #[serde(default = "default_jargon_limit")]
+    limit: usize,
+}
+
+fn default_jargon_limit() -> usize {
+    200
+}
+
+async fn handle_jargon_list(
+    State(state): State<Arc<WebAppState>>,
+    Query(q): Query<JargonQuery>,
+) -> Response {
+    let pool = Arc::clone(&state.read_pool);
+    let res = tokio::task::spawn_blocking(move || {
+        pool.query_scope_jargon(q.scope.as_deref(), q.status.as_deref(), q.limit)
+    })
+    .await;
+    match res {
+        Ok(Ok(entries)) => Json(serde_json::json!({ "jargon": entries })).into_response(),
+        Ok(Err(e)) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UpdateJargonBody {
+    status: Option<String>,
+    meaning: Option<String>,
+}
+
+async fn handle_admin_update_jargon(
+    State(state): State<Arc<WebAppState>>,
+    Path(jargon_id): Path<i64>,
+    Json(body): Json<UpdateJargonBody>,
+) -> Response {
+    let parsed_status = match body.status.as_deref() {
+        Some(raw) => match crate::memory::jargon::JargonStatus::parse(raw) {
+            Some(st) => Some(st),
+            None => {
+                return err_json(
+                    StatusCode::BAD_REQUEST,
+                    "status must be CANDIDATE, ACTIVE, PINNED, or REJECTED",
+                );
+            }
+        },
+        None => None,
+    };
+    let mem = Arc::clone(&state.memory);
+    let meaning = body.meaning;
+    let now = now_epoch_ms();
+    let res = tokio::task::spawn_blocking(move || {
+        mem.update_scope_jargon_admin(jargon_id, parsed_status, meaning.as_deref(), now)
+    })
+    .await;
+    match res {
+        Ok(Ok(true)) => Json(serde_json::json!({
+            "ok": true,
+            "jargonId": jargon_id,
+        }))
+        .into_response(),
+        Ok(Ok(false)) => err_json(StatusCode::NOT_FOUND, "jargon entry not found"),
+        Ok(Err(e)) => err_json(StatusCode::BAD_REQUEST, e.to_string()),
         Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
 }

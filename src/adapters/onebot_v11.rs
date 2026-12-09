@@ -1789,6 +1789,98 @@ impl AdapterSeam for OneBotV11Adapter {
         Ok(out)
     }
 
+    async fn fetch_attachment_bytes(
+        &self,
+        attachment: &AttachmentRef,
+        max_bytes: usize,
+        cancel: CancellationToken,
+    ) -> Result<Option<(Option<String>, Vec<u8>)>, SeamError> {
+        let fw = crate::harness::firewall::ScopeFirewall::default();
+        // 1. Direct public `http(s)://` CDN URL (IP-pinned Anti-SSRF, redirect-blocked).
+        if let Some(url) = attachment
+            .url
+            .as_deref()
+            .map(str::trim)
+            .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
+        {
+            let (mime_hdr, bytes) = crate::skills::web_read::fetch_public_bytes_sandboxed(
+                &fw,
+                url,
+                max_bytes,
+                Duration::from_secs(10),
+                cancel,
+            )
+            .await
+            .map_err(|e| SeamError::Adapter(e.to_string()))?;
+            return Ok(Some((
+                mime_hdr.or_else(|| attachment.mime_type.clone()),
+                bytes,
+            )));
+        }
+
+        // 2. URL-less OneBot v11 / NapCat `file_id` -> resolve via bounded `get_file` RPC,
+        //    accepting ONLY bounded `data.base64` or public `http(s)://` `data.url` (NEVER host `data.file` paths!).
+        let Some(fid) = attachment
+            .local_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|f| is_safe_onebot_attachment_file_id(f))
+        else {
+            return Ok(None);
+        };
+        let json = self
+            .call_action_bounded(
+                "get_file",
+                serde_json::json!({ "file_id": fid }),
+                Duration::from_secs(8),
+                &cancel,
+            )
+            .await?;
+        let max_b64_len = (max_bytes / 3 + 2).saturating_mul(4).saturating_add(64);
+        if let Some(b64) = json["data"]["base64"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if b64.len() > max_b64_len {
+                return Err(SeamError::Adapter(format!(
+                    "OneBot get_file base64 payload exceeds {max_bytes}-byte limit"
+                )));
+            }
+            let bytes = decode_base64(b64)
+                .ok_or_else(|| SeamError::Adapter("invalid base64 from OneBot get_file".to_string()))?;
+            if bytes.is_empty() {
+                return Ok(None);
+            }
+            if bytes.len() > max_bytes {
+                return Err(SeamError::Adapter(format!(
+                    "OneBot get_file payload exceeds {max_bytes}-byte limit"
+                )));
+            }
+            return Ok(Some((attachment.mime_type.clone(), bytes)));
+        }
+        if let Some(url) = json["data"]["url"]
+            .as_str()
+            .map(str::trim)
+            .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
+        {
+            let (mime_hdr, bytes) = crate::skills::web_read::fetch_public_bytes_sandboxed(
+                &fw,
+                url,
+                max_bytes,
+                Duration::from_secs(10),
+                cancel,
+            )
+            .await
+            .map_err(|e| SeamError::Adapter(e.to_string()))?;
+            return Ok(Some((
+                mime_hdr.or_else(|| attachment.mime_type.clone()),
+                bytes,
+            )));
+        }
+        Ok(None)
+    }
+
     fn parse_inbound(&self, raw: serde_json::Value) -> Result<InboundEvent, SeamError> {
         let post_type = raw["post_type"].as_str().unwrap_or("");
         let raw_ts = raw["time"].as_i64().unwrap_or(0).saturating_mul(1_000);
@@ -2005,7 +2097,14 @@ impl AdapterSeam for OneBotV11Adapter {
                             .ok_or_else(|| SeamError::Adapter("missing group_id".to_string()))?;
                         let f = &raw["file"];
                         let mut att = AttachmentRef::new(AttachmentKind::File);
-                        att.local_path = json_id_to_string(&f["id"]);
+                        let file_id = json_id_to_string(&f["id"]);
+                        att.local_path = file_id.clone();
+                        att.file_unique_id = file_id;
+                        att.url = f["url"]
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
+                            .map(str::to_string);
                         att.file_name = f["name"].as_str().map(str::to_string);
                         att.file_size = json_u64(&f["size"]);
                         Ok(InboundEvent {
@@ -2300,8 +2399,20 @@ fn apply_onebot_segment(
         }
         "file" => {
             let mut att = AttachmentRef::new(AttachmentKind::File);
-            att.local_path = json_id_to_string(&data["file_id"])
+            let file_id = json_id_to_string(&data["file_id"])
                 .or_else(|| data["file"].as_str().map(str::to_string));
+            att.local_path = file_id.clone();
+            att.file_unique_id = data["file_unique"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or(file_id);
+            att.url = data["url"]
+                .as_str()
+                .map(str::trim)
+                .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
+                .map(str::to_string);
             att.file_name = data["name"]
                 .as_str()
                 .or_else(|| data["file"].as_str())
@@ -2639,6 +2750,26 @@ fn is_safe_onebot_file_id(file: &str) -> bool {
         && !trimmed.starts_with('/')
         && !trimmed.starts_with('\\')
         && !trimmed.chars().any(char::is_control)
+}
+
+/// Validates an opaque OneBot v11 / NTQQ `file_id` passed to `get_file`: allows optional single
+/// leading `/` (NTQQ group file UUID format like `/550e8400-e29b-41d4-a716-446655440000`) while
+/// blocking path traversal, nested host paths (`/etc/passwd`), URL schemes, backslashes, colons,
+/// and control characters.
+pub(crate) fn is_safe_onebot_attachment_file_id(file: &str) -> bool {
+    let trimmed = file.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 256
+        || trimmed.contains("://")
+        || trimmed.contains("..")
+        || trimmed.contains('\\')
+        || trimmed.contains(':')
+        || trimmed.chars().any(char::is_control)
+    {
+        return false;
+    }
+    let body = trimmed.strip_prefix('/').unwrap_or(trimmed);
+    !body.is_empty() && !body.contains('/')
 }
 
 /// Word-boundary `@alias` matcher that avoids false positives on emails (`a@martin.io`) or

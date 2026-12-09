@@ -19,6 +19,7 @@
       <button type="button" class="tab active" data-tab="overview">Overview &amp; Cost</button>
       <button type="button" class="tab" data-tab="gate">Gate Labeller</button>
       <button type="button" class="tab" data-tab="scopes">Scopes &amp; Masks</button>
+      <button type="button" class="tab" data-tab="jargon">Jargon</button>
       <button type="button" class="tab" data-tab="reminders">Reminders</button>
       <button type="button" class="tab" data-tab="config">Config &amp; Persona</button>
     </nav>
@@ -178,6 +179,32 @@
                 <span id="mask-save-status" class="muted"></span>
               </div>
             </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Tab 3b: Group Jargon Glossary -->
+      <section class="tab-panel hidden" data-panel="jargon">
+        <div class="panel">
+          <div class="panel-head">
+            <h2>Auto-Discovered Group Jargon</h2>
+            <span class="muted">Quorum &ge;2 speakers &amp; &ge;3 obs · Pin / Edit / Reject</span>
+          </div>
+          <div class="table-wrap">
+            <table id="jargon-table">
+              <thead>
+                <tr>
+                  <th>ID</th>
+                  <th>Scope</th>
+                  <th>Term</th>
+                  <th>Meaning</th>
+                  <th>Status</th>
+                  <th>Obs / Spk</th>
+                  <th>Action</th>
+                </tr>
+              </thead>
+              <tbody></tbody>
+            </table>
           </div>
         </div>
       </section>

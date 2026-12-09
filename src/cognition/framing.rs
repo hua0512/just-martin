@@ -288,6 +288,8 @@ pub(super) struct CandidateVisionMedia {
     pub(super) part: DecisionMediaPart,
     /// True for photos, video/animation cover thumbnails, and quoted photos; false for casual stickers.
     pub(super) is_inspectable: bool,
+    /// Optional short-video attachment reference for gated 2×2 storyboard extraction (cover fallback if unavailable).
+    pub(super) video_attachment: Option<AttachmentRef>,
 }
 
 pub(super) struct UncachedVisionItem {
@@ -403,13 +405,25 @@ pub(super) struct TrustedSlowInputs {
 }
 
 /// Extracts a Vision candidate from an `AttachmentRef`:
-/// - `Image` -> `url` (`is_inspectable = true`)
+/// - `Image` -> `url` (`is_inspectable = true`; animated GIF/WebP storyboarded in `resolve_safe_vision_media`)
 /// - static `Sticker` -> `url` (`is_inspectable = false`, still available when Stage 1 supports vision)
-/// - `Video` / `Animation` / animated `Sticker` -> `thumbnail_url` (`is_inspectable = true` for video/animation)
+/// - `Animation` / animated `Sticker` -> animated GIF/WebP `url` when present (for 2×2 storyboard), else `thumbnail_url`
+/// - `Video` -> `thumbnail_url` cover fallback (plus optional gated short-video storyboard in `resolve_safe_vision_media`)
 pub(super) fn extract_vision_candidate(a: &AttachmentRef) -> Option<(DecisionMediaPart, bool)> {
     let valid_ref = |s: &str| {
         let t = s.trim();
         t.starts_with("data:") || t.starts_with("http://") || t.starts_with("https://")
+    };
+    let animated_image_mime = |a: &AttachmentRef, u: &str| -> Option<String> {
+        let m = a.mime_type.as_deref().unwrap_or("").to_ascii_lowercase();
+        let ul = u.to_ascii_lowercase();
+        if m == "image/gif" || ul.starts_with("data:image/gif;") || ul.ends_with(".gif") || ul.contains(".gif?") {
+            return Some("image/gif".to_string());
+        }
+        if m == "image/webp" || ul.starts_with("data:image/webp;") || ul.ends_with(".webp") || ul.contains(".webp?") {
+            return Some("image/webp".to_string());
+        }
+        None
     };
     match a.kind {
         AttachmentKind::Image => a.url.as_deref().filter(|u| valid_ref(u)).map(|u| {
@@ -440,11 +454,20 @@ pub(super) fn extract_vision_candidate(a: &AttachmentRef) -> Option<(DecisionMed
                 )
             })
         }
-        AttachmentKind::Video | AttachmentKind::Animation => a
-            .thumbnail_url
-            .as_deref()
-            .filter(|u| valid_ref(u))
-            .map(|u| {
+        AttachmentKind::Animation => {
+            if let Some(u) = a.url.as_deref().filter(|u| valid_ref(u))
+                && let Some(mime) = animated_image_mime(a, u)
+            {
+                return Some((
+                    DecisionMediaPart {
+                        phash: a.phash.clone().unwrap_or_default(),
+                        mime_type: mime,
+                        data_or_url: u.to_string(),
+                    },
+                    true,
+                ));
+            }
+            a.thumbnail_url.as_deref().filter(|u| valid_ref(u)).map(|u| {
                 (
                     DecisionMediaPart {
                         phash: a.phash.clone().unwrap_or_default(),
@@ -453,12 +476,51 @@ pub(super) fn extract_vision_candidate(a: &AttachmentRef) -> Option<(DecisionMed
                     },
                     true,
                 )
-            }),
-        AttachmentKind::Sticker if a.is_animated => a
-            .thumbnail_url
-            .as_deref()
-            .filter(|u| valid_ref(u))
-            .map(|u| {
+            })
+        }
+        AttachmentKind::Video => {
+            if let Some(u) = a.thumbnail_url.as_deref().filter(|u| valid_ref(u)) {
+                Some((
+                    DecisionMediaPart {
+                        phash: a.phash.clone().unwrap_or_default(),
+                        mime_type: "image/jpeg".to_string(),
+                        data_or_url: u.to_string(),
+                    },
+                    true,
+                ))
+            } else if a.url.as_deref().is_some_and(|u| {
+                let t = u.trim();
+                t.starts_with("http://") || t.starts_with("https://")
+            }) || a.local_path.as_deref().is_some_and(|p| !p.trim().is_empty())
+            {
+                // Placeholder cover so `resolve_safe_vision_media` can still attempt gated short-video
+                // storyboard extraction; dropped cleanly if storyboard is skipped or fails.
+                Some((
+                    DecisionMediaPart {
+                        phash: a.phash.clone().unwrap_or_default(),
+                        mime_type: "image/jpeg".to_string(),
+                        data_or_url: String::new(),
+                    },
+                    true,
+                ))
+            } else {
+                None
+            }
+        }
+        AttachmentKind::Sticker if a.is_animated => {
+            if let Some(u) = a.url.as_deref().filter(|u| valid_ref(u))
+                && let Some(mime) = animated_image_mime(a, u)
+            {
+                return Some((
+                    DecisionMediaPart {
+                        phash: a.phash.clone().unwrap_or_default(),
+                        mime_type: mime,
+                        data_or_url: u.to_string(),
+                    },
+                    false,
+                ));
+            }
+            a.thumbnail_url.as_deref().filter(|u| valid_ref(u)).map(|u| {
                 (
                     DecisionMediaPart {
                         phash: a.phash.clone().unwrap_or_default(),
@@ -467,7 +529,8 @@ pub(super) fn extract_vision_candidate(a: &AttachmentRef) -> Option<(DecisionMed
                     },
                     false,
                 )
-            }),
+            })
+        }
         _ => None,
     }
 }
@@ -531,7 +594,7 @@ pub(super) fn build_gate_questions(has_media: bool) -> Vec<DecisionQuestion> {
     let mut questions = vec![
             DecisionQuestion::Choice {
                 name: "gate_action".to_string(),
-                instruction: "Choose exactly one social action: IGNORE, REACT_EMOJI, REPLY_FAST (quick chat), DELEGATE_TASK (external tools/actions/reminders/search/reasoning), or DELEGATE_ARTIFACT (full code/config block).".to_string(),
+                instruction: "Choose exactly one social action: IGNORE, REACT_EMOJI, REPLY_FAST (quick chat), DELEGATE_TASK (external tools/actions/reminders/files/search/reasoning), or DELEGATE_ARTIFACT (full code/config block).".to_string(),
                 options: vec![
                     "IGNORE".into(),
                     "REACT_EMOJI".into(),

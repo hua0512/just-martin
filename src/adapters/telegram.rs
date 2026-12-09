@@ -1050,6 +1050,32 @@ impl AdapterSeam for TelegramAdapter {
         Ok(out)
     }
 
+    async fn fetch_attachment_bytes(
+        &self,
+        attachment: &AttachmentRef,
+        max_bytes: usize,
+        cancel: CancellationToken,
+    ) -> Result<Option<(Option<String>, Vec<u8>)>, SeamError> {
+        // Telegram stores opaque `file_id` in `local_path` (never a host filesystem path) and
+        // downloads via `getFile` + `/file/bot<token>/...` without ever exposing the token to LLMs.
+        let Some(fid) = attachment
+            .local_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.contains('/') && !s.contains('\\'))
+        else {
+            return Ok(None);
+        };
+        let fw = ScopeFirewall::default();
+        let Some((_file_path, bytes)) = self
+            .download_telegram_file_bytes(&fw, fid, max_bytes, cancel)
+            .await?
+        else {
+            return Ok(None);
+        };
+        Ok(Some((attachment.mime_type.clone(), bytes)))
+    }
+
     async fn set_typing(&self, channel_id: &str, _duration: Duration) -> Result<(), SeamError> {
         let payload = serde_json::json!({
             "chat_id": parse_tg_id(channel_id),

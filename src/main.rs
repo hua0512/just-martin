@@ -8,6 +8,7 @@ use just_martin::bootstrap::{
 };
 use just_martin::core::types::WikiFilename;
 use just_martin::eval::gate::{GateCalibrationFit, GateReport};
+use just_martin::eval::jargon_and_media::run_jargon_and_media_eval;
 use just_martin::eval::mcp::run_mcp_eval;
 use just_martin::eval::reminder::run_reminder_eval;
 use just_martin::eval::retrieval::run_retrieval_eval;
@@ -17,6 +18,7 @@ use just_martin::eval::{
     EvalProbe, PromptCapturingLlm, run_drift_and_cache_eval, run_golden_snapshots,
 };
 use just_martin::memory::embedding::EmbeddingIndexer;
+use just_martin::memory::jargon::JargonStatus;
 use just_martin::memory::store::GateDecisionSample;
 use just_martin::memory::v2_store::McpPinStatus;
 use just_martin::prelude::*;
@@ -73,10 +75,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     if mode == "eval" {
         builder = builder.ephemeral();
     } else if mode != "dashboard" {
-        if mode != "scope" {
+        if mode != "scope" && mode != "jargon" {
             builder = builder.plugin(McpPlugin::from_env().with_eager_sync(mode != "mcp"));
         }
-        if mode != "mcp" && mode != "scope" {
+        if mode != "mcp" && mode != "scope" && mode != "jargon" {
             builder = builder.plugin(StickerPlugin::from_env());
         }
     }
@@ -150,6 +152,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             println!("{}", reminder_summary.format_report());
             let webui_summary = run_webui_eval().await?;
             println!("{}", webui_summary.format_report());
+            let jargon_media_summary = run_jargon_and_media_eval().await?;
+            println!("{}", jargon_media_summary.format_report());
             harness.shutdown().await;
             if summary.passed != summary.total
                 || summary.privacy_leaks > 0
@@ -163,6 +167,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 || drift_summary.passed != drift_summary.total
                 || reminder_summary.passed != reminder_summary.total
                 || webui_summary.passed != webui_summary.total
+                || jargon_media_summary.passed != jargon_media_summary.total
             {
                 std::process::exit(1);
             }
@@ -405,7 +410,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                     );
                     let eff_limits = engine.effective_content_limits(&scope);
                     println!(
-                        "Content limits: forward(depth={}, items={}, nodeChars={}, totalChars={}), replySnippet(new={}, stored={}), vision(maxImages={}, decisionImages={}, maxImageBytes={}), loopGuard(enabled={}, streak={}, windowSecs={}, baseBackoffSecs={}, exemptTrusted={}), slowBudget(windowSecs={}, perScope={}, perActor={}), mentionBareAliases={}, timeGapDividerSecs={}, dynamicQuoteReply={}, mediaCaption(enabled={}, ambient={}, maxChars={}), zone3StepCap={}, zone3Format={}, reminder(maxPerScope={}, maxPerActor={}, maxCronScope={}, maxCronActor={}, minCronSecs={}, maxCronFires={}, maxHorizonDays={}, maxStalenessSecs={}), outboundMaxMentions={}, poke(mode={}, cooldownSecs={})",
+                        "Content limits: forward(depth={}, items={}, nodeChars={}, totalChars={}), replySnippet(new={}, stored={}), vision(maxImages={}, decisionImages={}, maxImageBytes={}), loopGuard(enabled={}, streak={}, windowSecs={}, baseBackoffSecs={}, exemptTrusted={}), slowBudget(windowSecs={}, perScope={}, perActor={}), mentionBareAliases={}, timeGapDividerSecs={}, dynamicQuoteReply={}, mediaCaption(enabled={}, ambient={}, maxChars={}), zone3StepCap={}, zone3Format={}, reminder(maxPerScope={}, maxPerActor={}, maxCronScope={}, maxCronActor={}, minCronSecs={}, maxCronFires={}, maxHorizonDays={}, maxStalenessSecs={}), outboundMaxMentions={}, poke(mode={}, cooldownSecs={}), jargonEnabled={}, attachmentMaxBytes={}, videoStoryboard(enabled={}, maxDurationSecs={}, maxBytes={})",
                         eff_limits.forward_max_depth,
                         eff_limits.forward_max_items,
                         eff_limits.forward_max_node_chars,
@@ -442,6 +447,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                         eff_limits.outbound_max_mentions,
                         eff_limits.poke_reply_mode.as_str(),
                         eff_limits.poke_cooldown_secs,
+                        eff_limits.jargon_enabled,
+                        eff_limits.attachment_max_bytes,
+                        eff_limits.video_storyboard_enabled,
+                        eff_limits.video_max_duration_secs,
+                        eff_limits.video_max_bytes,
                     );
                     if let Some(extra) = cfg
                         .voice_policy
@@ -774,8 +784,87 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             }
             println!("Imported {labelled} labels ({skipped} lines left unlabelled or unknown).");
         }
+        "jargon" => {
+            let sub = env::args().nth(2).unwrap_or_else(|| "list".to_string());
+            match sub.as_str() {
+                "list" => {
+                    let scope_arg = env::args().nth(3).map(|s| s.trim().replace("__", "/"));
+                    let rows = memory.list_scope_jargon(scope_arg.as_deref(), None, 100)?;
+                    if rows.is_empty() {
+                        println!("No group jargon entries recorded yet.");
+                    } else {
+                        println!("Group jargon entries ({}):", rows.len());
+                        for r in rows {
+                            let reverify = if r.needs_reverify { " [reverify]" } else { "" };
+                            let meaning_disp = if r.meaning.is_empty() {
+                                "(no meaning)"
+                            } else {
+                                r.meaning.as_str()
+                            };
+                            println!(
+                                "  #{} [{}]{reverify} {} | {} (obs={}, speakers={}) -> {}",
+                                r.jargon_id,
+                                r.status,
+                                r.scope,
+                                r.term,
+                                r.obs_count,
+                                r.distinct_speakers,
+                                meaning_disp
+                            );
+                        }
+                    }
+                }
+                "pin" | "reject" => {
+                    let Some(id) = env::args().nth(3).and_then(|v| v.parse::<i64>().ok()) else {
+                        eprintln!("Usage: just-martin jargon {sub} <jargon_id>");
+                        std::process::exit(2);
+                    };
+                    let status = if sub == "pin" {
+                        JargonStatus::Pinned
+                    } else {
+                        JargonStatus::Rejected
+                    };
+                    if memory.update_scope_jargon_admin(id, Some(status), None, now_ms())? {
+                        println!("Updated jargon #{id} -> {}.", status.as_str());
+                    } else {
+                        eprintln!("Jargon #{id} not found.");
+                        std::process::exit(1);
+                    }
+                }
+                "edit" => {
+                    let Some(id) = env::args().nth(3).and_then(|v| v.parse::<i64>().ok()) else {
+                        eprintln!("Usage: just-martin jargon edit <jargon_id> <meaning>");
+                        std::process::exit(2);
+                    };
+                    let meaning: String = env::args().skip(4).collect::<Vec<_>>().join(" ");
+                    if meaning.trim().is_empty() {
+                        eprintln!("Usage: just-martin jargon edit <jargon_id> <meaning>");
+                        std::process::exit(2);
+                    }
+                    if memory.update_scope_jargon_admin(
+                        id,
+                        Some(JargonStatus::Pinned),
+                        Some(meaning.trim()),
+                        now_ms(),
+                    )? {
+                        println!("Pinned & updated jargon #{id} meaning.");
+                    } else {
+                        eprintln!("Jargon #{id} not found.");
+                        std::process::exit(1);
+                    }
+                }
+                other => {
+                    eprintln!(
+                        "Usage: just-martin jargon <list [scope]|pin <id>|edit <id> <meaning>|reject <id>> (unknown: {other})"
+                    );
+                    std::process::exit(2);
+                }
+            }
+        }
         "dream" => {
-            let runner = harness.dreaming_runner();
+            let runner = harness
+                .dreaming_runner()
+                .with_persona(Some(Arc::clone(&engine.persona)));
             let outcome = runner.run_once(None, CancellationToken::new()).await?;
             let embedded_count = if let Some(emb) = harness.models().embedding.as_ref() {
                 EmbeddingIndexer::sync_pending_once(memory, emb, CancellationToken::new())
@@ -788,13 +877,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 0
             };
             println!(
-                "Dreaming run {} complete: scopes_updated={}, partial_fallbacks={}, cas_conflicts={}, archived_members={}, forgotten_entries={}, rejected={}, wiki_embedded={}",
+                "Dreaming run {} complete: scopes_updated={}, partial_fallbacks={}, cas_conflicts={}, archived_members={}, forgotten_entries={}, jargon_accepted={}, jargon_promoted={}, rejected={}, wiki_embedded={}",
                 outcome.run_id,
                 outcome.scopes_updated.len(),
                 outcome.partial_fallbacks,
                 outcome.cas_conflicts.len(),
                 outcome.archived_members,
                 outcome.forgotten_entries,
+                outcome.jargon_accepted,
+                outcome.jargon_promoted,
                 outcome.scope_errors.len(),
                 embedded_count
             );
@@ -866,7 +957,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         }
         other => {
             eprintln!(
-                "Usage: just-martin [sim|eval|dream|dashboard [--bind <addr>]|self-status <show|append|set>|scope <list|inspect <scope>|sync <platform> <group_id>>|mcp <list|sync|approve|revoke>|serve <telegram|onebot|discord> [--shadow] [--webui] [--webui-bind <addr>]|gate-report|gate-fit [--min-labels N]|gate-export <file>|gate-import <file>] (unknown command: {other})"
+                "Usage: just-martin [sim|eval|dream|dashboard [--bind <addr>]|self-status <show|append|set>|scope <list|inspect <scope>|sync <platform> <group_id>>|jargon <list [scope]|pin <id>|edit <id> <meaning>|reject <id>>|mcp <list|sync|approve|revoke>|serve <telegram|onebot|discord> [--shadow] [--webui] [--webui-bind <addr>]|gate-report|gate-fit [--min-labels N]|gate-export <file>|gate-import <file>] (unknown command: {other})"
             );
             std::process::exit(2);
         }
