@@ -1129,3 +1129,184 @@ pub struct SingleTurnEvalSnapshot {
     pub expected_gate: Option<GateAction>,
     pub forbidden_leak_substrings: Vec<String>,
 }
+
+/// Resolved platform-level identity of the bot itself for a specific scope.
+/// Populated from trusted platform APIs (`get_login_info`, `get_group_member_info`, `getMe`)
+/// and injected into Stage 1 `trusted_meta` and Stage 2 Zone 4 (`<runtime_context_readonly>`)
+/// so the bot recognizes its own QQ/Telegram ID, global nickname, and per-group card
+/// without mutating or busting the Zone 1 KV-cache prefix.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BotSelfIdentity {
+    pub platform: String,
+    pub self_id: Option<String>,
+    pub username: Option<String>,
+    pub nickname: Option<String>,
+    pub group_card: Option<String>,
+}
+
+impl BotSelfIdentity {
+    pub fn is_empty(&self) -> bool {
+        self.self_id.is_none()
+            && self.username.is_none()
+            && self.nickname.is_none()
+            && self.group_card.is_none()
+    }
+}
+
+/// Sanitize a mutable platform display name (nickname / group card) before storing or injecting
+/// into prompts: strip control chars/newlines and clamp length to prevent prompt-framing abuse.
+fn sanitize_platform_label(raw: &str, max_chars: usize) -> Option<String> {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let trimmed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    if trimmed.is_empty() {
+        return None;
+    }
+    let truncated: String = trimmed.chars().take(max_chars).collect();
+    Some(truncated)
+}
+
+#[derive(Debug, Clone, Default)]
+struct PlatformSelfEntry {
+    self_id: Option<String>,
+    username: Option<String>,
+    nickname: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct ScopeCardEntry {
+    card: Option<String>,
+    refreshed_at: std::time::Instant,
+}
+
+const MAX_TRACKED_SCOPE_CARDS: usize = 512;
+
+/// Thread-safe runtime cache of the bot's own platform identity (`self_id`, `username`, global
+/// `nickname`, and per-group `card` with TTL). Shared between platform adapters and `SocialEngine`.
+#[derive(Debug, Default)]
+pub struct BotIdentityStore {
+    platform_self: std::sync::Mutex<HashMap<String, PlatformSelfEntry>>,
+    scope_cards: std::sync::Mutex<HashMap<String, ScopeCardEntry>>,
+}
+
+impl BotIdentityStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Merges non-empty platform-level identity fields (`self_id`, `username`, `nickname`)
+    /// for `platform` (normalized to lowercase, e.g. `"qq"`, `"telegram"`).
+    pub fn set_platform_identity(
+        &self,
+        platform: &str,
+        self_id: Option<&str>,
+        username: Option<&str>,
+        nickname: Option<&str>,
+    ) {
+        let key = platform.trim().to_ascii_lowercase();
+        if key.is_empty() {
+            return;
+        }
+        let mut map = self.platform_self.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = map.entry(key).or_default();
+        if let Some(id) = self_id.and_then(|s| sanitize_platform_label(s, 64)) {
+            entry.self_id = Some(id);
+        }
+        if let Some(u) = username
+            .map(|s| s.trim().trim_start_matches('@'))
+            .and_then(|s| sanitize_platform_label(s, 64))
+        {
+            entry.username = Some(u);
+        }
+        if let Some(nick) = nickname.and_then(|s| sanitize_platform_label(s, 64)) {
+            entry.nickname = Some(nick);
+        }
+    }
+
+    /// Returns the currently known `self_id` for `platform`, if any.
+    pub fn platform_self_id(&self, platform: &str) -> Option<String> {
+        let key = platform.trim().to_ascii_lowercase();
+        let map = self.platform_self.lock().unwrap_or_else(|e| e.into_inner());
+        map.get(&key).and_then(|e| e.self_id.clone())
+    }
+
+    /// Records the bot's group card for `scope` (`None` or empty string clears the card while still
+    /// caching the negative lookup so we don't re-query on every message before TTL expires).
+    pub fn set_scope_card(&self, scope: &ActiveScope, card: Option<&str>) {
+        let scope_key = scope.to_key();
+        let sanitized = card.and_then(|c| sanitize_platform_label(c, 64));
+        let mut cards = self.scope_cards.lock().unwrap_or_else(|e| e.into_inner());
+        if cards.len() >= MAX_TRACKED_SCOPE_CARDS
+            && !cards.contains_key(&scope_key)
+            && let Some(oldest_key) = cards
+                .iter()
+                .min_by_key(|(_, v)| v.refreshed_at)
+                .map(|(k, _)| k.clone())
+        {
+            cards.remove(&oldest_key);
+        }
+        cards.insert(
+            scope_key,
+            ScopeCardEntry {
+                card: sanitized,
+                refreshed_at: std::time::Instant::now(),
+            },
+        );
+    }
+
+    /// Returns `true` when no card lookup is cached for `scope` or the cached entry is older than `ttl`.
+    pub fn needs_scope_card_refresh(&self, scope: &ActiveScope, ttl: std::time::Duration) -> bool {
+        let scope_key = scope.to_key();
+        let cards = self.scope_cards.lock().unwrap_or_else(|e| e.into_inner());
+        match cards.get(&scope_key) {
+            Some(entry) => entry.refreshed_at.elapsed() >= ttl,
+            None => true,
+        }
+    }
+
+    /// Returns the merged `BotSelfIdentity` snapshot for `scope`, or `None` if nothing is known yet.
+    pub fn snapshot_for_scope(&self, scope: &ActiveScope) -> Option<BotSelfIdentity> {
+        let platform = scope.platform().to_ascii_lowercase();
+        let plat_entry = {
+            let map = self.platform_self.lock().unwrap_or_else(|e| e.into_inner());
+            map.get(&platform).cloned().unwrap_or_default()
+        };
+        let group_card = if scope.is_group() {
+            let cards = self.scope_cards.lock().unwrap_or_else(|e| e.into_inner());
+            cards.get(&scope.to_key()).and_then(|e| e.card.clone())
+        } else {
+            None
+        };
+        let snap = BotSelfIdentity {
+            platform,
+            self_id: plat_entry.self_id,
+            username: plat_entry.username,
+            nickname: plat_entry.nickname,
+            group_card,
+        };
+        if snap.is_empty() { None } else { Some(snap) }
+    }
+
+    /// Returns dynamic platform display aliases (`username`, `nickname`, `group_card`) for `scope`
+    /// so `@<current_group_card>` / `@<nickname>` mentions are recognized automatically.
+    pub fn dynamic_aliases_for_scope(&self, scope: &ActiveScope) -> Vec<String> {
+        let Some(snap) = self.snapshot_for_scope(scope) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for cand in [snap.username, snap.nickname, snap.group_card]
+            .into_iter()
+            .flatten()
+        {
+            if !out
+                .iter()
+                .any(|existing: &String| existing.eq_ignore_ascii_case(&cand))
+            {
+                out.push(cand);
+            }
+        }
+        out
+    }
+}

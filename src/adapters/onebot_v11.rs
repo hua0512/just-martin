@@ -4,8 +4,8 @@
 
 use crate::core::seams::{AdapterSeam, AsrInput, AsrSeam, SeamError};
 use crate::core::types::{
-    ActiveScope, AttachmentKind, AttachmentRef, ForwardContext, ForwardedItem, InboundEvent,
-    InboundEventKind, OutboundAction, ReplyContext, TrustTier,
+    ActiveScope, AttachmentKind, AttachmentRef, BotIdentityStore, ForwardContext, ForwardedItem,
+    InboundEvent, InboundEventKind, OutboundAction, ReplyContext, TrustTier,
 };
 use crate::harness::firewall::compact_snippet;
 use crate::memory::store::ReplyLookup;
@@ -36,6 +36,7 @@ const SCOPE_HYDRATOR_IDLE_TTL: Duration = Duration::from_secs(60);
 const MAX_FORWARD_DEPTH: usize = 2;
 const MAX_FORWARD_ITEMS: usize = 20;
 const MAX_FORWARD_TOTAL_CHARS: usize = 3_000;
+const BOT_GROUP_CARD_TTL: Duration = Duration::from_secs(600);
 
 #[derive(Clone)]
 pub struct OneBotV11Config {
@@ -96,6 +97,22 @@ pub struct OneBotV11Adapter {
     ws_tx: Mutex<Option<mpsc::Sender<String>>>,
     /// Pending OneBot v11 WS action responses keyed by unique `echo` token.
     ws_pending: Mutex<HashMap<String, oneshot::Sender<serde_json::Value>>>,
+    /// Shared bot self-identity store (`self_id`, QQ `nickname`, per-group `card` with TTL).
+    bot_identity: Arc<BotIdentityStore>,
+    /// Deduplicates concurrent `get_group_member_info` refreshes per `scope_key`.
+    refreshing_group_cards: Mutex<HashSet<String>>,
+}
+
+struct InFlightRefreshGuard<'a> {
+    set: &'a Mutex<HashSet<String>>,
+    key: String,
+}
+
+impl Drop for InFlightRefreshGuard<'_> {
+    fn drop(&mut self) {
+        let mut guard = self.set.lock().unwrap_or_else(|e| e.into_inner());
+        guard.remove(&self.key);
+    }
 }
 
 impl OneBotV11Adapter {
@@ -105,11 +122,156 @@ impl OneBotV11Adapter {
             .timeout(Duration::from_secs(15))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
+        let bot_identity = Arc::new(BotIdentityStore::new());
+        if !cfg.self_id.trim().is_empty() {
+            bot_identity.set_platform_identity("qq", Some(&cfg.self_id), None, None);
+        }
         Self {
             client,
             cfg,
             ws_tx: Mutex::new(None),
             ws_pending: Mutex::new(HashMap::new()),
+            bot_identity,
+            refreshing_group_cards: Mutex::new(HashSet::new()),
+        }
+    }
+
+    pub fn with_bot_identity(mut self, store: Arc<BotIdentityStore>) -> Self {
+        if !self.cfg.self_id.trim().is_empty() {
+            store.set_platform_identity("qq", Some(&self.cfg.self_id), None, None);
+        }
+        self.bot_identity = store;
+        self
+    }
+
+    pub fn bot_identity(&self) -> Arc<BotIdentityStore> {
+        Arc::clone(&self.bot_identity)
+    }
+
+    fn effective_self_id(&self) -> String {
+        self.bot_identity
+            .platform_self_id("qq")
+            .unwrap_or_else(|| self.cfg.self_id.clone())
+    }
+
+    fn effective_aliases_for_scope(&self, scope: &ActiveScope) -> Vec<String> {
+        let mut out = self.cfg.aliases.clone();
+        for dyn_alias in self.bot_identity.dynamic_aliases_for_scope(scope) {
+            if !out
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(&dyn_alias))
+            {
+                out.push(dyn_alias);
+            }
+        }
+        out
+    }
+
+    /// Queries OneBot v11 `get_login_info` and caches the bot's own QQ ID & global nickname.
+    pub async fn refresh_login_info(&self, cancel: &CancellationToken) {
+        match self
+            .call_action_bounded(
+                "get_login_info",
+                serde_json::json!({}),
+                Duration::from_secs(5),
+                cancel,
+            )
+            .await
+        {
+            Ok(resp) => {
+                let data = &resp["data"];
+                let uid = json_id_to_string(&data["user_id"]);
+                let nick = data["nickname"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                if uid.is_some() || nick.is_some() {
+                    self.bot_identity
+                        .set_platform_identity("qq", uid.as_deref(), None, nick);
+                    tracing::info!(
+                        self_id = %uid.as_deref().unwrap_or(&self.cfg.self_id),
+                        nickname = ?nick,
+                        "resolved OneBot v11 bot login identity"
+                    );
+                }
+            }
+            Err(e) => {
+                tracing::debug!(error = %e, "OneBot v11 get_login_info failed");
+            }
+        }
+    }
+
+    /// Queries OneBot v11 `get_group_member_info` for the bot itself in `group_id`, caching its
+    /// per-group card (and updating global nickname if present). Deduplicated per scope.
+    pub async fn refresh_group_card(
+        &self,
+        scope: &ActiveScope,
+        group_id: &str,
+        cancel: &CancellationToken,
+    ) {
+        let self_id = self.effective_self_id();
+        if self_id.is_empty() {
+            return;
+        }
+        let scope_key = scope.to_key();
+        {
+            let mut inflight = self
+                .refreshing_group_cards
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if !inflight.insert(scope_key.clone()) {
+                return;
+            }
+        }
+        let _guard = InFlightRefreshGuard {
+            set: &self.refreshing_group_cards,
+            key: scope_key,
+        };
+
+        let params = serde_json::json!({
+            "group_id": parse_qq_id(group_id),
+            "user_id": parse_qq_id(&self_id),
+            "no_cache": false,
+        });
+        match self
+            .call_action_bounded(
+                "get_group_member_info",
+                params,
+                Duration::from_secs(5),
+                cancel,
+            )
+            .await
+        {
+            Ok(resp) => {
+                let data = &resp["data"];
+                let card = data["card"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let nick = data["nickname"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                self.bot_identity.set_scope_card(scope, card);
+                if nick.is_some() {
+                    self.bot_identity
+                        .set_platform_identity("qq", Some(&self_id), None, nick);
+                }
+                tracing::info!(
+                    scope = %scope,
+                    self_id = %self_id,
+                    nickname = ?nick,
+                    group_card = ?card,
+                    "resolved OneBot v11 bot group card"
+                );
+            }
+            Err(e) => {
+                tracing::debug!(
+                    scope = %scope,
+                    error = %e,
+                    "OneBot v11 get_group_member_info failed for bot self"
+                );
+            }
         }
     }
 
@@ -339,8 +501,9 @@ impl OneBotV11Adapter {
                 let sender = &data["sender"];
                 let author_id = json_id_to_string(&sender["user_id"])
                     .or_else(|| json_id_to_string(&data["user_id"]));
-                let is_bot_author = !self.cfg.self_id.is_empty()
-                    && author_id.as_deref() == Some(self.cfg.self_id.as_str());
+                let self_id = self.effective_self_id();
+                let is_bot_author =
+                    !self_id.is_empty() && author_id.as_deref() == Some(self_id.as_str());
                 if is_bot_author && !ev.is_single_message_forward() && !ev.is_automatic_forward() {
                     ev.mentions_bot = true;
                 }
@@ -350,11 +513,12 @@ impl OneBotV11Adapter {
                     .or_else(|| sender["nickname"].as_str().filter(|s| !s.trim().is_empty()))
                     .map(str::to_string)
                     .or_else(|| author_id.clone());
+                let aliases = self.effective_aliases_for_scope(&ev.scope);
                 let parsed = parse_onebot_message_body(
                     &data["message"],
                     data["raw_message"].as_str(),
-                    &self.cfg.self_id,
-                    &self.cfg.aliases,
+                    &self_id,
+                    &aliases,
                 );
                 let snippet = if parsed.text.is_empty() {
                     None
@@ -431,8 +595,8 @@ impl OneBotV11Adapter {
                     *truncated = true;
                     break;
                 }
-                let (item, nested_ids) =
-                    parse_forward_node(node, &self.cfg.self_id, &self.cfg.aliases);
+                let self_id = self.effective_self_id();
+                let (item, nested_ids) = parse_forward_node(node, &self_id, &self.cfg.aliases);
                 if let Some(mut item) = item {
                     let remaining = MAX_FORWARD_TOTAL_CHARS.saturating_sub(*total_chars);
                     if let Some(ref t) = item.text {
@@ -595,6 +759,14 @@ impl OneBotV11Adapter {
                             }
                         }
                     });
+                    // Best-effort non-blocking lookup of the bot's own QQ ID & global nickname.
+                    {
+                        let adapter_login = Arc::clone(&self);
+                        let cancel_login = shutdown.clone();
+                        tokio::spawn(async move {
+                            adapter_login.refresh_login_info(&cancel_login).await;
+                        });
+                    }
                     // Per-scope bounded FIFO hydrators keep WS reading completely non-blocking so slow
                     // ASR / `get_forward_msg` RPCs never freeze pings, stall other chats, or delay urgent `Recall`!
                     let hydrator_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_HYDRATIONS));
@@ -646,9 +818,65 @@ impl OneBotV11Adapter {
                                 if json["post_type"].as_str() == Some("meta_event") {
                                     continue;
                                 }
+                                // Live group card changes: update bot's own card immediately or
+                                // passively record other group members' new card aliases.
+                                if json["post_type"].as_str() == Some("notice")
+                                    && json["notice_type"].as_str() == Some("group_card")
+                                    && let (Some(gid), Some(uid)) = (
+                                        json_id_to_string(&json["group_id"]),
+                                        json_id_to_string(&json["user_id"]),
+                                    )
+                                    && let Ok(scope) = ActiveScope::group("qq", &gid)
+                                {
+                                    let card_new = json["card_new"]
+                                        .as_str()
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty());
+                                    let self_id = self.effective_self_id();
+                                    if !self_id.is_empty() && uid == self_id {
+                                        self.bot_identity.set_scope_card(&scope, card_new);
+                                        tracing::info!(
+                                            scope = %scope,
+                                            card_new = ?card_new,
+                                            "updated OneBot v11 bot group card from notice"
+                                        );
+                                    } else if let Some(new_name) = card_new {
+                                        let ts = json["time"]
+                                            .as_i64()
+                                            .unwrap_or(0)
+                                            .saturating_mul(1_000);
+                                        handle.record_actor_alias(
+                                            scope,
+                                            uid,
+                                            new_name.to_string(),
+                                            if ts > 0 { ts } else { now_ms() },
+                                        );
+                                    }
+                                    continue;
+                                }
                                 let secondary_alias = extract_onebot_secondary_alias(&json);
                                 match self.parse_inbound(json) {
                                     Ok(ev) => {
+                                        if ev.scope.is_group()
+                                            && self.bot_identity.needs_scope_card_refresh(
+                                                &ev.scope,
+                                                BOT_GROUP_CARD_TTL,
+                                            )
+                                        {
+                                            let adapter_card = Arc::clone(&self);
+                                            let scope_card = ev.scope.clone();
+                                            let gid_card = ev.channel_id.clone();
+                                            let cancel_card = shutdown.clone();
+                                            tokio::spawn(async move {
+                                                adapter_card
+                                                    .refresh_group_card(
+                                                        &scope_card,
+                                                        &gid_card,
+                                                        &cancel_card,
+                                                    )
+                                                    .await;
+                                            });
+                                        }
                                         if ev.kind == InboundEventKind::Message
                                             && let Some(alias) = secondary_alias
                                         {
@@ -894,12 +1122,13 @@ impl AdapterSeam for OneBotV11Adapter {
         let raw_ts = raw["time"].as_i64().unwrap_or(0).saturating_mul(1_000);
         let ts = if raw_ts > 0 { raw_ts } else { now_ms() };
 
+        let self_id = self.effective_self_id();
         match post_type {
             "message" => {
                 let user_id = json_id_to_string(&raw["user_id"])
                     .ok_or_else(|| SeamError::Adapter("missing user_id".to_string()))?;
                 // Drop self-echoed bot messages to prevent self-triggering loops
-                if !self.cfg.self_id.is_empty() && user_id == self.cfg.self_id {
+                if !self_id.is_empty() && user_id == self_id {
                     return Err(SeamError::Adapter("ignoring self message echo".to_string()));
                 }
                 let msg_type = raw["message_type"].as_str().unwrap_or("private");
@@ -930,11 +1159,12 @@ impl AdapterSeam for OneBotV11Adapter {
                     .map(str::to_string)
                     .unwrap_or_else(|| user_id.clone());
 
+                let aliases = self.effective_aliases_for_scope(&scope);
                 let parsed = parse_onebot_message_body(
                     &raw["message"],
                     raw["raw_message"].as_str(),
-                    &self.cfg.self_id,
-                    &self.cfg.aliases,
+                    &self_id,
+                    &aliases,
                 );
 
                 Ok(InboundEvent {
@@ -973,7 +1203,7 @@ impl AdapterSeam for OneBotV11Adapter {
                     .unwrap_or_else(|| "unknown".to_string());
                 match notice_type {
                     "group_msg_emoji_like" => {
-                        if !self.cfg.self_id.is_empty() && user_id == self.cfg.self_id {
+                        if !self_id.is_empty() && user_id == self_id {
                             return Err(SeamError::Adapter(
                                 "ignoring self group_msg_emoji_like".to_string(),
                             ));
@@ -1142,8 +1372,9 @@ impl AdapterSeam for OneBotV11Adapter {
                         })
                     }
                     "notify" if raw["sub_type"].as_str() == Some("poke") => {
-                        let target_is_bot = json_id_to_string(&raw["target_id"]).as_deref()
-                            == Some(&self.cfg.self_id);
+                        let target_is_bot = !self_id.is_empty()
+                            && json_id_to_string(&raw["target_id"]).as_deref()
+                                == Some(self_id.as_str());
                         let (scope, channel_id, tier) =
                             if let Some(gid) = json_id_to_string(&raw["group_id"]) {
                                 (
@@ -2234,19 +2465,41 @@ mod tests {
         let server = tokio::spawn(async move {
             let (tcp, _) = listener.accept().await.unwrap();
             let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
-            if let Some(Ok(WsMessage::Text(txt))) = ws.next().await {
+            while let Some(Ok(WsMessage::Text(txt))) = ws.next().await {
                 let req: serde_json::Value = serde_json::from_str(&txt).unwrap();
-                assert_eq!(req["action"].as_str(), Some("send_group_msg"));
                 let echo = req["echo"].as_str().unwrap().to_string();
+                let (data, done) = match req["action"].as_str() {
+                    Some("get_login_info") => (
+                        serde_json::json!({
+                            "user_id": 2107923973_i64,
+                            "nickname": "小鲸鱼本体",
+                        }),
+                        false,
+                    ),
+                    Some("get_group_member_info") => (
+                        serde_json::json!({
+                            "group_id": 591789178_i64,
+                            "user_id": 2107923973_i64,
+                            "nickname": "小鲸鱼本体",
+                            "card": "群宠大肥鱼",
+                        }),
+                        false,
+                    ),
+                    Some("send_group_msg") => (serde_json::json!({ "message_id": 424242 }), true),
+                    other => panic!("unexpected action: {other:?}"),
+                };
                 let resp = serde_json::json!({
                     "status": "ok",
                     "retcode": 0,
-                    "data": { "message_id": 424242 },
+                    "data": data,
                     "echo": echo,
                 });
                 ws.send(WsMessage::Text(resp.to_string().into()))
                     .await
                     .unwrap();
+                if done {
+                    break;
+                }
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         });
@@ -2285,17 +2538,51 @@ mod tests {
             let _ = loop_adapter.run_ws_loop(handle, loop_shutdown).await;
         });
 
-        // Wait briefly for WS connection to register `ws_tx`
-        for _ in 0..40 {
-            if adapter.ws_tx.lock().unwrap().is_some() {
+        // Wait briefly for WS connection + startup `get_login_info`
+        let group_scope = ActiveScope::group("qq", "591789178").unwrap();
+        for _ in 0..50 {
+            if adapter
+                .bot_identity()
+                .snapshot_for_scope(&group_scope)
+                .and_then(|s| s.nickname)
+                .is_some()
+            {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(15)).await;
         }
+        adapter
+            .refresh_group_card(&group_scope, "591789178", &shutdown)
+            .await;
+
+        let snap = adapter
+            .bot_identity()
+            .snapshot_for_scope(&group_scope)
+            .expect("bot identity must be resolved");
+        assert_eq!(snap.self_id.as_deref(), Some("2107923973"));
+        assert_eq!(snap.nickname.as_deref(), Some("小鲸鱼本体"));
+        assert_eq!(snap.group_card.as_deref(), Some("群宠大肥鱼"));
+
+        // Dynamic `@<group_card>` mention must set `mentions_bot = true` even when not in static aliases!
+        let dyn_ev = adapter
+            .parse_inbound(serde_json::json!({
+                "post_type": "message",
+                "message_type": "group",
+                "group_id": 591789178_i64,
+                "user_id": 12345_i64,
+                "message_id": 999,
+                "sender": { "nickname": "初秋" },
+                "message": [{ "type": "text", "data": { "text": "@群宠大肥鱼 在吗" } }]
+            }))
+            .unwrap();
+        assert!(
+            dyn_ev.mentions_bot,
+            "mentioning the bot's live QQ group card must set mentions_bot=true"
+        );
 
         let receipt = adapter
             .send_with_receipt(OutboundAction::Text {
-                scope: ActiveScope::group("qq", "591789178").unwrap(),
+                scope: group_scope,
                 channel_id: "591789178".into(),
                 text: "hello over ws".into(),
                 reply_to_event_id: None,

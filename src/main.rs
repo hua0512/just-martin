@@ -976,8 +976,11 @@ fn build_embedding(
     Some(Arc::new(router))
 }
 
-/// Best-effort startup lookup of Telegram bot username via `getMe` when `TELEGRAM_BOT_USERNAME` is unset.
-async fn resolve_telegram_bot_username(api_base: &str, token: &str) -> String {
+/// Best-effort startup lookup of Telegram bot identity (`id`, `username`, `first_name`) via `getMe`.
+async fn resolve_telegram_bot_identity(
+    api_base: &str,
+    token: &str,
+) -> (Option<String>, String, Option<String>) {
     let url = format!("{}/bot{token}/getMe", api_base.trim_end_matches('/'));
     let Ok(client) = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(4))
@@ -985,18 +988,36 @@ async fn resolve_telegram_bot_username(api_base: &str, token: &str) -> String {
         .redirect(reqwest::redirect::Policy::none())
         .build()
     else {
-        return String::new();
+        return (None, String::new(), None);
     };
     let Ok(resp) = client.get(&url).send().await else {
-        return String::new();
+        return (None, String::new(), None);
     };
     let Ok(json) = resp.json::<serde_json::Value>().await else {
-        return String::new();
+        return (None, String::new(), None);
     };
-    json["result"]["username"]
+    let res = &json["result"];
+    let id = res["id"]
+        .as_i64()
+        .map(|i| i.to_string())
+        .or_else(|| res["id"].as_u64().map(|u| u.to_string()))
+        .or_else(|| {
+            res["id"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        });
+    let username = res["username"]
         .as_str()
         .map(|s| s.trim().trim_start_matches('@').to_string())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    let first_name = res["first_name"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    (id, username, first_name)
 }
 
 #[tokio::main]
@@ -1673,10 +1694,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                     )?;
                     let api_base = env_non_empty("TELEGRAM_API_BASE")
                         .unwrap_or_else(|| "https://api.telegram.org".to_string());
-                    let username = match env_non_empty("TELEGRAM_BOT_USERNAME") {
-                        Some(u) => u,
-                        None => resolve_telegram_bot_username(&api_base, &token).await,
-                    };
+                    let (tg_id, fetched_username, tg_first_name) =
+                        resolve_telegram_bot_identity(&api_base, &token).await;
+                    let username = env_non_empty("TELEGRAM_BOT_USERNAME")
+                        .map(|u| u.trim().trim_start_matches('@').to_string())
+                        .unwrap_or(fetched_username);
+                    engine_arc.bot_identity().set_platform_identity(
+                        "telegram",
+                        tg_id.as_deref(),
+                        if username.is_empty() {
+                            None
+                        } else {
+                            Some(username.as_str())
+                        },
+                        tg_first_name.as_deref(),
+                    );
                     let mut tg_cfg = TelegramConfig::new(token, username);
                     tg_cfg.api_base = api_base;
                     tg_cfg.asr = asr_seam;
@@ -1715,7 +1747,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                     }
                     ob_cfg.asr = asr_seam;
                     ob_cfg.stickers_root = stickers_root.clone();
-                    let adapter = Arc::new(OneBotV11Adapter::new(ob_cfg));
+                    let adapter = Arc::new(
+                        OneBotV11Adapter::new(ob_cfg).with_bot_identity(engine_arc.bot_identity()),
+                    );
                     let (runtime, handle) = AgentRuntime::new(engine_arc, adapter.clone(), rt_cfg);
                     let ws_shutdown = shutdown.clone();
                     let ws_task = tokio::spawn(async move {
