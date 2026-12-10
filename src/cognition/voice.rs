@@ -259,7 +259,7 @@ impl SocialEngine {
             .timezone_offset_hours
             .or_else(env_tz_offset_hours);
         let mut tail_parts = vec![format!(
-            "[coarse_time: {}]",
+            "<current_time>{}</current_time>",
             coarse_15m_timestamp_with_scope_tz(now_ts, scope_cfg_tz.timezone.as_deref(), tz_offset)
         )];
         if let Some(bot_id) = self.bot_identity.snapshot_for_scope(scope)

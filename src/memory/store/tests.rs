@@ -2147,7 +2147,7 @@ fn zone3_compact_mode_isolates_system_notes_emits_day_markers_resolves_reply_seq
         )
         .unwrap();
 
-    // User replies to `e1` on day 2; should emit `<day>12-10</day>` and `↳#<seq1>`!
+    // User replies to `e1` on day 2; should emit `<day>2025-12-10</day>` and `↳#<seq1>`!
     let ev2 = mk(
         "e2",
         "675680852",
@@ -2174,7 +2174,7 @@ fn zone3_compact_mode_isolates_system_notes_emits_day_markers_resolves_reply_seq
     assert!(
         turns_before[0]
             .content
-            .starts_with("<messages>\n<day>12-09</day>\n")
+            .starts_with("<messages>\n<day>2025-12-09</day>\n")
     );
     assert!(
         turns_before[0]
@@ -2195,7 +2195,7 @@ fn zone3_compact_mode_isolates_system_notes_emits_day_markers_resolves_reply_seq
         "worker_fold must remain outside untrusted <messages> fence: {}",
         turns_before[2].content
     );
-    assert!(turns_before[2].content.contains("<day>12-10</day>"));
+    assert!(turns_before[2].content.contains("<day>2025-12-10</day>"));
     assert!(
         turns_before[2]
             .content
@@ -2237,7 +2237,7 @@ fn zone3_compact_mode_isolates_system_notes_emits_day_markers_resolves_reply_seq
         "compact Zone 3 must remain strictly prefix-monotonic across appended messages"
     );
     assert_eq!(
-        turns_after[2].content.matches("<day>12-10</day>").count(),
+        turns_after[2].content.matches("<day>2025-12-10</day>").count(),
         1
     );
     assert!(

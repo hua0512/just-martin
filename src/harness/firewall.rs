@@ -375,7 +375,7 @@ pub fn compact_snippet(s: &str, max_chars: usize) -> String {
     }
 }
 
-fn civil_md_hm(epoch_ms: i64, tz_offset_hours: Option<i8>) -> Option<(u32, u32, u32, u32)> {
+fn civil_ymd_hm(epoch_ms: i64, tz_offset_hours: Option<i8>) -> Option<(i64, u32, u32, u32, u32)> {
     if epoch_ms <= 0 {
         return None;
     }
@@ -386,31 +386,35 @@ fn civil_md_hm(epoch_ms: i64, tz_offset_hours: Option<i8>) -> Option<(u32, u32, 
     let hour = local_sod / 3_600;
     let min = (local_sod % 3_600) / 60;
     let z = local_days + 719_468;
+    let era = z.div_euclid(146_097);
     let doe = z.rem_euclid(146_097) as u64;
     let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
     let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
     let mp = (5 * doy + 2) / 153;
     let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
     let month = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
-    Some((month, day, hour, min))
+    let year = y + i64::from(month <= 2);
+    Some((year, month, day, hour, min))
 }
 
 /// Formats an immutable compact `MM-DD HH:MM` message timestamp in the scope's timezone
 /// (append-only on Zone 3 `<msg t="...">` tags, never invalidating Prefix KV-Cache).
 pub fn format_compact_msg_ts(epoch_ms: i64, tz_offset_hours: Option<i8>) -> Option<String> {
-    let (month, day, hour, min) = civil_md_hm(epoch_ms, tz_offset_hours)?;
+    let (_, month, day, hour, min) = civil_ymd_hm(epoch_ms, tz_offset_hours)?;
     Some(format!("{month:02}-{day:02} {hour:02}:{min:02}"))
 }
 
-/// Formats an immutable `MM-DD` date label in the scope's timezone (for Zone 3 compact `<day>` markers).
+/// Formats an immutable `YYYY-MM-DD` date label in the scope's timezone (for Zone 3 compact
+/// `<day>` markers, grounding the current year directly in the transcript with zero cache churn).
 pub fn format_compact_date_md(epoch_ms: i64, tz_offset_hours: Option<i8>) -> Option<String> {
-    let (month, day, _, _) = civil_md_hm(epoch_ms, tz_offset_hours)?;
-    Some(format!("{month:02}-{day:02}"))
+    let (year, month, day, _, _) = civil_ymd_hm(epoch_ms, tz_offset_hours)?;
+    Some(format!("{year:04}-{month:02}-{day:02}"))
 }
 
 /// Formats an immutable `HH:MM` clock label in the scope's timezone (for Zone 3 compact message headers).
 pub fn format_compact_time_hm(epoch_ms: i64, tz_offset_hours: Option<i8>) -> Option<String> {
-    let (_, _, hour, min) = civil_md_hm(epoch_ms, tz_offset_hours)?;
+    let (_, _, _, hour, min) = civil_ymd_hm(epoch_ms, tz_offset_hours)?;
     Some(format!("{hour:02}:{min:02}"))
 }
 
