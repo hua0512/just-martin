@@ -627,11 +627,11 @@ impl AgentRuntime {
                                             1,
                                         )
                                         .unwrap_or_default();
-                                    if existing.is_empty() {
-                                        let _ = mem_d.insert_wakeup_job(
+                                    if existing.is_empty()
+                                        && let Err(e) = mem_d.insert_wakeup_job(
                                             &crate::memory::store::NewWakeupJob {
                                                 kind: crate::memory::store::WakeupJobKind::OfflineMaintenance,
-                                                scope: "self/maintenance".to_string(),
+                                                scope: "self".to_string(),
                                                 channel_id: "maintenance".to_string(),
                                                 requester_id: "system".to_string(),
                                                 effective_tier: TrustTier::Owner,
@@ -645,7 +645,9 @@ impl AgentRuntime {
                                                 max_fires: 1,
                                             },
                                             now,
-                                        );
+                                        )
+                                    {
+                                        tracing::warn!(error = %e, "failed to enqueue OfflineMaintenance wakeup job");
                                     }
                                 })
                                 .await;
@@ -665,11 +667,11 @@ impl AgentRuntime {
                                             1,
                                         )
                                         .unwrap_or_default();
-                                    if existing.is_empty() {
-                                        let _ = mem_p.insert_wakeup_job(
+                                    if existing.is_empty()
+                                        && let Err(e) = mem_p.insert_wakeup_job(
                                             &crate::memory::store::NewWakeupJob {
                                                 kind: crate::memory::store::WakeupJobKind::ProactiveCheckin,
-                                                scope: "self/proactive".to_string(),
+                                                scope: "self".to_string(),
                                                 channel_id: "proactive".to_string(),
                                                 requester_id: "system".to_string(),
                                                 effective_tier: TrustTier::Trusted,
@@ -683,7 +685,9 @@ impl AgentRuntime {
                                                 max_fires: 1,
                                             },
                                             now,
-                                        );
+                                        )
+                                    {
+                                        tracing::warn!(error = %e, "failed to enqueue ProactiveCheckin wakeup job");
                                     }
                                 })
                                 .await;
@@ -3087,6 +3091,59 @@ mod tests {
             ),
             _ => unreachable!(),
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn offline_maintenance_and_proactive_wakeup_jobs_satisfy_sqlite_scope_check() {
+        let dir = std::env::temp_dir().join(format!("jm-rt-wakeup-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = ScopedMemoryStore::open_in_memory(&dir, ScopeFirewall::default()).unwrap();
+        let now = now_ms();
+        let dream_job = store
+            .insert_wakeup_job(
+                &crate::memory::store::NewWakeupJob {
+                    kind: crate::memory::store::WakeupJobKind::OfflineMaintenance,
+                    scope: "self".to_string(),
+                    channel_id: "maintenance".to_string(),
+                    requester_id: "system".to_string(),
+                    effective_tier: TrustTier::Owner,
+                    schedule_kind: "once".to_string(),
+                    cron_expr: None,
+                    tz_spec: "UTC+00:00".to_string(),
+                    run_at: now,
+                    payload_json: "{}".to_string(),
+                    source_event_ids: Vec::new(),
+                    deliver_if_changed: false,
+                    max_fires: 1,
+                },
+                now,
+            )
+            .expect("OfflineMaintenance wakeup job must satisfy wakeup_jobs.scope CHECK");
+        let proactive_job = store
+            .insert_wakeup_job(
+                &crate::memory::store::NewWakeupJob {
+                    kind: crate::memory::store::WakeupJobKind::ProactiveCheckin,
+                    scope: "self".to_string(),
+                    channel_id: "proactive".to_string(),
+                    requester_id: "system".to_string(),
+                    effective_tier: TrustTier::Trusted,
+                    schedule_kind: "once".to_string(),
+                    cron_expr: None,
+                    tz_spec: "UTC+00:00".to_string(),
+                    run_at: now,
+                    payload_json: "{}".to_string(),
+                    source_event_ids: Vec::new(),
+                    deliver_if_changed: false,
+                    max_fires: 1,
+                },
+                now,
+            )
+            .expect("ProactiveCheckin wakeup job must satisfy wakeup_jobs.scope CHECK");
+        assert_eq!(dream_job.scope, "self");
+        assert_eq!(proactive_job.scope, "self");
+        let claimed = store.claim_due_wakeup_jobs(now + 1, 8).unwrap();
+        assert_eq!(claimed.len(), 2);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -309,9 +309,18 @@ impl OpenAiUsageWire {
     }
 }
 
+fn de_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
 #[derive(Deserialize)]
 struct OpenAiNonStreamResp {
     model: Option<String>,
+    #[serde(default, deserialize_with = "de_null_default")]
     choices: Vec<OpenAiChoice>,
     usage: Option<OpenAiUsageWire>,
 }
@@ -326,26 +335,29 @@ struct OpenAiChoice {
 struct OpenAiRespMsg {
     content: Option<String>,
     reasoning_content: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     tool_calls: Vec<OpenAiWireToolCall>,
 }
 
 #[derive(Deserialize)]
 struct OpenAiWireToolCall {
+    #[serde(default, deserialize_with = "de_null_default")]
     id: String,
     function: OpenAiWireFn,
 }
 
 #[derive(Deserialize)]
 struct OpenAiWireFn {
+    #[serde(default, deserialize_with = "de_null_default")]
     name: String,
+    #[serde(default, deserialize_with = "de_null_default")]
     arguments: String,
 }
 
 #[derive(Deserialize)]
 struct OpenAiStreamChunk {
     model: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     choices: Vec<OpenAiStreamChoice>,
     usage: Option<OpenAiUsageWire>,
 }
@@ -360,7 +372,7 @@ struct OpenAiStreamChoice {
 struct OpenAiStreamDelta {
     content: Option<String>,
     reasoning_content: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     tool_calls: Vec<OpenAiStreamToolCallDelta>,
 }
 
@@ -441,10 +453,14 @@ impl ChatModel for OpenAiChatModel {
             });
         }
 
-        let parsed: OpenAiNonStreamResp = tokio::select! {
+        let raw_body: String = tokio::select! {
             _ = req.cancel.cancelled() => return Err(AiError::Cancelled),
-            body = resp.json::<OpenAiNonStreamResp>() => body.map_err(|e| AiError::Serialization(e.to_string()))?,
+            body = resp.text() => body.map_err(|e| AiError::Serialization(e.to_string()))?,
         };
+        let parsed: OpenAiNonStreamResp = serde_json::from_str(&raw_body).map_err(|e| {
+            let preview: String = raw_body.chars().take(200).collect();
+            AiError::Serialization(format!("{e} (body_preview={preview:?})"))
+        })?;
 
         let choice = parsed.choices.into_iter().next().ok_or_else(|| {
             AiError::Serialization("empty `choices` array in OpenAI response".to_string())
@@ -700,5 +716,38 @@ mod tests {
             "web_search"
         );
         assert_eq!(payload["messages"][3]["role"], "tool");
+    }
+
+    #[test]
+    fn deserializes_explicit_null_tool_calls_in_non_stream_and_stream_responses() {
+        // Many OpenAI-compatible proxies emit `"tool_calls": null` when the assistant replies with
+        // text during a tool-enabled request; both non-stream and stream decoders must handle it.
+        let non_stream_json = r#"{
+            "id": "abc",
+            "model": "deepseek-v4-1-flash",
+            "choices": [{
+                "index": 0,
+                "finish_reason": "stop",
+                "message": { "role": "assistant", "tool_calls": null, "content": "Hi!" }
+            }],
+            "usage": { "prompt_tokens": 100, "completion_tokens": 5, "prompt_tokens_details": { "cached_tokens": 0 } }
+        }"#;
+        let parsed: OpenAiNonStreamResp = serde_json::from_str(non_stream_json).unwrap();
+        assert_eq!(parsed.choices.len(), 1);
+        assert_eq!(parsed.choices[0].message.content.as_deref(), Some("Hi!"));
+        assert!(parsed.choices[0].message.tool_calls.is_empty());
+
+        let stream_json = r#"{
+            "model": "deepseek-v4-1-flash",
+            "choices": [{
+                "delta": { "content": "Hi!", "tool_calls": null },
+                "finish_reason": null
+            }]
+        }"#;
+        let chunk: OpenAiStreamChunk = serde_json::from_str(stream_json).unwrap();
+        assert_eq!(chunk.choices.len(), 1);
+        let delta = chunk.choices[0].delta.as_ref().unwrap();
+        assert_eq!(delta.content.as_deref(), Some("Hi!"));
+        assert!(delta.tool_calls.is_empty());
     }
 }
