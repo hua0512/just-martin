@@ -89,6 +89,24 @@ pub trait AdapterSeam: Send + Sync {
     async fn set_typing(&self, _channel_id: &str, _duration: Duration) -> Result<(), SeamError> {
         Ok(())
     }
+    /// Returns true when this platform supports in-place progressive message editing for long
+    /// `private/*` DMs (`Telegram` / `Discord` / `WebChat`; strictly `false` on QQ/OneBot).
+    fn supports_streaming_edit(&self) -> bool {
+        false
+    }
+    /// Edits a previously sent text message in-place (used strictly for debounced `private/*` DM
+    /// streaming updates on platforms where `supports_streaming_edit() == true`).
+    async fn edit_message(
+        &self,
+        _channel_id: &str,
+        _message_id: &str,
+        _new_text: &str,
+    ) -> Result<(), SeamError> {
+        Err(SeamError::Adapter(format!(
+            "edit_message not supported on platform `{}`",
+            self.platform()
+        )))
+    }
     async fn fetch_group_roster(&self, _channel_id: &str) -> Result<Vec<GroupRosterMember>, SeamError> {
         Err(SeamError::Adapter(format!(
             "fetch_group_roster not supported on platform `{}`",
@@ -272,6 +290,10 @@ pub struct ToolLoopInput {
     pub initial_taint: martin_kernel::TaintFlags,
     /// Immutable pre-committed SinkEnvelope extracted before step 1 from clean Owner prompt/config.
     pub sink_envelope: martin_kernel::SinkEnvelope,
+    /// Optional System 0 [`martin_kernel::ScopeCap`] minted by the live [`ScopeFirewall`].
+    /// When provided, `AgentLoopRunner` binds this unforgeable capability directly instead of
+    /// minting from a default authority.
+    pub scope_cap: Option<martin_kernel::ScopeCap>,
     /// Optional saved checkpoint + Owner decision to resume a paused CaMeL approval run.
     pub resume_state: Option<martin_agent::LoopResumeState>,
     pub cancel: CancellationToken,

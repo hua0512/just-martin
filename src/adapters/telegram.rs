@@ -1178,6 +1178,50 @@ impl AdapterSeam for TelegramAdapter {
         }
     }
 
+    fn supports_streaming_edit(&self) -> bool {
+        true
+    }
+
+    async fn edit_message(
+        &self,
+        channel_id: &str,
+        message_id: &str,
+        new_text: &str,
+    ) -> Result<(), SeamError> {
+        let msg_id = message_id
+            .trim()
+            .parse::<i64>()
+            .map_err(|_| SeamError::Adapter(format!("invalid Telegram message_id `{message_id}`")))?;
+        let clipped: String = new_text.chars().take(4_096).collect();
+        if clipped.trim().is_empty() {
+            return Ok(());
+        }
+        let resp = self
+            .client
+            .post(self.endpoint("editMessageText"))
+            .json(&serde_json::json!({
+                "chat_id": parse_tg_id(channel_id),
+                "message_id": msg_id,
+                "text": clipped,
+            }))
+            .send()
+            .await
+            .map_err(|e| SeamError::Adapter(format!("Telegram editMessageText failed: {e}")))?;
+        if resp.status().is_success() {
+            return Ok(());
+        }
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        if body.to_ascii_lowercase().contains("message is not modified") {
+            return Ok(());
+        }
+        Err(SeamError::Adapter(format!(
+            "Telegram editMessageText HTTP {}: {}",
+            status.as_u16(),
+            body.chars().take(240).collect::<String>()
+        )))
+    }
+
     async fn fetch_group_roster(
         &self,
         channel_id: &str,

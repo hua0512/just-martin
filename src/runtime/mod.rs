@@ -5,6 +5,7 @@
 //! - Sanitized periodic `worker_tasks(SCHEDULED)` reminder poller, offline `DreamingRunner` daemon,
 //!   and graceful shutdown task draining.
 
+pub mod streaming_edit;
 pub mod wakeup;
 
 use crate::cognition::{DispatchOptions, SocialEngine};
@@ -77,6 +78,9 @@ pub struct RuntimeConfig {
     pub max_concurrent_frames: usize,
     /// Controlled low-frequency proactive engagement configuration (RFC-0001 §4/§9).
     pub proactive: ProactiveConfig,
+    /// Optional progressive streaming `editMessage` (`600ms` debounce) for long `private/*` DMs
+    /// on Telegram and Discord (strictly disabled on QQ and ALL `group/*` scopes, RFC-0005 §6.3).
+    pub dm_streaming_edit: bool,
 }
 
 impl Default for RuntimeConfig {
@@ -91,6 +95,7 @@ impl Default for RuntimeConfig {
             live_allow_scopes: None,
             max_concurrent_frames: 16,
             proactive: ProactiveConfig::default(),
+            dm_streaming_edit: false,
         }
     }
 }
@@ -502,10 +507,11 @@ fn cancel_matching_slow_entry(
     }
 }
 
-/// Main V1 Agent Runtime tying `AdapterSeam` + `ChannelScheduler` + `SocialEngine` + background daemons together.
+/// Main Agent Runtime tying one or more `AdapterSeam`s (`AdapterRegistry`) + `ChannelScheduler` +
+/// `SocialEngine` + unified `WakeupBus` daemons together inside a single Rust process.
 pub struct AgentRuntime {
     engine: Arc<SocialEngine>,
-    adapter: Arc<dyn AdapterSeam>,
+    adapters: crate::adapters::AdapterRegistry,
     scheduler: ChannelScheduler,
     rx: mpsc::UnboundedReceiver<ScheduledFrame>,
     active_slow_cancels: ActiveSlowMap,
@@ -519,7 +525,21 @@ impl AgentRuntime {
         adapter: Arc<dyn AdapterSeam>,
         cfg: RuntimeConfig,
     ) -> (Self, RuntimeHandle) {
-        engine.attach_adapter(Arc::clone(&adapter));
+        Self::new_multi(engine, vec![adapter], cfg)
+    }
+
+    /// Creates a unified multi-adapter `AgentRuntime` powering `just-martin serve --all` inside
+    /// one process sharing `AdapterRegistry`, `ChannelScheduler`, SQLite WAL, `WakeupBus`, and
+    /// `SocialEngine` while keeping every platform's `ActiveScope` 100% isolated.
+    pub fn new_multi(
+        engine: Arc<SocialEngine>,
+        adapters_list: Vec<Arc<dyn AdapterSeam>>,
+        cfg: RuntimeConfig,
+    ) -> (Self, RuntimeHandle) {
+        for ad in adapters_list {
+            engine.attach_adapter(ad);
+        }
+        let adapters = engine.adapter_registry().clone();
         let (scheduler, rx) = ChannelScheduler::new(cfg.debounce.clone(), engine.firewall.clone());
         let active_slow_cancels: ActiveSlowMap = Arc::new(Mutex::new(HashMap::new()));
         let live_allow_scopes = Arc::new(std::sync::RwLock::new(cfg.live_allow_scopes.clone()));
@@ -532,7 +552,7 @@ impl AgentRuntime {
         };
         let runtime = Self {
             engine,
-            adapter,
+            adapters,
             scheduler,
             rx,
             active_slow_cancels,
@@ -572,7 +592,7 @@ impl AgentRuntime {
             .min();
         let wakeup_bus_handle = unified_tick_period.map(|base_period| {
             let engine = Arc::clone(&self.engine);
-            let adapter = Arc::clone(&self.adapter);
+            let adapters_reg = self.adapters.clone();
             let active_slow = Arc::clone(&self.active_slow_cancels);
             let cancel = shutdown.clone();
             let retries = self.cfg.send_max_retries;
@@ -690,10 +710,32 @@ impl AgentRuntime {
                             if let Err(e) = wakeup::process_due_wakeup_jobs_with_ctx(&engine, &ctx, &cancel).await {
                                 tracing::warn!(error = %e, "wakeup_bus tick failed");
                             }
-                            if run_reminders
-                                && let Err(e) = dispatch_due_reminders(&engine, &adapter, retries, allow_snap.as_ref(), &cancel).await
-                            {
-                                tracing::warn!(error = %e, "reminder poll tick failed");
+                            if run_reminders {
+                                for plat in adapters_reg.platforms() {
+                                    if plat == "webui" {
+                                        continue;
+                                    }
+                                    if let Some(ad) = adapters_reg.get(&plat)
+                                        && let Err(e) = dispatch_due_reminders(
+                                            &engine,
+                                            &ad,
+                                            retries,
+                                            allow_snap.as_ref(),
+                                            &cancel,
+                                        )
+                                        .await
+                                    {
+                                        tracing::warn!(platform = %plat, error = %e, "reminder poll tick failed");
+                                    }
+                                }
+                                if let Err(e) = dispatch_due_webui_reminders(
+                                    &engine,
+                                    allow_snap.as_ref(),
+                                )
+                                .await
+                                {
+                                    tracing::warn!(error = %e, "webui reminder poll tick failed");
+                                }
                             }
                         }
                     }
@@ -752,11 +794,22 @@ impl AgentRuntime {
             };
 
             let engine = Arc::clone(&self.engine);
-            let adapter = Arc::clone(&self.adapter);
+            let Some(adapter) = self
+                .adapters
+                .get_or_default(scheduled.frame.scope.platform())
+            else {
+                tracing::warn!(
+                    scope = %scheduled.frame.scope,
+                    platform = %scheduled.frame.scope.platform(),
+                    "no registered adapter for frame platform; skipping dispatch"
+                );
+                continue;
+            };
             let scheduler = self.scheduler.clone();
             let slow_map = Arc::clone(&self.active_slow_cancels);
             let in_flight_ref = Arc::clone(&in_flight_scopes);
             let defer_slow = self.cfg.defer_slow_worker;
+            let dm_streaming_edit = self.cfg.dm_streaming_edit;
             let scope_allowed_live = self
                 .live_allow_scopes
                 .read()
@@ -823,18 +876,76 @@ impl AgentRuntime {
 
                 // Pass `defer_outbound_persist = true` so `bot_reply` is persisted ONLY AFTER `adapter.send`
                 // succeeds with the real platform `message_id` (enabling `is_reply_to_bot` in production!).
-                let res = engine
-                    .handle_frame_dispatch(
-                        &scheduled.frame,
-                        DispatchOptions::live(defer_slow).with_shadow(shadow),
-                        child_cancel.clone(),
+                // Optional progressive `editMessage` (`600ms` debounce) ONLY for `private/*` DMs on
+                // Telegram/Discord when `dm_streaming_edit = true` (strictly disabled on QQ/groups).
+                let mut streaming_session_handle: Option<
+                    tokio::task::JoinHandle<streaming_edit::DmStreamingEditSession>,
+                > = None;
+                let res = if dm_streaming_edit
+                    && !shadow
+                    && streaming_edit::is_streaming_edit_allowed(
+                        &scheduled.frame.scope,
+                        adapter.as_ref(),
                     )
-                    .await;
+                    && let Ok(sess_base) = streaming_edit::DmStreamingEditSession::try_new_default(
+                        scheduled.frame.scope.clone(),
+                        scheduled.frame.channel_id.clone(),
+                        None,
+                        Arc::clone(&adapter),
+                    )
+                {
+                    let persona_snap = engine.persona_snapshot();
+                    let forbidden = persona_snap
+                        .load_scope_config(&scheduled.frame.scope)
+                        .forbidden_terms;
+                    let mut sess = sess_base
+                        .with_forbidden_terms(forbidden)
+                        .with_persona_guard(persona_snap, engine.forbidden_canaries.clone());
+                    let (delta_tx, mut delta_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+                    let stream_cancel = child_cancel.clone();
+                    streaming_session_handle = Some(tokio::spawn(async move {
+                        while let Some(chunk) = delta_rx.recv().await {
+                            if stream_cancel.is_cancelled() {
+                                break;
+                            }
+                            let _ = sess.push_delta(&chunk).await;
+                        }
+                        sess
+                    }));
+                    crate::cognition::voice::with_voice_stream_tx(
+                        delta_tx,
+                        engine.handle_frame_dispatch(
+                            &scheduled.frame,
+                            DispatchOptions::live(defer_slow).with_shadow(shadow),
+                            child_cancel.clone(),
+                        ),
+                    )
+                    .await
+                } else {
+                    engine
+                        .handle_frame_dispatch(
+                            &scheduled.frame,
+                            DispatchOptions::live(defer_slow).with_shadow(shadow),
+                            child_cancel.clone(),
+                        )
+                        .await
+                };
+                let mut streaming_session = match streaming_session_handle {
+                    Some(h) => h.await.ok(),
+                    None => None,
+                };
 
                 let outcome = match res {
                     Ok(o) => o,
                     Err(e) => {
                         forward_cancel.abort();
+                        if let Some(ref mut sess) = streaming_session
+                            && sess.message_id().is_some()
+                        {
+                            // Overwrite any interim draft bubble on cancellation, recall, or LLM
+                            // error so half-streamed unaudited text never lingers in chat.
+                            let _ = sess.finish_with_audited_text("...").await;
+                        }
                         if e.downcast_ref::<SeamError>()
                             .is_some_and(|se| matches!(se, SeamError::Cancelled))
                         {
@@ -890,9 +1001,31 @@ impl AgentRuntime {
                         OutboundAction::File { .. } => "file",
                         OutboundAction::Voice { .. } => "voice",
                     };
-                    if let Some(receipt) =
-                        deliver_outbound(&adapter, action, retries, &child_cancel).await
+                    let delivered_receipt = if let (
+                        Some(sess),
+                        OutboundAction::Text { text, .. },
+                    ) = (streaming_session.as_mut(), &action)
+                        && sess.message_id().is_some()
                     {
+                        sess.finish_with_audited_text(text)
+                            .await
+                            .ok()
+                            .map(|mid| crate::core::seams::SendReceipt {
+                                message_id: mid,
+                                new_platform_ref: None,
+                                new_media_kind: None,
+                            })
+                    } else {
+                        if let Some(ref mut sess) = streaming_session
+                            && sess.message_id().is_some()
+                        {
+                            // Final action resolved to non-Text (e.g. Sticker/Reaction/Media):
+                            // overwrite any published interim draft bubble cleanly!
+                            let _ = sess.finish_with_audited_text("...").await;
+                        }
+                        deliver_outbound(&adapter, action, retries, &child_cancel).await
+                    };
+                    if let Some(receipt) = delivered_receipt {
                         engine.event_bus().emit(martin_agent::AgentEvent::OutboundDelivered {
                             run_id: scheduled.frame.frame_id.clone(),
                             scope: scheduled.frame.scope.clone(),
@@ -973,6 +1106,12 @@ impl AgentRuntime {
                             .await;
                         }
                     }
+                } else if let Some(ref mut sess) = streaming_session
+                    && sess.message_id().is_some()
+                {
+                    // If System 0 outbound audit blocked the final reply or barge-in aborted delivery
+                    // after an interim draft appeared, overwrite the draft safely so unaudited text never lingers.
+                    let _ = sess.finish_with_audited_text("...").await;
                 }
                 forward_cancel.abort();
                 // Slow-brain work has its own global limit and must not hold a fast-path slot.
@@ -1718,6 +1857,116 @@ async fn dispatch_due_reminders(
     Ok(())
 }
 
+/// Claims and persists due `worker_tasks` reminders scheduled inside Embedded WebChat
+/// (`private/webui/*`), auditing outbound text through System 0 and writing directly into
+/// SQLite `events` (matching `WakeupBus` WebChat delivery with zero external chat adapter).
+pub(crate) async fn dispatch_due_webui_reminders(
+    engine: &Arc<SocialEngine>,
+    live_allow_scopes: Option<&HashSet<String>>,
+) -> Result<usize, Box<dyn std::error::Error + Send + Sync>> {
+    let now = now_ms();
+    let mem = Arc::clone(&engine.memory);
+    let allow_owned = live_allow_scopes.cloned();
+    let due = tokio::task::spawn_blocking(move || {
+        mem.claim_due_reminders_for_platform_filtered(now, Some("webui"), allow_owned.as_ref())
+    })
+    .await??;
+    let mut delivered = 0usize;
+    for rem in due {
+        let limits = engine.effective_content_limits(&rem.scope);
+        let next_cron_after_now = |base_ms: i64, next_fire_count: u32| -> Option<i64> {
+            if rem.schedule_kind != "cron" || next_fire_count >= rem.max_fires {
+                return None;
+            }
+            let expr = rem.cron_expr.as_deref()?;
+            let next_ms = crate::skills::cron::next_cron_after(expr, &rem.tz_spec, base_ms).ok()?;
+            if rem.expires_at.is_some_and(|exp| next_ms > exp) {
+                return None;
+            }
+            Some(next_ms)
+        };
+        let staleness_ms =
+            i64::try_from(limits.reminder_max_staleness_secs.saturating_mul(1_000))
+                .unwrap_or(1_800_000);
+        if rem.schedule_kind == "cron" && now.saturating_sub(rem.run_at) > staleness_ms {
+            let next_opt = next_cron_after_now(now, rem.fire_count);
+            let mem_skip = Arc::clone(&engine.memory);
+            let tid = rem.task_id.clone();
+            let ts = now_ms();
+            let _ = tokio::task::spawn_blocking(move || {
+                mem_skip.advance_or_finish_reminder_cas(
+                    &tid,
+                    next_opt,
+                    false,
+                    true,
+                    Some("[SKIPPED_STALE]"),
+                    ts,
+                )
+            })
+            .await;
+            continue;
+        }
+        let channel_id = if !rem.channel_id.is_empty() {
+            rem.channel_id.clone()
+        } else {
+            scope_to_channel_id(&rem.scope)
+        };
+        let raw_text = format!("Reminder: {}", rem.goal);
+        let audit = engine.persona_snapshot().sanitize_and_audit_outbound(
+            &raw_text,
+            &rem.scope,
+            RoomTempoTag::Neutral,
+            &engine.forbidden_canaries,
+            false,
+        );
+        let Some(safe_text) = audit.text else {
+            let mem_fail = Arc::clone(&engine.memory);
+            let tid = rem.task_id.clone();
+            let ts = now_ms();
+            let _ = tokio::task::spawn_blocking(move || {
+                mem_fail.advance_or_finish_reminder_cas(
+                    &tid,
+                    None,
+                    false,
+                    false,
+                    Some("[BLOCKED_BY_AUDIT]"),
+                    ts,
+                )
+            })
+            .await;
+            continue;
+        };
+        let ts = now_ms();
+        let base = rem.run_at.max(ts);
+        let next_opt = next_cron_after_now(base, rem.fire_count.saturating_add(1));
+        let mem_done = Arc::clone(&engine.memory);
+        let tid = rem.task_id.clone();
+        let sc = rem.scope.clone();
+        let ch = channel_id.clone();
+        let tier = rem.effective_tier;
+        let txt = safe_text.clone();
+        let cas_ok = tokio::task::spawn_blocking(move || -> Result<bool, crate::memory::store::MemoryError> {
+            let ok = mem_done.advance_or_finish_reminder_cas(
+                &tid,
+                next_opt,
+                true,
+                true,
+                Some(&txt),
+                ts,
+            )?;
+            if ok {
+                let _ = mem_done.append_reminder_reply(&sc, &ch, tier, None, &txt, ts)?;
+            }
+            Ok(ok)
+        })
+        .await??;
+        if cas_ok {
+            delivered += 1;
+        }
+    }
+    Ok(delivered)
+}
+
 fn scope_to_channel_id(scope: &ActiveScope) -> String {
     match scope {
         ActiveScope::Group { id, .. } | ActiveScope::Private { id, .. } => id.clone(),
@@ -1852,6 +2101,7 @@ mod tests {
             live_allow_scopes: None,
             max_concurrent_frames: 16,
             proactive: ProactiveConfig::default(),
+            dm_streaming_edit: false,
         };
 
         let (runtime, handle) = AgentRuntime::new(engine, adapter, cfg);
@@ -2062,6 +2312,7 @@ mod tests {
             live_allow_scopes: None,
             max_concurrent_frames: 16,
             proactive: ProactiveConfig::default(),
+            dm_streaming_edit: false,
         };
         let (runtime, handle) = AgentRuntime::new(engine, adapter, cfg);
         let shutdown = CancellationToken::new();
@@ -2205,6 +2456,7 @@ mod tests {
             live_allow_scopes: None,
             max_concurrent_frames: 16,
             proactive: ProactiveConfig::default(),
+            dm_streaming_edit: false,
         };
         let (runtime, handle) = AgentRuntime::new(engine, adapter, cfg);
         let shutdown = CancellationToken::new();
@@ -2314,6 +2566,7 @@ mod tests {
             live_allow_scopes: None,
             max_concurrent_frames: 2,
             proactive: ProactiveConfig::default(),
+            dm_streaming_edit: false,
         };
         let (runtime, handle) = AgentRuntime::new(engine, adapter, cfg);
         let shutdown = CancellationToken::new();
@@ -2455,6 +2708,7 @@ mod tests {
             live_allow_scopes: None,
             max_concurrent_frames: 4,
             proactive: ProactiveConfig::default(),
+            dm_streaming_edit: false,
         };
 
         let (runtime, handle) = AgentRuntime::new(engine, adapter, cfg);

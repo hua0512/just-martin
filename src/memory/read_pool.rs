@@ -802,6 +802,22 @@ impl WebReadPool {
             crate::memory::store::list_skill_metrics_conn(conn, scope_filter, status_filter, limit)
         })
     }
+
+    pub fn query_scope_expressions(
+        &self,
+        scope_filter: Option<&str>,
+        status_filter: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<crate::memory::expressions::ScopeExpressionRow>, MemoryError> {
+        self.with_readonly(|conn| {
+            Ok(crate::memory::expressions::list_scope_expressions_in_conn(
+                conn,
+                scope_filter,
+                status_filter,
+                limit,
+            )?)
+        })
+    }
 }
 
 #[cfg(test)]

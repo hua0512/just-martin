@@ -124,6 +124,7 @@ pub fn build_router_with_webhooks(
         )
         .route("/api/v1/read/skills", get(handle_skills_list))
         .route("/api/v1/read/skills/{slug}", get(handle_skill_get))
+        .route("/api/v1/read/expressions", get(handle_expressions_list))
         .route("/api/v1/read/config/safe", get(handle_safe_config))
         .route("/api/v1/read/persona/readonly", get(handle_persona_readonly))
         .route("/api/v1/read/traces", get(handle_read_traces))
@@ -162,6 +163,10 @@ pub fn build_router_with_webhooks(
         .route(
             "/api/v1/admin/skills/{slug}/action",
             post(handle_admin_skill_action),
+        )
+        .route(
+            "/api/v1/admin/expressions/{expr_id}/action",
+            post(handle_admin_expression_action),
         )
         .route("/api/v1/admin/reload", post(handle_admin_reload))
         .route("/api/admin/reload", post(handle_admin_reload))
@@ -1371,6 +1376,13 @@ async fn handle_admin_webchat_send(
                 if chunk.is_empty() {
                     continue;
                 }
+                if chunk == crate::cognition::voice::VOICE_STREAM_RESET_SENTINEL {
+                    let ev = Event::default().event("reset").data("{}");
+                    if sse_tx_deltas.send(ev).is_err() {
+                        break;
+                    }
+                    continue;
+                }
                 let ev = Event::default()
                     .event("delta")
                     .data(serde_json::json!({ "text": chunk }).to_string());
@@ -1706,6 +1718,7 @@ async fn handle_skills_list(
         .map(|s| s.trim().to_ascii_uppercase())
         .filter(|s| !s.is_empty());
     let limit = q.limit.clamp(1, 200);
+    let mem = Arc::clone(&state.memory);
     let res = tokio::task::spawn_blocking(move || -> Result<serde_json::Value, String> {
         let metrics = pool
             .query_skill_metrics(scope.as_deref(), status.as_deref(), limit)
@@ -1743,7 +1756,11 @@ async fn handle_skills_list(
             for (slug, doc) in doc_map {
                 if doc.origin == crate::memory::store::SkillOrigin::Manual && !seen.contains(&slug) {
                     if let Some(ref sc) = parsed_scope
-                        && !doc.allows(sc, crate::core::types::TrustTier::Owner)
+                        && !doc.allows_in_scope(
+                            sc,
+                            crate::core::types::TrustTier::Owner,
+                            mem.is_verified_owner_private_scope(sc),
+                        )
                     {
                         continue;
                     }
@@ -1893,6 +1910,103 @@ async fn handle_admin_skill_action(
             "skill": row,
         }))
         .into_response(),
+        Ok(Err(e)) => err_json(StatusCode::BAD_REQUEST, e),
+        Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+// =============================================================================
+// Phase 4: Quorum-Guarded Group Expression Cues Read & Curation Endpoints
+// =============================================================================
+
+#[derive(Deserialize)]
+struct ExpressionsQuery {
+    scope: Option<String>,
+    status: Option<String>,
+    #[serde(default = "default_approvals_limit")]
+    limit: usize,
+}
+
+async fn handle_expressions_list(
+    State(state): State<Arc<WebAppState>>,
+    Query(q): Query<ExpressionsQuery>,
+) -> Response {
+    let pool = Arc::clone(&state.read_pool);
+    let scope = q.scope.filter(|s| !s.trim().is_empty());
+    let status = q
+        .status
+        .map(|s| s.trim().to_ascii_uppercase())
+        .filter(|s| !s.is_empty());
+    let limit = q.limit.clamp(1, 200);
+    let res = tokio::task::spawn_blocking(move || {
+        pool.query_scope_expressions(scope.as_deref(), status.as_deref(), limit)
+            .map_err(|e| e.to_string())
+    })
+    .await;
+    match res {
+        Ok(Ok(rows)) => Json(serde_json::json!({ "expressions": rows })).into_response(),
+        Ok(Err(e)) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e),
+        Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ExpressionAdminActionBody {
+    action: String,
+    situation: Option<String>,
+    style_cue: Option<String>,
+}
+
+async fn handle_admin_expression_action(
+    State(state): State<Arc<WebAppState>>,
+    Path(expr_id): Path<i64>,
+    Json(body): Json<ExpressionAdminActionBody>,
+) -> Response {
+    if !state.auth.allow_mutations {
+        return err_json(StatusCode::FORBIDDEN, "admin mutations are disabled");
+    }
+    let mem = Arc::clone(&state.memory);
+    let (persona_opt, canaries) = state
+        .engine_slot
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map(|e| (Some(e.persona_snapshot()), e.forbidden_canaries.clone()))
+        .unwrap_or((None, Vec::new()));
+    let now = now_epoch_ms();
+    let res = tokio::task::spawn_blocking(
+        move || -> Result<Option<crate::memory::expressions::ScopeExpressionRow>, String> {
+            let Some(existing) = mem
+                .get_scope_expression(expr_id)
+                .map_err(|e| e.to_string())?
+            else {
+                return Ok(None);
+            };
+            let mut forbidden = crate::core::types::ActiveScope::try_from(existing.scope)
+                .ok()
+                .and_then(|sc| {
+                    persona_opt
+                        .as_ref()
+                        .map(|p| p.load_scope_config(&sc).forbidden_terms)
+                })
+                .unwrap_or_default();
+            forbidden.extend(canaries);
+            mem.update_scope_expression_admin(
+                expr_id,
+                &body.action,
+                body.situation.as_deref(),
+                body.style_cue.as_deref(),
+                &forbidden,
+                now,
+            )
+            .map_err(|e| e.to_string())
+        },
+    )
+    .await;
+    match res {
+        Ok(Ok(Some(row))) => Json(serde_json::json!({ "ok": true, "expression": row })).into_response(),
+        Ok(Ok(None)) => err_json(StatusCode::NOT_FOUND, "expression cue not found"),
         Ok(Err(e)) => err_json(StatusCode::BAD_REQUEST, e),
         Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }

@@ -67,11 +67,17 @@ impl SocialEngine {
         let pro_limits = self.effective_content_limits(scope);
         let time_gap_secs = pro_limits.time_gap_divider_secs;
         let zone3_cap = pro_limits.zone3_step_cap;
+        type ProactiveContextBundle = (
+            TempoState,
+            InjectedMemoryContext,
+            Vec<ChatTurn>,
+            Vec<String>,
+            usize,
+            usize,
+        );
+        let grounding_since_ts = last_event_ts.saturating_sub(24 * 3_600_000);
         let loaded = tokio::task::spawn_blocking(
-            move || -> Result<
-                Option<(TempoState, InjectedMemoryContext, Vec<ChatTurn>)>,
-                MemoryError,
-            > {
+            move || -> Result<Option<ProactiveContextBundle>, MemoryError> {
                 let (_, unanswered) = mem.load_proactive_state(&scope_c.to_key())?;
                 if unanswered > 0 {
                     return Ok(None);
@@ -105,12 +111,57 @@ impl SocialEngine {
                 if transcript.is_empty() {
                     return Ok(None);
                 }
-                Ok(Some((decayed, injected, transcript)))
+                // Zero-Cost Proactive Grounding (RFC-0005 §6.2):
+                // Directly query persisted high-salience (`>= 0.7`) recent events + active `memory_facts`
+                // from SQLite at $0 extra LLM cost on `Ignore` turns (replaces ephemeral RAM thoughts!).
+                let mut grounding_lines: Vec<String> = Vec::new();
+                let mut high_salience_count = 0usize;
+                let mut active_fact_count = 0usize;
+                if let Ok(sal_events) = mem.load_high_salience_recent_events(
+                    &scope_c,
+                    0.7,
+                    grounding_since_ts,
+                    4,
+                ) {
+                    for (seq, actor, text, sal) in sal_events {
+                        high_salience_count += 1;
+                        grounding_lines.push(format!(
+                            "[ev:{seq} salience={sal:.1}] {actor}: {text}"
+                        ));
+                    }
+                }
+                if let Ok(active_facts) =
+                    mem.list_memory_facts(Some(&scope_c.to_key()), Some("ACTIVE"), 6)
+                {
+                    for f in active_facts {
+                        active_fact_count += 1;
+                        grounding_lines.push(format!(
+                            "[fact] {} {} = {}",
+                            f.subject_entity, f.predicate, f.object_value
+                        ));
+                    }
+                }
+                Ok(Some((
+                    decayed,
+                    injected,
+                    transcript,
+                    grounding_lines,
+                    high_salience_count,
+                    active_fact_count,
+                )))
             },
         )
         .await??;
 
-        let Some((decayed_tempo, injected, transcript_turns)) = loaded else {
+        let Some((
+            decayed_tempo,
+            injected,
+            transcript_turns,
+            grounding_lines,
+            high_salience_count,
+            active_fact_count,
+        )) = loaded
+        else {
             return Ok(None);
         };
 
@@ -126,7 +177,21 @@ impl SocialEngine {
             "room_tempo".to_string(),
             serde_json::json!(decayed_tempo.tag.as_str()),
         );
-        let tail_preview: Vec<UntrustedEventSummary> = transcript_turns
+        // System 0 Quarantine (RFC-0005 §6.2): keep ONLY scalar counts inside `trusted_meta`;
+        // all user-authored high-salience text / fact snippets stay strictly in `untrusted_events`!
+        trusted_meta.insert(
+            "proactive_grounding_count".to_string(),
+            serde_json::json!(grounding_lines.len()),
+        );
+        trusted_meta.insert(
+            "high_salience_event_count".to_string(),
+            serde_json::json!(high_salience_count),
+        );
+        trusted_meta.insert(
+            "active_fact_count".to_string(),
+            serde_json::json!(active_fact_count),
+        );
+        let mut tail_preview: Vec<UntrustedEventSummary> = transcript_turns
             .iter()
             .rev()
             .take(3)
@@ -150,6 +215,21 @@ impl SocialEngine {
                 reply_summary: None,
             })
             .collect();
+        for (i, line) in grounding_lines.iter().take(6).enumerate() {
+            tail_preview.push(UntrustedEventSummary {
+                event_id: format!("grounding-{i}"),
+                actor_id: "proactive_grounding".to_string(),
+                trust_tier: TrustTier::Member,
+                mentions_bot: false,
+                reply_to_bot: false,
+                text: Some(truncate_chars(line, 240).into_owned()),
+                has_media: false,
+                attachment_tags: Vec::new(),
+                is_forwarded: false,
+                is_automatic_forward: false,
+                reply_summary: None,
+            });
+        }
 
         let dec_out = self
             .decision_router
@@ -204,6 +284,16 @@ impl SocialEngine {
             false,
             false,
         );
+        if !grounding_lines.is_empty() {
+            let safe_lines: Vec<String> = grounding_lines
+                .iter()
+                .map(|l| format!("- {}", escape_xml_text(l)))
+                .collect();
+            tail_parts.push(format!(
+                "<proactive_grounding>\n{}\n</proactive_grounding>",
+                safe_lines.join("\n")
+            ));
+        }
         tail_parts.push(format!(
             "<proactive_trigger reason=\"idle_checkin\" idle_hours=\"{idle_hours}\">Chat has been quiet for ~{idle_hours}h. If natural, send one very brief, unobtrusive follow-up tied to recent context (never robotic or customer-service tone); otherwise leave empty.</proactive_trigger>"
         ));

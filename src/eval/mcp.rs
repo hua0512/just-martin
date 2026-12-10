@@ -1089,6 +1089,7 @@ pub async fn run_mcp_eval() -> Result<McpEvalSummary, Box<dyn std::error::Error 
                 controller: None,
                 initial_taint: martin_kernel::TaintFlags::CLEAN,
                 sink_envelope: martin_kernel::SinkEnvelope::empty(),
+                scope_cap: None,
                 resume_state: None,
                 cancel: CancellationToken::new(),
             })

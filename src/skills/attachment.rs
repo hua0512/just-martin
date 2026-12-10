@@ -1055,7 +1055,8 @@ fn extract_pdf_text(bytes: &[u8]) -> Result<ExtractedAttachment, String> {
     let pages = doc.get_pages();
     if pages.is_empty() {
         return Ok(ExtractedAttachment {
-            text: "[该 PDF 无可提取页面或文本层，可能为纯扫描件]".to_string(),
+            text: "[PDF has no extractable pages or text layer; likely image-only scan]"
+                .to_string(),
             mime_type: "application/pdf".to_string(),
             truncated: false,
             is_scanned_pdf: true,

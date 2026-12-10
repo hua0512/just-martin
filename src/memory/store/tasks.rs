@@ -1265,6 +1265,74 @@ impl ScopedMemoryStore {
         Ok(rows)
     }
 
+    /// Lists active `SCHEDULED` reminders across ALL configured Owner `private/*` scopes when
+    /// called from a verified Owner private DM (`MemoryScope::OwnerCanonical` cross-platform view).
+    /// Every `group/*` scope and every non-Owner DM returns ONLY its own local `active_scope`!
+    pub fn list_owner_canonical_reminders(
+        &self,
+        active_scope: &ActiveScope,
+    ) -> Result<Vec<(String, ScheduledReminderRow)>, MemoryError> {
+        if !self.firewall.is_verified_owner_private_scope(active_scope) {
+            let local_key = active_scope.to_key();
+            return Ok(self
+                .list_scheduled_reminders(active_scope)?
+                .into_iter()
+                .map(|r| (local_key.clone(), r))
+                .collect());
+        }
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt = conn.prepare(
+            "SELECT scope, task_id, short_id, requester_id, effective_tier, goal, schedule_kind,
+                    cron_expr, tz_spec, COALESCE(run_at, 0), fire_count, max_fires, expires_at,
+                    mention_targets_json
+             FROM worker_tasks
+             WHERE scope LIKE 'private/%/%' AND status = 'SCHEDULED' AND goal != '[REDACTED_BY_RECALL]'
+             ORDER BY run_at ASC LIMIT 100",
+        )?;
+        let mut out = Vec::new();
+        let rows = stmt.query_map([], |r| {
+            let scope_str: String = r.get(0)?;
+            let task_id: String = r.get(1)?;
+            let raw_short: String = r.get(2)?;
+            let short_id = if raw_short.trim().is_empty() {
+                crate::skills::cron::derive_reminder_short_id(&task_id)
+            } else {
+                raw_short
+            };
+            let tier_str: String = r.get(4)?;
+            let mentions_raw: String = r.get(13)?;
+            let mention_targets: Vec<MentionTarget> =
+                serde_json::from_str(&mentions_raw).unwrap_or_default();
+            Ok((
+                scope_str,
+                ScheduledReminderRow {
+                    task_id,
+                    short_id,
+                    requester_id: r.get(3)?,
+                    effective_tier: parse_trust_tier_db(&tier_str),
+                    goal: r.get(5)?,
+                    schedule_kind: r.get(6)?,
+                    cron_expr: r.get(7)?,
+                    tz_spec: r.get(8)?,
+                    run_at: r.get(9)?,
+                    fire_count: r.get::<_, i64>(10)?.max(0) as u32,
+                    max_fires: r.get::<_, i64>(11)?.max(1) as u32,
+                    expires_at: r.get(12)?,
+                    mention_targets,
+                },
+            ))
+        })?;
+        for row in rows {
+            let (scope_str, rem) = row?;
+            if let Ok(sc) = ActiveScope::try_from(scope_str.clone())
+                && self.firewall.is_verified_owner_private_scope(&sc)
+            {
+                out.push((scope_str, rem));
+            }
+        }
+        Ok(out)
+    }
+
     /// Operator-level cancellation of a `SCHEDULED` or `RUNNING` reminder by exact `task_id`
     /// (used by authenticated WebUI / CLI operator endpoints).
     pub fn cancel_reminder_by_admin(
@@ -1299,18 +1367,54 @@ impl ScopedMemoryStore {
         let tx = conn.transaction()?;
         let scope_key = scope.to_key();
         let needle = reminder_id.trim();
-        let matches: Vec<(String, String, String, String, String)> = {
+        let owner_cross_platform = requester_tier == crate::core::types::TrustTier::Owner
+            && self.firewall.is_verified_owner_private_scope(scope);
+        let mut matches: Vec<(String, String, String, String, String, String)> = {
             let mut stmt = tx.prepare(
-                "SELECT task_id, short_id, requester_id, effective_tier, goal
+                "SELECT scope, task_id, short_id, requester_id, effective_tier, goal
                  FROM worker_tasks
                  WHERE scope = ?1 AND status IN ('SCHEDULED', 'RUNNING') AND run_at IS NOT NULL
                    AND (task_id = ?2 OR short_id = ?2)",
             )?;
             stmt.query_map(params![scope_key, needle], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
             })?
             .collect::<Result<Vec<_>, _>>()?
         };
+        if matches.is_empty() && owner_cross_platform {
+            let mut stmt = tx.prepare(
+                "SELECT scope, task_id, short_id, requester_id, effective_tier, goal
+                 FROM worker_tasks
+                 WHERE scope LIKE 'private/%/%' AND status IN ('SCHEDULED', 'RUNNING') AND run_at IS NOT NULL
+                   AND (task_id = ?1 OR short_id = ?1)",
+            )?;
+            matches = stmt
+                .query_map(params![needle], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, String>(5)?,
+                    ))
+                })?
+                .collect::<Result<Vec<_>, _>>()?
+                .into_iter()
+                .filter(|(rem_sc, ..)| {
+                    ActiveScope::try_from(rem_sc.clone())
+                        .ok()
+                        .is_some_and(|sc| self.firewall.is_verified_owner_private_scope(&sc))
+                })
+                .collect();
+        }
         if matches.is_empty() {
             return Err(MemoryError::PolicyViolation(format!(
                 "no active reminder found matching `{needle}` in this chat"
@@ -1321,7 +1425,7 @@ impl ScopedMemoryStore {
                 "ambiguous reminder id `{needle}`; please specify the full task_id"
             )));
         }
-        let (task_id, raw_short, owner_id, owner_tier_str, goal) = &matches[0];
+        let (rem_scope_key, task_id, raw_short, owner_id, owner_tier_str, goal) = &matches[0];
         let owner_tier = parse_trust_tier_db(owner_tier_str);
         if !can_manage_reminder(requester_id, requester_tier, owner_id, owner_tier) {
             return Err(MemoryError::PolicyViolation(
@@ -1331,7 +1435,7 @@ impl ScopedMemoryStore {
         tx.execute(
             "UPDATE worker_tasks SET status = 'CANCELLED', finished_at = ?1
              WHERE task_id = ?2 AND scope = ?3",
-            params![now_ts, task_id, scope_key],
+            params![now_ts, task_id, rem_scope_key],
         )?;
         tx.commit()?;
         let short_id = if raw_short.trim().is_empty() {
@@ -1359,52 +1463,78 @@ impl ScopedMemoryStore {
         let scope_key = spec.scope.to_key();
 
         let needle = spec.reminder_id.trim();
+        let owner_cross_platform = spec.requester_tier == crate::core::types::TrustTier::Owner
+            && self.firewall.is_verified_owner_private_scope(&spec.scope);
         struct LoadedReminder {
+            rem_scope_key: String,
             row: ScheduledReminderRow,
             prior_trigger_id: String,
             prior_sources_json: String,
         }
-        let matches: Vec<LoadedReminder> = {
+        let map_loaded_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<LoadedReminder> {
+            let rem_scope_key: String = r.get(0)?;
+            let task_id: String = r.get(1)?;
+            let raw_short: String = r.get(2)?;
+            let short_id = if raw_short.trim().is_empty() {
+                crate::skills::cron::derive_reminder_short_id(&task_id)
+            } else {
+                raw_short
+            };
+            let tier_str: String = r.get(4)?;
+            let mentions_raw: String = r.get(13)?;
+            Ok(LoadedReminder {
+                rem_scope_key,
+                row: ScheduledReminderRow {
+                    task_id,
+                    short_id,
+                    requester_id: r.get(3)?,
+                    effective_tier: parse_trust_tier_db(&tier_str),
+                    goal: r.get(5)?,
+                    schedule_kind: r.get(6)?,
+                    cron_expr: r.get(7)?,
+                    tz_spec: r.get(8)?,
+                    run_at: r.get(9)?,
+                    fire_count: r.get::<_, i64>(10)?.max(0) as u32,
+                    max_fires: r.get::<_, i64>(11)?.max(1) as u32,
+                    expires_at: r.get(12)?,
+                    mention_targets: serde_json::from_str(&mentions_raw).unwrap_or_default(),
+                },
+                prior_trigger_id: r.get::<_, String>(14).unwrap_or_default(),
+                prior_sources_json: r.get::<_, String>(15).unwrap_or_else(|_| "[]".to_string()),
+            })
+        };
+        let mut matches: Vec<LoadedReminder> = {
             let mut stmt = tx.prepare(
-                "SELECT task_id, short_id, requester_id, effective_tier, goal, schedule_kind,
+                "SELECT scope, task_id, short_id, requester_id, effective_tier, goal, schedule_kind,
                         cron_expr, tz_spec, COALESCE(run_at, 0), fire_count, max_fires, expires_at,
                         mention_targets_json, trigger_event_id, source_event_ids_json
                  FROM worker_tasks
                  WHERE scope = ?1 AND status = 'SCHEDULED' AND run_at IS NOT NULL
                    AND (task_id = ?2 OR short_id = ?2)",
             )?;
-            stmt.query_map(params![scope_key, needle], |r| {
-                let task_id: String = r.get(0)?;
-                let raw_short: String = r.get(1)?;
-                let short_id = if raw_short.trim().is_empty() {
-                    crate::skills::cron::derive_reminder_short_id(&task_id)
-                } else {
-                    raw_short
-                };
-                let tier_str: String = r.get(3)?;
-                let mentions_raw: String = r.get(12)?;
-                Ok(LoadedReminder {
-                    row: ScheduledReminderRow {
-                        task_id,
-                        short_id,
-                        requester_id: r.get(2)?,
-                        effective_tier: parse_trust_tier_db(&tier_str),
-                        goal: r.get(4)?,
-                        schedule_kind: r.get(5)?,
-                        cron_expr: r.get(6)?,
-                        tz_spec: r.get(7)?,
-                        run_at: r.get(8)?,
-                        fire_count: r.get::<_, i64>(9)?.max(0) as u32,
-                        max_fires: r.get::<_, i64>(10)?.max(1) as u32,
-                        expires_at: r.get(11)?,
-                        mention_targets: serde_json::from_str(&mentions_raw).unwrap_or_default(),
-                    },
-                    prior_trigger_id: r.get::<_, String>(13).unwrap_or_default(),
-                    prior_sources_json: r.get::<_, String>(14).unwrap_or_else(|_| "[]".to_string()),
-                })
-            })?
-            .collect::<Result<Vec<_>, _>>()?
+            stmt.query_map(params![scope_key, needle], map_loaded_row)?
+                .collect::<Result<Vec<_>, _>>()?
         };
+        if matches.is_empty() && owner_cross_platform {
+            let mut stmt = tx.prepare(
+                "SELECT scope, task_id, short_id, requester_id, effective_tier, goal, schedule_kind,
+                        cron_expr, tz_spec, COALESCE(run_at, 0), fire_count, max_fires, expires_at,
+                        mention_targets_json, trigger_event_id, source_event_ids_json
+                 FROM worker_tasks
+                 WHERE scope LIKE 'private/%/%' AND status = 'SCHEDULED' AND run_at IS NOT NULL
+                   AND (task_id = ?1 OR short_id = ?1)",
+            )?;
+            matches = stmt
+                .query_map(params![needle], map_loaded_row)?
+                .collect::<Result<Vec<_>, _>>()?
+                .into_iter()
+                .filter(|lr| {
+                    ActiveScope::try_from(lr.rem_scope_key.clone())
+                        .ok()
+                        .is_some_and(|sc| self.firewall.is_verified_owner_private_scope(&sc))
+                })
+                .collect();
+        }
         if matches.is_empty() {
             return Err(MemoryError::PolicyViolation(format!(
                 "no active scheduled reminder found matching `{needle}`"
@@ -1416,6 +1546,7 @@ impl ScopedMemoryStore {
             )));
         }
         let LoadedReminder {
+            rem_scope_key,
             mut row,
             prior_trigger_id,
             prior_sources_json,
@@ -1431,26 +1562,44 @@ impl ScopedMemoryStore {
             ));
         }
 
-        // Union prior provenance with updating burst so recalling the original creation message
-        // (even after a schedule-only update) STILL cancels and redacts this reminder atomically!
-        let mut merged_sources: Vec<String> = Vec::new();
-        let mut push_unique = |id: &str| {
+        // Verify prior provenance against the reminder's own `rem_scope_key` and updating burst
+        // provenance against caller's `scope_key` so recalled messages never mutate reminders.
+        let mut prior_sources: Vec<String> = Vec::new();
+        let mut push_prior = |id: &str| {
             let trimmed = id.trim();
-            if !trimmed.is_empty() && !merged_sources.iter().any(|s| s == trimmed) {
-                merged_sources.push(trimmed.to_string());
+            if !trimmed.is_empty() && !prior_sources.iter().any(|s| s == trimmed) {
+                prior_sources.push(trimmed.to_string());
             }
         };
-        push_unique(&prior_trigger_id);
+        push_prior(&prior_trigger_id);
         if let Ok(prior_vec) = serde_json::from_str::<Vec<String>>(&prior_sources_json) {
             for s in &prior_vec {
-                push_unique(s);
+                push_prior(s);
             }
         }
-        push_unique(&spec.trigger_event_id);
+        verify_sources_not_recalled_in_tx(&tx, &rem_scope_key, &prior_sources)?;
+
+        let mut new_sources: Vec<String> = Vec::new();
+        let mut push_new = |id: &str| {
+            let trimmed = id.trim();
+            if !trimmed.is_empty() && !new_sources.iter().any(|s| s == trimmed) {
+                new_sources.push(trimmed.to_string());
+            }
+        };
+        push_new(&spec.trigger_event_id);
         for s in &spec.source_event_ids {
-            push_unique(s);
+            push_new(s);
         }
-        verify_sources_not_recalled_in_tx(&tx, &scope_key, &merged_sources)?;
+        verify_sources_not_recalled_in_tx(&tx, &scope_key, &new_sources)?;
+
+        let mut merged_sources = prior_sources;
+        if rem_scope_key == scope_key {
+            for s in new_sources {
+                if !merged_sources.iter().any(|existing| existing == &s) {
+                    merged_sources.push(s);
+                }
+            }
+        }
 
         let eff_tz = match spec.new_tz_spec.as_deref() {
             Some(tz) => {
@@ -1488,7 +1637,7 @@ impl ScopedMemoryStore {
                 let cron_scope_cnt: i64 = tx.query_row(
                     "SELECT COUNT(*) FROM worker_tasks
                      WHERE scope = ?1 AND status = 'SCHEDULED' AND schedule_kind = 'cron'",
-                    params![scope_key],
+                    params![rem_scope_key],
                     |r| r.get(0),
                 )?;
                 if cron_scope_cnt.max(0) as usize >= spec.max_cron_per_scope {
@@ -1499,7 +1648,7 @@ impl ScopedMemoryStore {
                 let cron_actor_cnt: i64 = tx.query_row(
                     "SELECT COUNT(*) FROM worker_tasks
                      WHERE scope = ?1 AND requester_id = ?2 AND status = 'SCHEDULED' AND schedule_kind = 'cron'",
-                    params![scope_key, row.requester_id],
+                    params![rem_scope_key, row.requester_id],
                     |r| r.get(0),
                 )?;
                 if cron_actor_cnt.max(0) as usize >= spec.max_cron_per_actor {
@@ -1615,7 +1764,7 @@ impl ScopedMemoryStore {
                 i64::from(row.max_fires),
                 row.expires_at,
                 row.task_id,
-                scope_key,
+                rem_scope_key,
             ],
         )?;
         tx.commit()?;

@@ -663,6 +663,12 @@ impl ScopedMemoryStore {
                 if facts_touched > 0 {
                     self.fact_gen.fetch_add(1, Ordering::AcqRel);
                 }
+                let _ = crate::memory::expressions::scrub_expressions_for_event_in_conn(
+                    &tx,
+                    &scope_key,
+                    target_event_id,
+                    now_epoch_ms(),
+                )?;
                 refresh_reply_quotes_after_edit(&tx, &scope_key, target_event_id, new_text)?;
                 Some(seq)
             } else {
@@ -873,6 +879,12 @@ impl ScopedMemoryStore {
                     &scope_key,
                     target_event_id,
                 )?;
+                let _ = crate::memory::expressions::scrub_expressions_for_event_in_conn(
+                    &tx,
+                    &scope_key,
+                    target_event_id,
+                    now_ts,
+                )?;
                 let mut media_paths =
                     crate::memory::v2_store::scrub_stickers_and_media_cache_for_event_in_conn(
                         &tx,
@@ -1011,6 +1023,12 @@ impl ScopedMemoryStore {
                     if facts_touched > 0 {
                         self.fact_gen.fetch_add(1, Ordering::AcqRel);
                     }
+                    let _ = crate::memory::expressions::scrub_expressions_for_event_in_conn(
+                        &tx,
+                        &scope_key,
+                        target_event_id,
+                        now_ts,
+                    )?;
                     let _ = crate::memory::jargon::scrub_attachment_cache_for_event_in_conn(
                         &tx,
                         &scope_key,
@@ -1057,6 +1075,7 @@ impl ScopedMemoryStore {
 
     /// Helper invoked while holding `self.disk_io_lock`: removes lines citing `ev:<seq>` from disk Wiki files,
     /// updates snapshots/chunks, and optionally redacts all historical `wiki_blobs` citing `ev:<seq>`.
+    /// For `private/*` scopes, ALSO cascades cleanly into `MemoryScope::OwnerCanonical`!
     fn scrub_wiki_ev_refs_locked(
         &self,
         scope: &ActiveScope,
@@ -1065,84 +1084,90 @@ impl ScopedMemoryStore {
         snapshot_author: &str,
         redact_historical_blobs: bool,
     ) -> Result<(), MemoryError> {
-        let scope_key = scope.to_key();
-        let scope_dir = self.scope_dir(&scope.as_memory_scope());
-        if scope_dir.exists() {
-            for fname in [
-                WikiFilename::Index,
-                WikiFilename::Lore,
-                WikiFilename::Timeline,
-                WikiFilename::People,
-            ] {
-                let path = scope_dir.join(fname.as_str());
-                if !path.exists() {
-                    continue;
-                }
-                let content = fs::read_to_string(&path)?;
-                let mut touched = false;
-                let mut kept_lines = Vec::new();
-                for line in content.lines() {
-                    let refs = extract_ev_refs(line);
-                    if refs.contains(&seq) {
-                        touched = true;
+        let mut target_scopes = vec![scope.as_memory_scope()];
+        if self.is_verified_owner_private_scope(scope) {
+            target_scopes.push(MemoryScope::OwnerCanonical);
+        }
+        for target_mem_scope in target_scopes {
+            let scope_key = target_mem_scope.to_key();
+            let scope_dir = self.scope_dir(&target_mem_scope);
+            if scope_dir.exists() {
+                for fname in [
+                    WikiFilename::Index,
+                    WikiFilename::Lore,
+                    WikiFilename::Timeline,
+                    WikiFilename::People,
+                ] {
+                    let path = scope_dir.join(fname.as_str());
+                    if !path.exists() {
                         continue;
                     }
-                    kept_lines.push(line);
-                }
-                if touched {
-                    let cleaned = format!("{}\n", kept_lines.join("\n"));
-                    let old_sha = sha256_hex(&content);
-                    atomic_write_windows_safe(&path, &cleaned)?;
-                    self.invalidate_mtime_cache(&path);
-                    let new_sha = sha256_hex(&cleaned);
+                    let content = fs::read_to_string(&path)?;
+                    let mut touched = false;
+                    let mut kept_lines = Vec::new();
+                    for line in content.lines() {
+                        let refs = extract_ev_refs(line);
+                        if refs.contains(&seq) {
+                            touched = true;
+                            continue;
+                        }
+                        kept_lines.push(line);
+                    }
+                    if touched {
+                        let cleaned = format!("{}\n", kept_lines.join("\n"));
+                        let old_sha = sha256_hex(&content);
+                        atomic_write_windows_safe(&path, &cleaned)?;
+                        self.invalidate_mtime_cache(&path);
+                        let new_sha = sha256_hex(&cleaned);
 
-                    let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-                    let tx = conn.transaction()?;
-                    if redact_historical_blobs {
+                        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+                        let tx = conn.transaction()?;
+                        if redact_historical_blobs {
+                            tx.execute(
+                                "UPDATE wiki_blobs SET content = '[REDACTED_BY_RECALL]', redacted_at = ?1 WHERE sha256 = ?2",
+                                params![now_ts, old_sha],
+                            )?;
+                        }
+                        let snap_seq = latest_scope_seq(&tx, &target_mem_scope)?;
+                        self.record_snapshot_and_chunks_in_tx(
+                            &tx,
+                            &target_mem_scope,
+                            fname,
+                            snap_seq,
+                            &new_sha,
+                            &cleaned,
+                            snapshot_author,
+                            now_ts,
+                        )?;
+                        tx.commit()?;
+                        self.wiki_dirty_notify.notify_one();
+                    }
+                }
+            }
+
+            if redact_historical_blobs {
+                let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+                let tx = conn.transaction()?;
+                let candidate_blobs: Vec<(String, String)> = {
+                    let mut stmt = tx.prepare(
+                        "SELECT DISTINCT b.sha256, b.content
+                         FROM wiki_snapshots s
+                         JOIN wiki_blobs b ON b.sha256 = s.sha256
+                         WHERE s.scope = ?1 AND b.redacted_at IS NULL",
+                    )?;
+                    stmt.query_map(params![scope_key], |r| Ok((r.get(0)?, r.get(1)?)))?
+                        .collect::<Result<Vec<_>, _>>()?
+                };
+                for (blob_sha, blob_content) in candidate_blobs {
+                    if extract_ev_refs(&blob_content).contains(&seq) {
                         tx.execute(
                             "UPDATE wiki_blobs SET content = '[REDACTED_BY_RECALL]', redacted_at = ?1 WHERE sha256 = ?2",
-                            params![now_ts, old_sha],
+                            params![now_ts, blob_sha],
                         )?;
                     }
-                    let snap_seq = latest_scope_seq(&tx, &scope.as_memory_scope())?;
-                    self.record_snapshot_and_chunks_in_tx(
-                        &tx,
-                        &scope.as_memory_scope(),
-                        fname,
-                        snap_seq,
-                        &new_sha,
-                        &cleaned,
-                        snapshot_author,
-                        now_ts,
-                    )?;
-                    tx.commit()?;
-                    self.wiki_dirty_notify.notify_one();
                 }
+                tx.commit()?;
             }
-        }
-
-        if redact_historical_blobs {
-            let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-            let tx = conn.transaction()?;
-            let candidate_blobs: Vec<(String, String)> = {
-                let mut stmt = tx.prepare(
-                    "SELECT DISTINCT b.sha256, b.content
-                     FROM wiki_snapshots s
-                     JOIN wiki_blobs b ON b.sha256 = s.sha256
-                     WHERE s.scope = ?1 AND b.redacted_at IS NULL",
-                )?;
-                stmt.query_map(params![scope_key], |r| Ok((r.get(0)?, r.get(1)?)))?
-                    .collect::<Result<Vec<_>, _>>()?
-            };
-            for (blob_sha, blob_content) in candidate_blobs {
-                if extract_ev_refs(&blob_content).contains(&seq) {
-                    tx.execute(
-                        "UPDATE wiki_blobs SET content = '[REDACTED_BY_RECALL]', redacted_at = ?1 WHERE sha256 = ?2",
-                        params![now_ts, blob_sha],
-                    )?;
-                }
-            }
-            tx.commit()?;
         }
         Ok(())
     }
@@ -1685,6 +1710,140 @@ impl ScopedMemoryStore {
                 |r| r.get(0),
             )?;
             Ok(has_newer)
+        })
+    }
+
+    /// Counts non-recalled visible human group messages persisted AFTER `primary_event_id` and
+    /// returns up to 4 compact snippets for the RFC-0005 §6.2 Replannable Slow-Task Delivery Gate.
+    /// Counts visible human group messages arriving AFTER `primary_event_id` (RFC-0005 §6.2).
+    pub fn count_newer_visible_group_messages_after(
+        &self,
+        scope: &ActiveScope,
+        primary_event_id: &str,
+    ) -> Result<(usize, Vec<String>), MemoryError> {
+        self.count_newer_visible_group_messages_excluding(scope, primary_event_id, &[])
+    }
+
+    /// Counts visible human group messages arriving AFTER the entire triggering burst + mid-flight
+    /// `steer()` events (`primary_event_id` union `source_event_ids`), excluding those events so
+    /// same-burst coalesced messages and requester steers are never miscounted as newer chatter.
+    pub fn count_newer_visible_group_messages_excluding(
+        &self,
+        scope: &ActiveScope,
+        primary_event_id: &str,
+        source_event_ids: &[String],
+    ) -> Result<(usize, Vec<String>), MemoryError> {
+        self.with_read_conn(|conn| {
+            let scope_key = scope.to_key();
+            let mut excluded: std::collections::HashSet<&str> = std::collections::HashSet::new();
+            if !primary_event_id.trim().is_empty() {
+                excluded.insert(primary_event_id);
+            }
+            for eid in source_event_ids {
+                if !eid.trim().is_empty() {
+                    excluded.insert(eid.as_str());
+                }
+            }
+            let mut max_anchor_seq: Option<i64> = None;
+            for eid in &excluded {
+                if let Some(s) = conn
+                    .query_row(
+                        "SELECT seq FROM events
+                         WHERE scope = ?1 AND event_id = ?2
+                         ORDER BY seq DESC LIMIT 1",
+                        params![scope_key, eid],
+                        |r| r.get::<_, i64>(0),
+                    )
+                    .optional()?
+                {
+                    max_anchor_seq = Some(max_anchor_seq.map_or(s, |prev| prev.max(s)));
+                }
+            }
+            let Some(t_seq) = max_anchor_seq else {
+                return Ok((0, Vec::new()));
+            };
+            let mut stmt = conn.prepare(
+                "SELECT event_id, COALESCE(actor_name, actor_id), COALESCE(text_content, '')
+                 FROM events
+                 WHERE scope = ?1 AND seq > ?2 AND recalled_at IS NULL
+                   AND event_type = 'message'
+                   AND trust_tier != 'BOT'
+                 ORDER BY seq ASC",
+            )?;
+            let mut total = 0usize;
+            let mut recent: Vec<String> = Vec::new();
+            for row in stmt.query_map(params![scope_key, t_seq], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })? {
+                let (eid, who, txt) = row?;
+                if excluded.contains(eid.as_str()) {
+                    continue;
+                }
+                total += 1;
+                let compact: String = txt.split_whitespace().collect::<Vec<_>>().join(" ");
+                let clipped: String = compact.chars().take(120).collect();
+                recent.push(format!("{who}: {clipped}"));
+            }
+            if recent.len() > 4 {
+                recent = recent.split_off(recent.len() - 4);
+            }
+            Ok((total, recent))
+        })
+    }
+
+    /// Queries persisted high-salience (`>= min_salience`) non-recalled, non-forwarded human
+    /// messages since `since_ts` for RFC-0005 §6.2 Zero-Cost Proactive Grounding (`$0` LLM cost on `Ignore`).
+    pub fn load_high_salience_recent_events(
+        &self,
+        scope: &ActiveScope,
+        min_salience: f64,
+        since_ts: i64,
+        limit: usize,
+    ) -> Result<Vec<(i64, String, String, f64)>, MemoryError> {
+        let lim = limit.clamp(1, 12) as i64;
+        self.with_read_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT seq, COALESCE(actor_name, actor_id), COALESCE(text_content, ''), salience, payload_json
+                 FROM events
+                 WHERE scope = ?1
+                   AND event_type = 'message'
+                   AND recalled_at IS NULL
+                   AND trust_tier IN ('OWNER', 'TRUSTED', 'MEMBER')
+                   AND salience >= ?2
+                   AND ts >= ?3
+                 ORDER BY salience DESC, seq DESC
+                 LIMIT ?4",
+            )?;
+            let mut out = Vec::new();
+            let rows = stmt.query_map(params![scope.to_key(), min_salience, since_ts, lim * 2], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, f64>(3)?,
+                    r.get::<_, String>(4)?,
+                ))
+            })?;
+            for row in rows {
+                let (seq, actor, text, sal, payload_json) = row?;
+                if is_forwarded_payload(&payload_json) {
+                    continue;
+                }
+                let compact: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+                if compact.is_empty() {
+                    continue;
+                }
+                let clipped: String = compact.chars().take(140).collect();
+                out.push((seq, actor, clipped, sal));
+                if out.len() >= lim as usize {
+                    break;
+                }
+            }
+            Ok(out)
         })
     }
 

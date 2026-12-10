@@ -670,10 +670,33 @@ impl Harness {
         )
     }
 
+    /// Spawns a multi-adapter [`AgentRuntime`] sharing one `SocialEngine`, `ChannelScheduler`,
+    /// SQLite WAL, and `WakeupBus` across multiple chat platforms simultaneously.
+    pub fn create_multi_runtime(
+        &self,
+        adapters: Vec<Arc<dyn AdapterSeam>>,
+    ) -> (AgentRuntime, RuntimeHandle) {
+        AgentRuntime::new_multi(
+            Arc::clone(&self.engine),
+            adapters,
+            self.runtime_config.clone(),
+        )
+    }
+
     /// Runs a live platform adapter until `Ctrl-C` is received, draining in-flight turns and plugins cleanly.
     pub async fn serve<A: LiveAdapter + 'static>(
         &self,
         adapter: Arc<A>,
+    ) -> Result<(), HarnessError> {
+        let live: Arc<dyn LiveAdapter> = adapter;
+        self.serve_all(vec![live]).await
+    }
+
+    /// Runs one or more live platform adapters concurrently inside a single Rust process until
+    /// `Ctrl-C` (`just-martin serve --all`, RFC-0005 §6.1).
+    pub async fn serve_all(
+        &self,
+        adapters: Vec<Arc<dyn LiveAdapter>>,
     ) -> Result<(), HarnessError> {
         let shutdown = CancellationToken::new();
         let sig_cancel = shutdown.clone();
@@ -683,7 +706,7 @@ impl Harness {
                 sig_cancel.cancel();
             }
         });
-        self.serve_with_shutdown(adapter, shutdown).await
+        self.serve_all_with_shutdown(adapters, shutdown).await
     }
 
     /// Runs a live platform adapter with an explicit [`CancellationToken`].
@@ -692,10 +715,23 @@ impl Harness {
         adapter: Arc<A>,
         shutdown: CancellationToken,
     ) -> Result<(), HarnessError> {
-        let as_seam: Arc<dyn AdapterSeam> = adapter.clone();
-        let (runtime, handle) = AgentRuntime::new(
+        let live: Arc<dyn LiveAdapter> = adapter;
+        self.serve_all_with_shutdown(vec![live], shutdown).await
+    }
+
+    /// Runs multiple live platform adapters concurrently with an explicit [`CancellationToken`].
+    pub async fn serve_all_with_shutdown(
+        &self,
+        adapters: Vec<Arc<dyn LiveAdapter>>,
+        shutdown: CancellationToken,
+    ) -> Result<(), HarnessError> {
+        let seams: Vec<Arc<dyn AdapterSeam>> = adapters
+            .iter()
+            .map(|a| Arc::clone(a) as Arc<dyn AdapterSeam>)
+            .collect();
+        let (runtime, handle) = AgentRuntime::new_multi(
             Arc::clone(&self.engine),
-            as_seam,
+            seams,
             self.runtime_config.clone(),
         );
         self.reloader
@@ -723,15 +759,26 @@ impl Harness {
                 }
             });
         }
-        let ingress_shutdown = shutdown.clone();
-        let ingress_task = tokio::spawn(async move {
-            if let Err(err) = adapter.run_ingress(handle, ingress_shutdown.clone()).await {
-                tracing::error!(error = %err, "live adapter ingress loop exited with error");
-                ingress_shutdown.cancel();
-            }
-        });
+
+        let single_adapter = adapters.len() <= 1;
+        let mut ingress_tasks = Vec::with_capacity(adapters.len());
+        for adapter in adapters {
+            let h = handle.clone();
+            let ingress_shutdown = shutdown.clone();
+            let plat = adapter.platform().to_string();
+            ingress_tasks.push(tokio::spawn(async move {
+                if let Err(err) = adapter.run_ingress(h, ingress_shutdown.clone()).await {
+                    tracing::error!(platform = %plat, error = %err, "live adapter ingress loop exited with error");
+                    if single_adapter {
+                        ingress_shutdown.cancel();
+                    }
+                }
+            }));
+        }
         runtime.run(shutdown).await;
-        let _ = ingress_task.await;
+        for t in ingress_tasks {
+            let _ = t.await;
+        }
         Ok(())
     }
 

@@ -29,6 +29,7 @@ pub enum SecurityError {
 pub struct ScopeCap {
     scope: ActiveScope,
     effective_tier: TrustTier,
+    owner_canonical_allowed: bool,
     _seal: (),
 }
 
@@ -43,15 +44,34 @@ impl ScopeCap {
         self.effective_tier
     }
 
-    /// Returns the exact set of [`MemoryScope`]s readable from this active scope (`['self', active]`).
+    /// Returns true iff this capability represents a verified `Owner` inside a configured Owner
+    /// `private/*` DM (or embedded `private/webui/owner`), authorizing access to cross-platform
+    /// [`MemoryScope::OwnerCanonical`] distilled memory. Every `group/*` scope and every
+    /// non-Owner guest DM returns `false` forever.
+    pub fn can_access_owner_canonical(&self) -> bool {
+        self.owner_canonical_allowed
+    }
+
+    /// Returns the base [`MemoryScope`]s readable from this active scope (`['self', active]`).
     pub fn allowed_read_scopes(&self) -> [MemoryScope; 2] {
         [MemoryScope::SelfPublic, self.scope.as_memory_scope()]
+    }
+
+    /// Returns all readable [`MemoryScope`]s including [`MemoryScope::OwnerCanonical`] when this
+    /// capability is a verified Owner `private/*` DM.
+    pub fn allowed_read_scopes_with_owner(&self) -> Vec<MemoryScope> {
+        let mut out = vec![MemoryScope::SelfPublic, self.scope.as_memory_scope()];
+        if self.can_access_owner_canonical() {
+            out.push(MemoryScope::OwnerCanonical);
+        }
+        out
     }
 
     /// Mints an unforgeable [`ReadCap`] if `target` is readable under System 0 IFC.
     pub fn authorize_read(&self, target: &MemoryScope) -> Result<ReadCap, SecurityError> {
         let is_allowed = match target {
             MemoryScope::SelfPublic => true,
+            MemoryScope::OwnerCanonical => self.can_access_owner_canonical(),
             MemoryScope::Active(active) => active == &self.scope,
         };
         if is_allowed {
@@ -70,15 +90,17 @@ impl ScopeCap {
 
     /// Mints an unforgeable [`WriteCap`] if `target` is writable by `(scope, effective_tier)`.
     ///
-    /// Rules (RFC-0001 §3.2):
+    /// Rules (RFC-0001 §3.2 & RFC-0005 §6.1):
     /// - `MemoryScope::SelfPublic`: writable **only** from a `Private` scope by `TrustTier::Owner`
     ///   (because group scopes clamp `effective_tier` to `Trusted`, even `Owner` in a group cannot mint this).
+    /// - `MemoryScope::OwnerCanonical`: readable & writable **only** from a `Private` scope by `TrustTier::Owner`.
     /// - `MemoryScope::Active(s)`: writable only when `s == self.scope` and `effective_tier >= Member`.
     pub fn authorize_write(&self, target: &MemoryScope) -> Result<WriteCap, SecurityError> {
         let allowed = match target {
             MemoryScope::SelfPublic => {
                 self.scope.is_private() && self.effective_tier == TrustTier::Owner
             }
+            MemoryScope::OwnerCanonical => self.can_access_owner_canonical(),
             MemoryScope::Active(s) => s == &self.scope && self.effective_tier >= TrustTier::Member,
         };
         if allowed {
@@ -162,8 +184,29 @@ impl ScopeAuthority {
         &self.trusted
     }
 
+    /// Returns true iff `(platform, actor_id)` is an explicitly configured Owner (or the local
+    /// embedded WebUI `"webui"` / `"owner"` actor).
+    pub fn is_verified_owner_actor(&self, platform: &str, actor_id: &str) -> bool {
+        (platform == "webui" && actor_id == "owner")
+            || self
+                .owners
+                .get(platform)
+                .is_some_and(|list| list.iter().any(|id| id == actor_id))
+    }
+
+    /// Returns true iff `scope` is a verified Owner's `private/*` DM (or embedded `private/webui/owner`).
+    /// Every `group/*` scope and every non-Owner guest DM returns `false` forever.
+    pub fn is_verified_owner_private_scope(&self, scope: &ActiveScope) -> bool {
+        matches!(
+            scope,
+            ActiveScope::Private { platform, id } if self.is_verified_owner_actor(platform, id)
+        )
+    }
+
     /// Resolves `effective_tier = min(actor_tier, max_tier_of_scope)`.
     /// Even `Owner` speaking inside a public group is capped at `TrustTier::Trusted`.
+    /// Unverified `declared_tier == TrustTier::Owner` claims are clamped to `TrustTier::Trusted`
+    /// unless `(platform, actor_id)` is a verified Owner.
     pub fn resolve_effective_tier(
         &self,
         platform: &str,
@@ -171,16 +214,13 @@ impl ScopeAuthority {
         declared_tier: TrustTier,
         scope: &ActiveScope,
     ) -> TrustTier {
-        let base_tier = if self
-            .owners
-            .get(platform)
-            .is_some_and(|list| list.iter().any(|id| id == actor_id))
-        {
+        let base_tier = if self.is_verified_owner_actor(platform, actor_id) {
             TrustTier::Owner
         } else if self
             .trusted
             .get(platform)
             .is_some_and(|list| list.iter().any(|id| id == actor_id))
+            || declared_tier == TrustTier::Owner
         {
             TrustTier::Trusted
         } else {
@@ -203,15 +243,18 @@ impl ScopeAuthority {
     ) -> ScopeCap {
         let effective_tier =
             self.resolve_effective_tier(scope.platform(), actor_id, declared_tier, &scope);
+        let owner_canonical_allowed =
+            self.is_verified_owner_private_scope(&scope) && effective_tier == TrustTier::Owner;
         ScopeCap {
             scope,
             effective_tier,
+            owner_canonical_allowed,
             _seal: (),
         }
     }
 
     /// Mints a scope-bound maintenance capability (capped at the scope's own ceiling, never bypassing
-    /// group `SelfPublic` write blocks).
+    /// group `SelfPublic` write blocks or granting `OwnerCanonical` access).
     pub fn scope_maintenance_cap(&self, scope: ActiveScope) -> ScopeCap {
         let effective_tier = match &scope {
             ActiveScope::Group { .. } => TrustTier::Trusted,
@@ -220,6 +263,7 @@ impl ScopeAuthority {
         ScopeCap {
             scope,
             effective_tier,
+            owner_canonical_allowed: false,
             _seal: (),
         }
     }
@@ -284,5 +328,52 @@ mod tests {
                 .is_err()
         );
         assert!(guest_cap.authorize_write(&MemoryScope::SelfPublic).is_err());
+        assert!(guest_cap.authorize_read(&MemoryScope::OwnerCanonical).is_err());
+        assert!(guest_cap.authorize_write(&MemoryScope::OwnerCanonical).is_err());
+    }
+
+    #[test]
+    fn owner_canonical_is_strictly_restricted_to_private_owner() {
+        let auth = sample_authority();
+        let owner_dm = ActiveScope::private("telegram", "owner_1").unwrap();
+        let group_a = ActiveScope::group("telegram", "grp_a").unwrap();
+
+        let owner_dm_cap = auth.authorize(owner_dm, "owner_1", TrustTier::Member);
+        assert!(owner_dm_cap.can_access_owner_canonical());
+        assert!(owner_dm_cap.authorize_read(&MemoryScope::OwnerCanonical).is_ok());
+        assert!(owner_dm_cap.authorize_write(&MemoryScope::OwnerCanonical).is_ok());
+        assert!(
+            owner_dm_cap
+                .allowed_read_scopes_with_owner()
+                .contains(&MemoryScope::OwnerCanonical)
+        );
+
+        // Even the Owner speaking inside a group/* scope is physically blocked!
+        let owner_in_group = auth.authorize(group_a, "owner_1", TrustTier::Owner);
+        assert!(!owner_in_group.can_access_owner_canonical());
+        assert!(owner_in_group.authorize_read(&MemoryScope::OwnerCanonical).is_err());
+        assert!(owner_in_group.authorize_write(&MemoryScope::OwnerCanonical).is_err());
+
+        // Non-Owner guest DM is physically blocked even if adapter spoofs declared_tier=Owner
+        // OR even if an Owner actor_id somehow interacts in a non-Owner DM scope!
+        let guest_dm = ActiveScope::private("telegram", "guest_9").unwrap();
+        let spoofed_guest = auth.authorize(guest_dm.clone(), "guest_9", TrustTier::Owner);
+        assert_eq!(spoofed_guest.effective_tier(), TrustTier::Trusted);
+        assert!(!spoofed_guest.can_access_owner_canonical());
+        assert!(spoofed_guest.authorize_read(&MemoryScope::OwnerCanonical).is_err());
+        assert!(spoofed_guest.authorize_write(&MemoryScope::OwnerCanonical).is_err());
+
+        let owner_in_guest_dm = auth.authorize(guest_dm, "owner_1", TrustTier::Member);
+        assert!(!owner_in_guest_dm.can_access_owner_canonical());
+        assert!(owner_in_guest_dm.authorize_read(&MemoryScope::OwnerCanonical).is_err());
+        assert!(owner_in_guest_dm.authorize_write(&MemoryScope::OwnerCanonical).is_err());
+
+        // Embedded local WebChat `private/webui/owner` IS authorized.
+        let webui_owner = ActiveScope::private("webui", "owner").unwrap();
+        let webui_cap = auth.authorize(webui_owner, "owner", TrustTier::Member);
+        assert_eq!(webui_cap.effective_tier(), TrustTier::Owner);
+        assert!(webui_cap.can_access_owner_canonical());
+        assert!(webui_cap.authorize_read(&MemoryScope::OwnerCanonical).is_ok());
+        assert!(webui_cap.authorize_write(&MemoryScope::OwnerCanonical).is_ok());
     }
 }

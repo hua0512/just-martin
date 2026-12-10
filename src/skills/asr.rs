@@ -320,13 +320,13 @@ impl AsrSeam for ChatAudioAsr {
                 .language_hint
                 .as_deref()
                 .or(self.default_language.as_deref())
-                .map(|l| format!("主要语言提示：{l}。"))
+                .map(|l| format!(" Primary language hint: {l}."))
                 .unwrap_or_default();
             user_content.push(serde_json::json!({
                 "type": "text",
                 "text": format!(
-                    "请准确转写这段语音并提取极简语气标签（如 平静/开心/着急/开玩笑）。{lang_note}\
-                     只返回严格 JSON：{{\"transcript\": \"原话\", \"tone\": \"2-6字语气或null\"}}。"
+                    "Transcribe this voice message verbatim in its spoken language and extract a concise vocal tone label (e.g., calm/happy/urgent/joking).{lang_note} \
+                     Return strict JSON only: {{\"transcript\": \"verbatim text\", \"tone\": \"short tone label or null\"}}."
                 )
             }));
         } else if !is_dedicated_asr {
@@ -334,11 +334,11 @@ impl AsrSeam for ChatAudioAsr {
                 .language_hint
                 .as_deref()
                 .or(self.default_language.as_deref())
-                .map(|l| format!("（语言提示：{l}）"))
+                .map(|l| format!(" (language hint: {l})"))
                 .unwrap_or_default();
             user_content.push(serde_json::json!({
                 "type": "text",
-                "text": format!("请逐字准确转写这段语音{lang_note}，只输出转写内容，不要添加解释。")
+                "text": format!("Transcribe this voice message verbatim in its spoken language{lang_note}. Output only the transcript with no extra commentary.")
             }));
         }
 

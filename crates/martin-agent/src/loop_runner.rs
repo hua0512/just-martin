@@ -1019,7 +1019,9 @@ mod tests {
 
     #[tokio::test]
     async fn camel_mid_batch_pause_strips_base64_and_preserves_paired_tool_call_ids_on_resume() {
-        let auth = ScopeAuthority::default();
+        let mut owners = std::collections::HashMap::new();
+        owners.insert("telegram".to_string(), vec!["owner_1".to_string()]);
+        let auth = ScopeAuthority::new(owners, std::collections::HashMap::new());
         let scope = ActiveScope::private("telegram", "owner_1").unwrap();
         let envelope = SinkEnvelope::extract_from_clean_prompt(
             "Summarize this and email alice@example.com",

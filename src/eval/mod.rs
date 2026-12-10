@@ -3,6 +3,7 @@ pub mod cognitive_bridge;
 pub mod gate;
 pub mod jargon_and_media;
 pub mod mcp;
+pub mod privacy_ci;
 pub mod reminder;
 pub mod retrieval;
 pub mod sandbox_skills_subagent;

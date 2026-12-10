@@ -61,8 +61,14 @@ pub struct SkillDocument {
 }
 
 impl SkillDocument {
-    /// Checks whether this skill is authorized to run in `scope` for `effective_tier`.
-    pub fn allows(&self, scope: &ActiveScope, effective_tier: TrustTier) -> bool {
+    /// Checks whether this skill is authorized to run in `scope` for `effective_tier` with an
+    /// explicit System 0 verification flag for `"owner/canonical"` access.
+    pub fn allows_in_scope(
+        &self,
+        scope: &ActiveScope,
+        effective_tier: TrustTier,
+        owner_canonical_allowed: bool,
+    ) -> bool {
         if effective_tier < self.min_tier {
             return false;
         }
@@ -70,9 +76,14 @@ impl SkillDocument {
             return true;
         }
         let scope_key = scope.to_key();
+        let owner_private =
+            owner_canonical_allowed && scope.is_private() && effective_tier == TrustTier::Owner;
         for pat in &self.allowed_scopes {
             let p = pat.trim();
             if p == "*" || p == "all" || p == scope_key {
+                return true;
+            }
+            if p == "owner/canonical" && owner_private {
                 return true;
             }
             if let Some(prefix) = p.strip_suffix('*')
@@ -82,6 +93,26 @@ impl SkillDocument {
             }
         }
         false
+    }
+
+    /// Checks whether this skill is authorized to run in `scope` for `effective_tier`.
+    /// Fails closed on `"owner/canonical"` unless `scope` is the embedded `private/webui/owner`
+    /// scope (call [`Self::allows_in_scope`] or [`Self::allows_with_cap`] for configured Owner DMs).
+    pub fn allows(&self, scope: &ActiveScope, effective_tier: TrustTier) -> bool {
+        let webui_owner = matches!(
+            scope,
+            ActiveScope::Private { platform, id } if platform == "webui" && id == "owner"
+        );
+        self.allows_in_scope(scope, effective_tier, webui_owner)
+    }
+
+    /// Checks whether this skill is authorized under an unforgeable [`martin_kernel::ScopeCap`].
+    pub fn allows_with_cap(&self, cap: &martin_kernel::ScopeCap) -> bool {
+        self.allows_in_scope(
+            cap.scope(),
+            cap.effective_tier(),
+            cap.can_access_owner_canonical(),
+        )
     }
 
     /// Renders canonical `SKILL.md` YAML frontmatter + Markdown body.
@@ -449,8 +480,12 @@ impl SkillRegistry {
     ) -> Vec<SkillSummary> {
         let goal_lower = goal.to_ascii_lowercase();
         let mut scored: Vec<SkillSummary> = Vec::new();
+        let owner_canon_ok = effective_tier == TrustTier::Owner
+            && memory.is_some_and(|m| m.is_verified_owner_private_scope(scope));
         for doc in self.load_all(memory) {
-            if doc.status != SkillStatus::Active || !doc.allows(scope, effective_tier) {
+            if doc.status != SkillStatus::Active
+                || !doc.allows_in_scope(scope, effective_tier, owner_canon_ok)
+            {
                 continue;
             }
             let mut score = 0usize;
@@ -531,7 +566,9 @@ impl SkillRegistry {
         let Some(doc) = self.load_all(memory).into_iter().find(|d| d.slug == clean) else {
             return Err(format!("skill `{clean}` not found"));
         };
-        if !doc.allows(scope, effective_tier) {
+        let owner_canon_ok = effective_tier == TrustTier::Owner
+            && memory.is_some_and(|m| m.is_verified_owner_private_scope(scope));
+        if !doc.allows_in_scope(scope, effective_tier, owner_canon_ok) {
             return Err(format!(
                 "skill `{clean}` is not authorized for scope `{}` / tier `{}`",
                 scope.to_key(),
@@ -897,6 +934,14 @@ impl SkillDistiller {
             } else {
                 TrustTier::Member
             };
+            // Verified Owner private/* skills share cleanly across all Owner private platforms via
+            // `owner/canonical` while keeping `skill_metrics.scope_key` 1:1 with `traj.scope` so
+            // `tombstone_recall` in the originating DM atomically purges the skill!
+            let allowed_scopes = if self.memory.is_verified_owner_private_scope(&scope) {
+                vec![traj.scope.clone(), "owner/canonical".to_string()]
+            } else {
+                vec![traj.scope.clone()]
+            };
             let doc = SkillDocument {
                 slug: slug.clone(),
                 name: payload.name.trim().chars().take(80).collect(),
@@ -908,7 +953,7 @@ impl SkillDistiller {
                     .filter(|t| !t.is_empty())
                     .take(8)
                     .collect(),
-                allowed_scopes: vec![traj.scope.clone()],
+                allowed_scopes,
                 min_tier,
                 status: SkillStatus::Candidate,
                 origin: SkillOrigin::Distilled,

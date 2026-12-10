@@ -52,18 +52,22 @@ impl AdapterRegistry {
             .cloned()
     }
 
-    /// Looks up by `platform`, falling back to any single registered adapter (preserving
-    /// single-adapter ergonomics in tests/evals where scopes use synthetic platforms).
-    /// Never falls back to a non-`webui` chat adapter for `"webui"` scopes (WebChat persists
-    /// directly to SQLite `events` and must never route `"owner"` to Telegram/Discord/QQ).
+    /// Looks up by `platform`, falling back ONLY to a synthetic in-memory test adapter
+    /// (`local-sim` or `mock*`) when exactly one adapter is registered.
+    /// Live production adapters (`telegram`, `discord`, `qq`, `onebot`) NEVER receive traffic
+    /// addressed to a different platform, and `"webui"` NEVER falls back to any chat adapter.
     pub fn get_or_default(&self, platform: &str) -> Option<Arc<dyn AdapterSeam>> {
         let map = self.inner.read().unwrap_or_else(|e| e.into_inner());
         let key = platform.to_ascii_lowercase();
         if let Some(found) = map.get(&key) {
             return Some(Arc::clone(found));
         }
-        if key != "webui" && map.len() == 1 {
-            return map.values().next().cloned();
+        if key != "webui"
+            && map.len() == 1
+            && let Some((only_plat, adapter)) = map.iter().next()
+            && (only_plat == "local-sim" || only_plat.starts_with("mock"))
+        {
+            return Some(Arc::clone(adapter));
         }
         None
     }

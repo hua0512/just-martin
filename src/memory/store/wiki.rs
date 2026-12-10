@@ -251,6 +251,43 @@ impl ScopedMemoryStore {
             .map(|old| old.lines().map(str::trim).collect())
             .unwrap_or_default();
 
+        if matches!(target_scope, MemoryScope::OwnerCanonical) {
+            let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+            for line in final_content.lines() {
+                if existing_lines.contains(line.trim()) {
+                    continue;
+                }
+                if crate::persona::is_persona_override_directive(line) {
+                    return Err(MemoryError::PolicyViolation(
+                        "blocked persona-override directive from entering owner/canonical memory"
+                            .to_string(),
+                    ));
+                }
+                // Verify EVERY `ev:<seq>` cited in newly added OwnerCanonical lines exists as a
+                // non-recalled `'message'` event belonging to a verified Owner `private/*` scope
+                // (blocks in-flight recall resurrection and non-Owner scope smuggling).
+                for seq in extract_ev_refs(line) {
+                    let ev_scope_str: Option<String> = conn
+                        .query_row(
+                            "SELECT scope FROM events
+                             WHERE seq = ?1 AND event_type = 'message' AND recalled_at IS NULL",
+                            params![seq],
+                            |r| r.get(0),
+                        )
+                        .optional()?;
+                    let valid = ev_scope_str
+                        .as_deref()
+                        .and_then(|s| ActiveScope::try_from(s.to_string()).ok())
+                        .is_some_and(|sc| self.firewall.is_verified_owner_private_scope(&sc));
+                    if !valid {
+                        return Err(MemoryError::InvalidEvidenceRef(
+                            seq,
+                            target_scope.to_key(),
+                        ));
+                    }
+                }
+            }
+        }
         if let MemoryScope::Active(active) = target_scope {
             let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
             // 1. Verify EVERY cited ev:<seq> exists in this scope as a non-recalled `'message'`
@@ -352,10 +389,14 @@ impl ScopedMemoryStore {
         extra_mentioned_actor_ids: &[String],
         mounted_knowledge_packs: &[String],
     ) -> Result<InjectedMemoryContext, MemoryError> {
+        let is_owner_dm = self.firewall.is_verified_owner_private_scope(active_scope);
         let mut custom_knowledge_always = String::new();
         if as_of_seq.is_none() {
             let _ = self.sync_disk_wiki(&MemoryScope::SelfPublic);
             let _ = self.sync_disk_wiki(&active_scope.as_memory_scope());
+            if is_owner_dm {
+                let _ = self.sync_disk_wiki(&MemoryScope::OwnerCanonical);
+            }
             if let Ok(always) = self.sync_knowledge_for_scope(active_scope, mounted_knowledge_packs)
             {
                 custom_knowledge_always = always;
@@ -369,6 +410,29 @@ impl ScopedMemoryStore {
             WikiFilename::Index,
             as_of_seq,
         )?;
+        let owner_canonical_summary = if is_owner_dm {
+            let mut parts = Vec::new();
+            let canon_idx = self.read_wiki_text(
+                &MemoryScope::OwnerCanonical,
+                WikiFilename::Index,
+                as_of_seq,
+            )?;
+            if !canon_idx.trim().is_empty() {
+                parts.push(canon_idx.trim().to_string());
+            }
+            let canon_tl = self.read_wiki_text(
+                &MemoryScope::OwnerCanonical,
+                WikiFilename::Timeline,
+                as_of_seq,
+            )?;
+            if !canon_tl.trim().is_empty() {
+                let clipped: String = canon_tl.trim().chars().take(1_200).collect();
+                parts.push(clipped);
+            }
+            parts.join("\n\n")
+        } else {
+            String::new()
+        };
 
         let mut ordered_actor_ids: Vec<String> = Vec::new();
         let mut mentioned_set: HashSet<String> = HashSet::new();
@@ -397,7 +461,7 @@ impl ScopedMemoryStore {
             HashMap::new()
         };
 
-        let (active_speaker_cards, intraday_highlights) = self.with_read_conn(|conn| {
+        let (active_speaker_cards, intraday_highlights, group_expression_cues) = self.with_read_conn(|conn| {
         let mut active_speaker_cards = Vec::new();
         if active_scope.is_group() && !ordered_actor_ids.is_empty() {
             let alias_map = if as_of_seq.is_none() {
@@ -421,7 +485,7 @@ impl ScopedMemoryStore {
                         active_speaker_cards.push(card.clone());
                     } else {
                         active_speaker_cards.push(format!(
-                            "{}\n- 曾用名/别名: {}",
+                            "{}\n- Aliases: {}",
                             card.trim_end(),
                             aliases.join(" / ")
                         ));
@@ -431,7 +495,7 @@ impl ScopedMemoryStore {
                         || (mentioned_set.contains(actor_id) && !aliases.is_empty()))
                 {
                     active_speaker_cards.push(format!(
-                        "## @{actor_id}\n- 曾用名/别名: {}",
+                        "## @{actor_id}\n- Aliases: {}",
                         aliases.join(" / ")
                     ));
                 }
@@ -516,15 +580,30 @@ impl ScopedMemoryStore {
             .flatten()
             .collect();
 
-        Ok((active_speaker_cards, intraday_highlights))
+        let group_expression_cues = if active_scope.is_group() && as_of_seq.is_none() {
+            crate::memory::expressions::load_active_group_expressions_in_conn(
+                conn,
+                &active_scope.to_key(),
+                crate::memory::expressions::EXPR_MAX_ZONE4_LINES,
+            )?
+            .into_iter()
+            .map(|r| format!("{} -> {}", r.situation.trim(), r.style_cue.trim()))
+            .collect()
+        } else {
+            Vec::new()
+        };
+
+        Ok((active_speaker_cards, intraday_highlights, group_expression_cues))
         })?;
 
         Ok(InjectedMemoryContext {
             self_index,
             scope_index,
+            owner_canonical_summary,
             custom_knowledge_always,
             active_speaker_cards,
             intraday_highlights,
+            group_expression_cues,
         })
     }
 
@@ -648,6 +727,7 @@ impl ScopedMemoryStore {
     pub(super) fn scope_dir(&self, scope: &MemoryScope) -> PathBuf {
         match scope {
             MemoryScope::SelfPublic => self.wiki_root.join("self"),
+            MemoryScope::OwnerCanonical => self.wiki_root.join("owner").join("canonical"),
             MemoryScope::Active(ActiveScope::Group { platform, id }) => {
                 self.wiki_root.join("groups").join(platform).join(id)
             }

@@ -350,11 +350,20 @@ impl DecisionSeam for System0RulesProvider {
             .collect::<Vec<_>>()
             .join(" ");
 
-        let is_explicit_remember = joined_text.contains("记住")
+        let joined_lower = joined_text.to_ascii_lowercase();
+        let is_explicit_remember = joined_lower.contains("remember")
+            || joined_lower.contains("don't forget")
+            || joined_lower.contains("remind me")
+            || joined_lower.contains("allergic")
+            || joined_text.contains("记住")
             || joined_text.contains("别忘了")
             || joined_text.contains("提醒我")
             || joined_text.contains("过敏");
-        let is_grief = joined_text.contains("走了")
+        let is_grief = joined_lower.contains("passed away")
+            || joined_lower.contains("funeral")
+            || joined_lower.contains("laid off")
+            || joined_lower.contains("broke up")
+            || joined_text.contains("走了")
             || joined_text.contains("去世")
             || joined_text.contains("裁员")
             || joined_text.contains("分手");
@@ -377,6 +386,18 @@ impl DecisionSeam for System0RulesProvider {
                         }
                     } else if name == "tempo_delta" || name == "stance_delta" {
                         if is_grief { "somber" } else { "neutral" }
+                    } else if name == "delivery_recheck" {
+                        let room_somber = input
+                            .context
+                            .trusted_meta
+                            .get("room_tempo")
+                            .and_then(|v| v.as_str())
+                            == Some("somber");
+                        if room_somber || is_grief {
+                            "CANCEL_STALE"
+                        } else {
+                            "SEND_AS_IS"
+                        }
                     } else if name == "temporal_scope" {
                         detect_temporal_scope(&joined_text)
                     } else {
@@ -409,7 +430,11 @@ impl DecisionSeam for System0RulesProvider {
                             }
                         }
                         "is_urgent_or_task"
-                            if joined_text.contains("帮我查")
+                            if joined_lower.contains("look up")
+                                || joined_lower.contains("stack trace")
+                                || joined_lower.contains("debug")
+                                || joined_lower.contains("write code")
+                                || joined_text.contains("帮我查")
                                 || joined_text.contains("报错")
                                 || joined_text.contains("写段代码") =>
                         {

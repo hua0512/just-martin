@@ -2143,6 +2143,132 @@ impl ModelQuirksConfig {
     }
 }
 
+/// Declarative per-platform toggle inside `config/adapters.json` for `just-martin serve --all`
+/// (RFC-0005 §6.1). Secrets ALWAYS remain environment-backed (never plaintext in JSON).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TelegramAdapterConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub token_env: Option<String>,
+    #[serde(default)]
+    pub api_base: Option<String>,
+    #[serde(default)]
+    pub bot_username: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OneBotAdapterConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub ws_url_env: Option<String>,
+    #[serde(default)]
+    pub http_url_env: Option<String>,
+    #[serde(default)]
+    pub access_token_env: Option<String>,
+    #[serde(default)]
+    pub self_id_env: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiscordAdapterConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub token_env: Option<String>,
+    #[serde(default)]
+    pub api_base: Option<String>,
+    #[serde(default)]
+    pub gateway_url: Option<String>,
+    #[serde(default)]
+    pub bot_id_env: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WebChatAdapterConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub bind: Option<String>,
+}
+
+/// Single-process multi-adapter gateway configuration (`config/adapters.json`, RFC-0005 §6.1).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AdaptersConfig {
+    #[serde(default)]
+    pub dm_streaming_edit: bool,
+    #[serde(default)]
+    pub telegram: TelegramAdapterConfig,
+    #[serde(default)]
+    pub onebot: OneBotAdapterConfig,
+    #[serde(default)]
+    pub discord: DiscordAdapterConfig,
+    #[serde(default)]
+    pub webchat: WebChatAdapterConfig,
+}
+
+impl AdaptersConfig {
+    pub fn load_from_file(path: impl AsRef<Path>) -> Result<Self, String> {
+        let raw = fs::read_to_string(path.as_ref())
+            .map_err(|e| format!("failed to read adapters config {}: {e}", path.as_ref().display()))?;
+        serde_json::from_str::<Self>(&raw)
+            .map_err(|e| format!("invalid adapters config JSON {}: {e}", path.as_ref().display()))
+    }
+
+    /// Loads `explicit_path` -> `JUST_MARTIN_ADAPTERS_CONFIG` -> `config/adapters.json`, or falls
+    /// back to auto-detecting configured platforms directly from standard environment variables!
+    pub fn load_or_detect_from_env(explicit_path: Option<&str>) -> Result<Self, String> {
+        if let Some(p) = explicit_path.map(str::trim).filter(|s| !s.is_empty()) {
+            return Self::load_from_file(p);
+        }
+        if let Ok(p) = env::var("JUST_MARTIN_ADAPTERS_CONFIG")
+            && !p.trim().is_empty()
+        {
+            return Self::load_from_file(p.trim());
+        }
+        if Path::new("config/adapters.json").exists() {
+            return Self::load_from_file("config/adapters.json");
+        }
+        Ok(Self::detect_from_env(|k| env::var(k).ok()))
+    }
+
+    /// Pure env-reader auto-detection for `serve --all` when no `config/adapters.json` exists.
+    pub fn detect_from_env<F>(get_env: F) -> Self
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let non_empty = |k: &str| get_env(k).map(|v| v.trim().to_string()).filter(|s| !s.is_empty());
+        let dm_streaming_edit = non_empty("JUST_MARTIN_DM_STREAMING_EDIT")
+            .is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"));
+        Self {
+            dm_streaming_edit,
+            telegram: TelegramAdapterConfig {
+                enabled: non_empty("TELEGRAM_BOT_TOKEN").is_some(),
+                ..Default::default()
+            },
+            onebot: OneBotAdapterConfig {
+                enabled: non_empty("ONEBOT_WS_URL").is_some() || non_empty("ONEBOT_HTTP_URL").is_some(),
+                ..Default::default()
+            },
+            discord: DiscordAdapterConfig {
+                enabled: non_empty("DISCORD_BOT_TOKEN").is_some(),
+                ..Default::default()
+            },
+            webchat: WebChatAdapterConfig {
+                enabled: non_empty("JUST_MARTIN_WEBUI_ENABLED")
+                    .is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on")),
+                bind: non_empty("JUST_MARTIN_WEBUI_BIND"),
+            },
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

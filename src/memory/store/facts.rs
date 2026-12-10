@@ -1056,11 +1056,141 @@ fn relink_single_cardinality_chain_in_tx(
     Ok(())
 }
 
+/// Mirrors a self-verified Owner fact from a verified Owner `private/*` DM into
+/// `scope = 'owner/canonical'`, keying evidence by `<origin_scope>::<event_id>` so recalling
+/// the source message atomically rolls back both the platform scope and `owner/canonical`.
+#[allow(clippy::too_many_arguments)]
+fn mirror_owner_fact_into_canonical_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    origin_scope_key: &str,
+    canon_subject: &str,
+    predicate: &str,
+    canon_obj_entity: Option<&str>,
+    obj_value: &str,
+    cardinality: FactCardinality,
+    valid_from_ms: i64,
+    valid_to_ms: Option<i64>,
+    confidence: f64,
+    verified: &[VerifiedEvidenceEvent],
+    now_ts: i64,
+) -> Result<(), rusqlite::Error> {
+    const CANON_SCOPE: &str = "owner/canonical";
+    let card_str = cardinality.as_str();
+    let existing: Option<(String, String, i64, i64, Option<i64>)> = tx
+        .query_row(
+            "SELECT fact_id, status, is_pinned, valid_from_ms, valid_to_ms
+             FROM memory_facts
+             WHERE scope = ?1
+               AND subject_entity = ?2
+               AND predicate = ?3
+               AND LOWER(TRIM(object_value)) = LOWER(TRIM(?4))
+               AND status != 'REVOKED'
+             ORDER BY updated_at DESC LIMIT 1",
+            params![CANON_SCOPE, canon_subject, predicate, obj_value],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .optional()?;
+
+    let fact_id = if let Some((fid, prev_status, is_pinned_i, existing_vf, existing_vto)) = existing
+    {
+        for ev in verified {
+            let comp_eid = format!("{origin_scope_key}::{}", ev.event_id);
+            tx.execute(
+                "INSERT OR IGNORE INTO memory_fact_evidence
+                   (scope, fact_id, event_id, actor_id, actor_tier, is_forwarded, event_seq, seen_at)
+                 VALUES (?1, ?2, ?3, 'owner', 'OWNER', 0, ?4, ?5)",
+                params![CANON_SCOPE, fid, comp_eid, ev.seq, ev.ts],
+            )?;
+        }
+        if prev_status == "CONTESTED" || is_pinned_i == 0 {
+            let eff_vto = existing_vto.or(valid_to_ms);
+            let _ = promote_quorum_verified_fact_in_tx(
+                tx,
+                CANON_SCOPE,
+                &fid,
+                canon_subject,
+                predicate,
+                cardinality,
+                existing_vf.max(valid_from_ms),
+                eff_vto,
+                "OWNER",
+                confidence,
+                now_ts,
+            )?;
+        }
+        fid
+    } else {
+        let fid = generate_unique_fact_id(tx)?;
+        tx.execute(
+            "INSERT INTO memory_facts
+               (fact_id, scope, subject_entity, predicate, object_entity, object_value,
+                cardinality, status, valid_from_ms, valid_to_ms, ingested_at_ms,
+                superseded_by, confidence, origin_tier, is_pinned, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'CONTESTED', ?8, ?9, ?10, NULL, ?11, 'OWNER', 0, ?12)",
+            params![
+                fid,
+                CANON_SCOPE,
+                canon_subject,
+                predicate,
+                canon_obj_entity,
+                obj_value,
+                card_str,
+                valid_from_ms,
+                valid_to_ms,
+                now_ts,
+                confidence,
+                now_ts,
+            ],
+        )?;
+        for ev in verified {
+            let comp_eid = format!("{origin_scope_key}::{}", ev.event_id);
+            tx.execute(
+                "INSERT OR IGNORE INTO memory_fact_evidence
+                   (scope, fact_id, event_id, actor_id, actor_tier, is_forwarded, event_seq, seen_at)
+                 VALUES (?1, ?2, ?3, 'owner', 'OWNER', 0, ?4, ?5)",
+                params![CANON_SCOPE, fid, comp_eid, ev.seq, ev.ts],
+            )?;
+        }
+        let _ = promote_quorum_verified_fact_in_tx(
+            tx,
+            CANON_SCOPE,
+            &fid,
+            canon_subject,
+            predicate,
+            cardinality,
+            valid_from_ms,
+            valid_to_ms,
+            "OWNER",
+            confidence,
+            now_ts,
+        )?;
+        fid
+    };
+    let _ = fact_id;
+    Ok(())
+}
+
 /// Atomically rolls back `memory_fact_evidence` and `entity_alias_evidence`, redacts recalled
 /// `REVOKED` fact values, recomputes A-MemGuard quorum (including `SUPERSEDED` links), purges
 /// Stage B `memory_embeddings` for revoked facts, and transitively relinks/restores `single`-cardinality
 /// supersede chains inside the caller's `tombstone_recall` / `apply_message_edit` SQLite transaction.
+/// For `private/*` scopes, ALSO cascades atomically into `owner/canonical` so cross-platform mirrored
+/// Owner facts never survive a source-message recall!
 pub(super) fn rollback_facts_for_recalled_event_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    scope_key: &str,
+    target_event_id: &str,
+    now_ts: i64,
+) -> Result<usize, rusqlite::Error> {
+    let mut total = rollback_facts_for_scope_in_tx(tx, scope_key, target_event_id, now_ts)?;
+    if scope_key.starts_with("private/") {
+        let composite_eid = format!("{scope_key}::{target_event_id}");
+        total += rollback_facts_for_scope_in_tx(tx, "owner/canonical", &composite_eid, now_ts)?;
+    }
+    Ok(total)
+}
+
+fn rollback_facts_for_scope_in_tx(
     tx: &rusqlite::Transaction<'_>,
     scope_key: &str,
     target_event_id: &str,
@@ -1714,6 +1844,50 @@ impl ScopedMemoryStore {
                                 now_ts,
                             )?;
                         }
+                        if self.firewall.is_verified_owner_private_scope(scope)
+                            && verified
+                                .iter()
+                                .any(|ev| !ev.is_forwarded && ev.actor_tier == TrustTier::Owner)
+                        {
+                            let origin_owner_tag = format!("@{}", scope.id());
+                            let canon_subject = if subject_entity == origin_owner_tag {
+                                "@owner".to_string()
+                            } else {
+                                subject_entity.clone()
+                            };
+                            if let Some(canon_fid) = tx
+                                .query_row(
+                                    "SELECT fact_id FROM memory_facts
+                                     WHERE scope = 'owner/canonical'
+                                       AND subject_entity = ?1
+                                       AND predicate = ?2
+                                       AND LOWER(TRIM(object_value)) = LOWER(TRIM(?3))
+                                       AND status = 'ACTIVE'
+                                       AND is_pinned = 0
+                                     ORDER BY updated_at DESC LIMIT 1",
+                                    params![canon_subject, predicate, obj_value],
+                                    |r| r.get::<_, String>(0),
+                                )
+                                .optional()?
+                            {
+                                tx.execute(
+                                    "UPDATE memory_facts
+                                     SET status = 'CONTESTED', valid_to_ms = NULL, updated_at = ?1
+                                     WHERE scope = 'owner/canonical' AND fact_id = ?2",
+                                    params![now_ts, canon_fid],
+                                )?;
+                                if op.cardinality == FactCardinality::Single {
+                                    relink_single_cardinality_chain_in_tx(
+                                        &tx,
+                                        "owner/canonical",
+                                        &canon_fid,
+                                        &canon_subject,
+                                        &predicate,
+                                        now_ts,
+                                    )?;
+                                }
+                            }
+                        }
                         summary.contested += 1;
                         mutated = true;
                     }
@@ -1768,6 +1942,38 @@ impl ScopedMemoryStore {
                              updated_at = ?3
                          WHERE scope = ?4 AND fact_id = ?5",
                         params![confidence, origin_tier_str, now_ts, scope_key, fact_id],
+                    )?;
+                }
+                if self.firewall.is_verified_owner_private_scope(scope)
+                    && quorum.highest_tier == TrustTier::Owner
+                    && quorum.meets_quorum(is_pinned)
+                {
+                    let origin_owner_tag = format!("@{}", scope.id());
+                    let canon_subject = if subject_entity == origin_owner_tag {
+                        "@owner".to_string()
+                    } else {
+                        subject_entity.clone()
+                    };
+                    let canon_obj_entity = object_entity.as_ref().map(|oe| {
+                        if oe == &origin_owner_tag {
+                            "@owner".to_string()
+                        } else {
+                            oe.clone()
+                        }
+                    });
+                    mirror_owner_fact_into_canonical_in_tx(
+                        &tx,
+                        &scope_key,
+                        &canon_subject,
+                        &predicate,
+                        canon_obj_entity.as_deref(),
+                        &obj_value,
+                        op.cardinality,
+                        existing_vf,
+                        existing_vto.or(valid_to_ms),
+                        confidence,
+                        &verified,
+                        now_ts,
                     )?;
                 }
                 summary.corroborated += 1;
@@ -1850,6 +2056,43 @@ impl ScopedMemoryStore {
                     FactStatus::Contested | FactStatus::Revoked => {
                         summary.contested += 1;
                     }
+                }
+                // Cross-platform Owner Canonical mirroring (RFC-0005 §6.1):
+                // When a verified Owner `private/*` DM asserts/updates a self-verified Owner fact,
+                // mirror it into `scope = 'owner/canonical'` (normalizing `@<platform_owner_id>` -> `@owner`
+                // and keying evidence as `<origin_scope>::<event_id>`) so ALL Owner private/* platforms
+                // share distilled facts AND recalling the source event atomically rolls back both!
+                if self.firewall.is_verified_owner_private_scope(scope)
+                    && matches!(promo.final_status, FactStatus::Active | FactStatus::Superseded)
+                    && quorum.highest_tier == TrustTier::Owner
+                {
+                    let origin_owner_tag = format!("@{}", scope.id());
+                    let canon_subject = if subject_entity == origin_owner_tag {
+                        "@owner".to_string()
+                    } else {
+                        subject_entity.clone()
+                    };
+                    let canon_obj_entity = object_entity.as_ref().map(|oe| {
+                        if oe == &origin_owner_tag {
+                            "@owner".to_string()
+                        } else {
+                            oe.clone()
+                        }
+                    });
+                    mirror_owner_fact_into_canonical_in_tx(
+                        &tx,
+                        &scope_key,
+                        &canon_subject,
+                        &predicate,
+                        canon_obj_entity.as_deref(),
+                        &obj_value,
+                        op.cardinality,
+                        valid_from_ms,
+                        clamped_vto,
+                        confidence,
+                        &verified,
+                        now_ts,
+                    )?;
                 }
             } else {
                 summary.contested += 1;
@@ -2176,8 +2419,10 @@ impl ScopedMemoryStore {
             .into_iter()
             .map(|s| s.to_key())
             .collect();
+        let is_owner_canonical_allowed = allowed_scopes.iter().any(|s| s == "owner/canonical");
         let s0 = allowed_scopes.first().cloned().unwrap_or_default();
         let s1 = allowed_scopes.get(1).cloned().unwrap_or_else(|| s0.clone());
+        let s2 = allowed_scopes.get(2).cloned().unwrap_or_else(|| s1.clone());
 
         let segmented = self.segment_text(query_text);
         let query_terms = extract_fact_query_terms(query_text, &segmented);
@@ -2245,10 +2490,10 @@ impl ScopedMemoryStore {
 
                 let mut ent_stmt = conn.prepare(
                     "SELECT alias_norm, canonical_entity FROM entity_aliases
-                     WHERE scope IN (?1, ?2)
+                     WHERE scope IN (?1, ?2, ?3)
                      ORDER BY LENGTH(alias_norm) DESC, alias_norm ASC",
                 )?;
-                let e_rows = ent_stmt.query_map(params![s0, s1], |r| {
+                let e_rows = ent_stmt.query_map(params![s0, s1, s2], |r| {
                     Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
                 })?;
                 for row in e_rows {
@@ -2265,6 +2510,9 @@ impl ScopedMemoryStore {
                     push_seed(format!("@{clean}"), false);
                 }
             }
+            if is_owner_canonical_allowed {
+                push_seed("@owner".to_string(), false);
+            }
             for term in &query_terms {
                 if let Some(slug) = slugify_entity(term) {
                     push_seed(format!("entity:{slug}"), false);
@@ -2275,7 +2523,7 @@ impl ScopedMemoryStore {
             let mut graph_hits: Vec<(String, u8)> = Vec::new();
             if !seed_entities.is_empty() {
                 let placeholders = (0..seed_entities.len())
-                    .map(|i| format!("(?{})", i + 3))
+                    .map(|i| format!("(?{})", i + 4))
                     .collect::<Vec<_>>()
                     .join(", ");
                 let sql = format!(
@@ -2284,12 +2532,12 @@ impl ScopedMemoryStore {
                      hop1_facts AS (
                        SELECT f.fact_id, f.subject_entity, f.object_entity, f.status
                        FROM memory_facts f
-                       WHERE f.scope IN (?1, ?2) AND f.status != 'REVOKED'
+                       WHERE f.scope IN (?1, ?2, ?3) AND f.status != 'REVOKED'
                          AND f.subject_entity IN (SELECT entity FROM seeds)
                        UNION
                        SELECT f.fact_id, f.subject_entity, f.object_entity, f.status
                        FROM memory_facts f
-                       WHERE f.scope IN (?1, ?2) AND f.status != 'REVOKED'
+                       WHERE f.scope IN (?1, ?2, ?3) AND f.status != 'REVOKED'
                          AND f.object_entity IN (SELECT entity FROM seeds)
                      ),
                      hop1_neighbors(entity) AS (
@@ -2302,12 +2550,12 @@ impl ScopedMemoryStore {
                      hop2_facts AS (
                        SELECT f.fact_id
                        FROM memory_facts f
-                       WHERE f.scope IN (?1, ?2) AND f.status != 'REVOKED'
+                       WHERE f.scope IN (?1, ?2, ?3) AND f.status != 'REVOKED'
                          AND f.subject_entity IN (SELECT entity FROM hop1_neighbors)
                        UNION
                        SELECT f.fact_id
                        FROM memory_facts f
-                       WHERE f.scope IN (?1, ?2) AND f.status != 'REVOKED'
+                       WHERE f.scope IN (?1, ?2, ?3) AND f.status != 'REVOKED'
                          AND f.object_entity IN (SELECT entity FROM hop1_neighbors)
                      )
                      SELECT fact_id, 1 AS hop FROM hop1_facts
@@ -2317,9 +2565,10 @@ impl ScopedMemoryStore {
                      LIMIT 64"
                 );
                 let mut dyn_params: Vec<rusqlite::types::Value> =
-                    Vec::with_capacity(2 + seed_entities.len());
+                    Vec::with_capacity(3 + seed_entities.len());
                 dyn_params.push(rusqlite::types::Value::Text(s0.clone()));
                 dyn_params.push(rusqlite::types::Value::Text(s1.clone()));
+                dyn_params.push(rusqlite::types::Value::Text(s2.clone()));
                 for seed in &seed_entities {
                     dyn_params.push(rusqlite::types::Value::Text(seed.clone()));
                 }
@@ -2339,7 +2588,7 @@ impl ScopedMemoryStore {
                 let mut lex_stmt = conn.prepare(
                     "SELECT fact_id, subject_entity, predicate, COALESCE(object_entity, ''), object_value
                      FROM memory_facts
-                     WHERE scope IN (?1, ?2) AND status != 'REVOKED'
+                     WHERE scope IN (?1, ?2, ?3) AND status != 'REVOKED'
                      ORDER BY
                        CASE status
                          WHEN 'ACTIVE' THEN 0
@@ -2349,7 +2598,7 @@ impl ScopedMemoryStore {
                        updated_at DESC
                      LIMIT 256",
                 )?;
-                let rows = lex_stmt.query_map(params![s0, s1], |r| {
+                let rows = lex_stmt.query_map(params![s0, s1, s2], |r| {
                     Ok((
                         r.get::<_, String>(0)?,
                         r.get::<_, String>(1)?,
@@ -2390,12 +2639,12 @@ impl ScopedMemoryStore {
                      JOIN memory_facts f
                        ON f.scope = me.scope AND f.fact_id = me.source_key
                      WHERE me.source_kind = 'fact'
-                       AND me.scope IN (?1, ?2)
-                       AND me.model_fingerprint = ?3
+                       AND me.scope IN (?1, ?2, ?3)
+                       AND me.model_fingerprint = ?4
                        AND f.status != 'REVOKED'",
                 )?;
                 let rows =
-                    sem_stmt.query_map(params![s0, s1, dq.model_fingerprint.as_str()], |r| {
+                    sem_stmt.query_map(params![s0, s1, s2, dq.model_fingerprint.as_str()], |r| {
                         Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?))
                     })?;
                 for row in rows {
@@ -2594,6 +2843,99 @@ impl ScopedMemoryStore {
                     .total_cmp(&a.score)
                     .then_with(|| b.fact.valid_from_ms.cmp(&a.fact.valid_from_ms))
             });
+            // Authoritative `owner/canonical` precedence & deduplication for verified Owner `private/*` DMs:
+            // When Owner updated or contested a `single`-cardinality fact on another platform,
+            // `owner/canonical` carries the authoritative `ACTIVE`/`SUPERSEDED`/`CONTESTED` status
+            // and MUST override stale local platform `ACTIVE` duplicates (including on premise-check queries!).
+            if is_owner_canonical_allowed {
+                let owner_tag = format!("@{}", active_scope.id());
+                let mut canon_triple_status: HashMap<(String, String, String), String> =
+                    HashMap::new();
+                let mut canon_single_active: HashMap<(String, String), String> = HashMap::new();
+                if let Ok(mut st) = conn.prepare(
+                    "SELECT subject_entity, predicate, LOWER(TRIM(object_value)), cardinality, status
+                     FROM memory_facts
+                     WHERE scope = 'owner/canonical'
+                       AND status IN ('ACTIVE', 'SUPERSEDED', 'CONTESTED')",
+                ) && let Ok(rows) = st.query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                    ))
+                }) {
+                    for (subj, pred, val_l, card, status) in rows.flatten() {
+                        if card == "single" && status == "ACTIVE" {
+                            canon_single_active.insert((subj.clone(), pred.clone()), val_l.clone());
+                        }
+                        canon_triple_status
+                            .entry((subj, pred, val_l))
+                            .and_modify(|cur| {
+                                if status == "ACTIVE" || (cur != "ACTIVE" && status == "SUPERSEDED")
+                                {
+                                    *cur = status.clone();
+                                }
+                            })
+                            .or_insert(status);
+                    }
+                }
+
+                let norm_key = |f: &MemoryFactRow| -> (String, String, String) {
+                    let norm_subj = if f.subject_entity == owner_tag {
+                        "@owner".to_string()
+                    } else {
+                        f.subject_entity.clone()
+                    };
+                    (
+                        norm_subj,
+                        f.predicate.clone(),
+                        f.object_value.trim().to_ascii_lowercase(),
+                    )
+                };
+
+                // 1. Suppress stale local platform `ACTIVE` rows superseded or contested in `owner/canonical`.
+                scored.retain(|r| {
+                    if r.fact.scope == "owner/canonical" {
+                        return true;
+                    }
+                    let (norm_subj, pred, val_l) = norm_key(&r.fact);
+                    if r.fact.status == "ACTIVE" {
+                        if canon_triple_status
+                            .get(&(norm_subj.clone(), pred.clone(), val_l.clone()))
+                            .is_some_and(|st| st != "ACTIVE")
+                        {
+                            return false;
+                        }
+                        if r.fact.cardinality == "single"
+                            && canon_single_active
+                                .get(&(norm_subj, pred))
+                                .is_some_and(|active_val| active_val != &val_l)
+                        {
+                            return false;
+                        }
+                    }
+                    true
+                });
+
+                // 2. On `(norm_subj, predicate, lower_value)` collisions, ALWAYS keep `owner/canonical`
+                //    over the local platform duplicate so canonical `SUPERSEDED`/`superseded_by` metadata wins!
+                let mut canon_claimed: HashSet<(String, String, String)> = HashSet::new();
+                for r in &scored {
+                    if r.fact.scope == "owner/canonical" {
+                        canon_claimed.insert(norm_key(&r.fact));
+                    }
+                }
+                let mut seen_owner_facts: HashSet<(String, String, String)> = HashSet::new();
+                scored.retain(|r| {
+                    let key = norm_key(&r.fact);
+                    if r.fact.scope != "owner/canonical" && canon_claimed.contains(&key) {
+                        return false;
+                    }
+                    seen_owner_facts.insert(key)
+                });
+            }
             scored.truncate(opts.limit);
 
             // Abstention badge: scope to explicitly mentioned query entities when present (so a

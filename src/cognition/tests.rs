@@ -588,6 +588,7 @@ async fn openai_tool_loop_keeps_tools_with_tool_choice_none_and_null_content_on_
             controller: None,
             initial_taint: martin_kernel::TaintFlags::CLEAN,
             sink_envelope: martin_kernel::SinkEnvelope::empty(),
+            scope_cap: None,
             resume_state: None,
             max_steps: 2,
             max_tokens: 200,

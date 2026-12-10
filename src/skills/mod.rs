@@ -1512,22 +1512,36 @@ impl SandboxedToolExecutor {
                 let mem = Arc::clone(&self.memory);
                 let scope = ctx.active_scope.clone();
                 let req_id = ctx.requester_id.clone();
+                let include_owner_cross =
+                    ctx.effective_tier == TrustTier::Owner && scope.is_private();
+                let local_key = scope.to_key();
                 let rows = tokio::task::spawn_blocking(move || {
-                    mem.list_scheduled_reminders(&scope)
-                        .map_err(|e| e.to_string())
+                    if include_owner_cross {
+                        mem.list_owner_canonical_reminders(&scope)
+                            .map_err(|e| e.to_string())
+                    } else {
+                        mem.list_scheduled_reminders(&scope)
+                            .map(|v| v.into_iter().map(|r| (local_key.clone(), r)).collect())
+                            .map_err(|e| e.to_string())
+                    }
                 })
                 .await
                 .map_err(|e| format!("join error: {e}"))??;
                 if rows.is_empty() {
-                    return Ok("当前会话暂无生效中的定时提醒。".to_string());
+                    return Ok("No active scheduled reminders.".to_string());
                 }
                 let lines: Vec<String> = rows
                     .iter()
-                    .map(|r| {
+                    .map(|(rem_scope, r)| {
                         let owner_tag = if r.requester_id == req_id {
-                            "[本人创建]".to_string()
+                            "[self]".to_string()
                         } else {
-                            format!("[创建者:@{}]", r.requester_id)
+                            format!("[creator:@{}]", r.requester_id)
+                        };
+                        let scope_tag = if rem_scope != &ctx.active_scope.to_key() {
+                            format!(" [scope:{rem_scope}]")
+                        } else {
+                            String::new()
                         };
                         let sched = if r.schedule_kind == "cron" {
                             format!(
@@ -1537,13 +1551,14 @@ impl SandboxedToolExecutor {
                                 r.max_fires
                             )
                         } else {
-                            "一次性".to_string()
+                            "once".to_string()
                         };
                         let next_str = cron::format_local_datetime(r.run_at, &r.tz_spec);
                         format!(
-                            "- `{}` {} {} | 下次: {} | 内容: {}",
+                            "- `{}` {}{} {} | next: {} | content: {}",
                             r.short_id,
                             owner_tag,
+                            scope_tag,
                             sched,
                             next_str,
                             escape_xml_text(&r.goal)
@@ -3470,6 +3485,11 @@ impl TaskScopedToolExecutor {
             let srcs_c = ctx.source_event_ids.clone();
             let req_c = ctx.requester_id.clone();
             let tier_c = ctx.effective_tier;
+            let scope_cap_c = self.inner.firewall.authorize_scope(
+                scope_c.clone(),
+                &req_c,
+                tier_c,
+            );
             let depth_c = ctx.search_depth;
             let sub_attr = crate::telemetry::CallAttribution::new(
                 parent_attr
@@ -3533,6 +3553,7 @@ impl TaskScopedToolExecutor {
                         controller: None,
                         initial_taint: parent_taint,
                         sink_envelope: martin_kernel::SinkEnvelope::empty(),
+                        scope_cap: Some(scope_cap_c),
                         resume_state: None,
                         cancel: child_cancel,
                     }),

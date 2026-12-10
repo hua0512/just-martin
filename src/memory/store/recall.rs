@@ -43,6 +43,9 @@ impl ScopedMemoryStore {
         if as_of_seq.is_none() {
             let _ = self.sync_disk_wiki(&MemoryScope::SelfPublic);
             let _ = self.sync_disk_wiki(&active_scope.as_memory_scope());
+            if self.firewall.is_verified_owner_private_scope(active_scope) {
+                let _ = self.sync_disk_wiki(&MemoryScope::OwnerCanonical);
+            }
             let _ = self.sync_knowledge_for_scope(active_scope, &filter.mounted_knowledge_packs);
         }
 
@@ -68,6 +71,7 @@ impl ScopedMemoryStore {
         let max_seq = as_of_seq.unwrap_or(i64::MAX);
         let s0 = allowed.first().cloned().unwrap_or_default();
         let s1 = allowed.get(1).cloned().unwrap_or_else(|| s0.clone());
+        let s2 = allowed.get(2).cloned().unwrap_or_else(|| s1.clone());
         let ref_ts = query.reference_ts.unwrap_or_else(now_epoch_ms);
 
         let excluded_people: HashSet<&str> = filter
@@ -103,16 +107,16 @@ impl ScopedMemoryStore {
                     "SELECT s.filename, b.content
                      FROM wiki_snapshots s
                      JOIN wiki_blobs b ON b.sha256 = s.sha256
-                     WHERE s.scope IN (?1, ?2)
+                     WHERE s.scope IN (?1, ?2, ?3)
                        AND b.redacted_at IS NULL
                        AND s.at_seq = (
                            SELECT MAX(s2.at_seq)
                            FROM wiki_snapshots s2
-                           WHERE s2.scope = s.scope AND s2.filename = s.filename AND s2.at_seq <= ?3
+                           WHERE s2.scope = s.scope AND s2.filename = s.filename AND s2.at_seq <= ?4
                        )",
                 )?;
                 let snaps: Vec<(String, String)> = snap_stmt
-                    .query_map(params![s0, s1, seq_cap], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .query_map(params![s0, s1, s2, seq_cap], |r| Ok((r.get(0)?, r.get(1)?)))?
                     .collect::<Result<Vec<_>, _>>()?;
                 let mut scored: Vec<(f64, WikiChunkHit)> = Vec::new();
                 for (fname, content) in snaps {
@@ -180,11 +184,11 @@ impl ScopedMemoryStore {
                      FROM wiki_chunks_fts fts
                      JOIN wiki_chunks wc ON wc.chunk_id = fts.rowid
                      WHERE wiki_chunks_fts MATCH ?1
-                       AND wc.scope IN (?2, ?3)
+                       AND wc.scope IN (?2, ?3, ?4)
                      ORDER BY bm25(wiki_chunks_fts)
                      LIMIT 32",
                 )?;
-                let rows = wiki_stmt.query_map(params![fts_expr, s0, s1], |r| {
+                let rows = wiki_stmt.query_map(params![fts_expr, s0, s1, s2], |r| {
                     Ok((
                         r.get::<_, String>(0)?,
                         r.get::<_, String>(1)?,
@@ -269,11 +273,11 @@ impl ScopedMemoryStore {
                      JOIN wiki_chunks wc
                        ON wc.scope = me.scope AND wc.chunk_hash = me.source_key
                      WHERE me.source_kind = 'wiki'
-                       AND me.scope IN (?1, ?2)
-                       AND me.model_fingerprint = ?3",
+                       AND me.scope IN (?1, ?2, ?3)
+                       AND me.model_fingerprint = ?4",
                 )?;
                 let rows =
-                    sem_stmt.query_map(params![s0, s1, dq.model_fingerprint.as_str()], |r| {
+                    sem_stmt.query_map(params![s0, s1, s2, dq.model_fingerprint.as_str()], |r| {
                         Ok((
                             r.get::<_, String>(0)?,
                             r.get::<_, String>(1)?,

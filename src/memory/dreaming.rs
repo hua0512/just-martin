@@ -49,6 +49,9 @@ pub struct DreamOutcome {
     pub facts_superseded: usize,
     /// Uncorroborated or conflicting claims stored as `CONTESTED` during this Dreaming run.
     pub facts_contested: usize,
+    /// Quorum-guarded group expression cues accepted/promoted during Pass 2.
+    pub expressions_accepted: usize,
+    pub expressions_promoted: usize,
 }
 
 #[derive(Debug, Deserialize)]
@@ -77,6 +80,8 @@ struct DreamStructuredExtractPayload {
     jargon_patches: Vec<JargonPatchCandidate>,
     #[serde(default)]
     entity_aliases: Vec<EntityAliasInput>,
+    #[serde(default)]
+    expression_cues: Vec<crate::memory::expressions::ExpressionCueCandidate>,
 }
 
 /// Offline Dreaming Consolidation Daemon (Anthropic *The Components of Agent Memory*):
@@ -141,6 +146,8 @@ impl DreamingRunner {
         let mut facts_asserted = 0_usize;
         let mut facts_superseded = 0_usize;
         let mut facts_contested = 0_usize;
+        let mut expressions_accepted = 0_usize;
+        let mut expressions_promoted = 0_usize;
         let mut scope_errors = Vec::new();
         let mut global_from_seq = i64::MAX;
         let mut global_to_seq = 0_i64;
@@ -296,12 +303,12 @@ impl DreamingRunner {
                     String::new()
                 } else {
                     format!(
-                        "\n\n=== 近期活跃群友曾用名/别名 (按 uid 绑定) ===\n{}",
+                        "\n\n=== Recent Active Member Aliases (bound by uid) ===\n{}",
                         alias_summary_lines.join("\n")
                     )
                 };
                 let user_payload = format!(
-                    "=== 当前 INDEX.md ===\n{}\n\n=== 当前 {} ===\n{}\n\n=== 仅本日活跃群友旧卡片 (O(k)) ===\n{}{}\n\n=== 增量高显著度事件及前后邻域 [seq-3, seq+5] ===\n{}",
+                    "=== Current INDEX.md ===\n{}\n\n=== Current {} ===\n{}\n\n=== Active Member Cards Only (O(k)) ===\n{}{}\n\n=== Incremental High-Salience Events & [seq-3, seq+5] Neighborhood ===\n{}",
                     index_md,
                     secondary_file.as_str(),
                     sec_md,
@@ -566,6 +573,17 @@ impl DreamingRunner {
                                     false,
                                 )?;
                                 any_written = !written.is_empty();
+                                if any_written
+                                    && secondary_file == WikiFilename::Timeline
+                                    && let Some(ref sec_body) = filtered_sec
+                                {
+                                    mirror_owner_timeline_to_canonical(
+                                        &mem_w,
+                                        &scope_w,
+                                        &sec_md,
+                                        sec_body,
+                                    );
+                                }
                             }
                             Ok((any_written, forgotten))
                         })();
@@ -678,6 +696,14 @@ impl DreamingRunner {
                                         Ok(f) => {
                                             any_written = true;
                                             forgotten += f;
+                                            if secondary_file == WikiFilename::Timeline {
+                                                mirror_owner_timeline_to_canonical(
+                                                    &mem_w,
+                                                    &scope_w,
+                                                    &sec_md,
+                                                    sec_body,
+                                                );
+                                            }
                                         }
                                         Err(MemoryError::CasConflict { path, .. }) => {
                                             conflicts.push(path);
@@ -793,9 +819,9 @@ impl DreamingRunner {
                         // `entity_aliases`, bounded to `max_tokens = 1536`) whenever Pass 1 succeeded
                         // without CAS conflicts and did not already inline structured patches.
                         if !had_conflict {
-                            let (fact_ops, jargon_patches, entity_aliases) = if pass1_has_structured
+                            let (fact_ops, jargon_patches, entity_aliases, expression_cues) = if pass1_has_structured
                             {
-                                (inline_facts, inline_jargon, inline_aliases)
+                                (inline_facts, inline_jargon, inline_aliases, Vec::new())
                             } else if !cancel.is_cancelled()
                                 && !self.telemetry.as_ref().is_some_and(|t| {
                                     t.should_shed_purpose(&scope.to_key(), "dreaming_facts")
@@ -820,7 +846,7 @@ impl DreamingRunner {
                                     })
                                     .collect();
                                 let jargon_schema_hint = if scope.is_group() {
-                                    "\"jargon_patches\": [{\"term\": \"...\", \"meaning\": \"<=80 chars\", \"evidence_seqs\": [seq], \"confidence\": 0.8}], "
+                                    "\"jargon_patches\": [{\"term\": \"...\", \"meaning\": \"<=80 chars\", \"evidence_seqs\": [seq], \"confidence\": 0.8}], \"expression_cues\": [{\"situation\": \"<=48 chars context\", \"style_cue\": \"<=48 chars phrasing cue (no names/PII)\", \"evidence_seqs\": [seq]}], "
                                 } else {
                                     ""
                                 };
@@ -882,6 +908,7 @@ impl DreamingRunner {
                                             parsed2.fact_ops,
                                             parsed2.jargon_patches,
                                             parsed2.entity_aliases,
+                                            parsed2.expression_cues,
                                         )
                                     }
                                     Err(e) => {
@@ -890,20 +917,20 @@ impl DreamingRunner {
                                             error = %e,
                                             "dreaming Pass 2 structured fact extraction failed; keeping Pass 1 markdown commit"
                                         );
-                                        (Vec::new(), Vec::new(), Vec::new())
+                                        (Vec::new(), Vec::new(), Vec::new(), Vec::new())
                                     }
                                 }
                             } else {
-                                (Vec::new(), Vec::new(), Vec::new())
+                                (Vec::new(), Vec::new(), Vec::new(), Vec::new())
                             };
 
-                            // Commit structured facts + jargon + advance cursor atomically with
+                            // Commit structured facts + jargon + expressions + advance cursor atomically with
                             // In-Flight Recall Resurrection Guard inside SQLite!
                             let mem_s = Arc::clone(&self.memory);
                             let sc_s = scope.clone();
                             let forb_s = forbidden_terms.clone();
                             let now_s = now_ms();
-                            let (f_sum, j_sum) = tokio::task::spawn_blocking(move || {
+                            let (f_sum, j_sum, e_sum) = tokio::task::spawn_blocking(move || {
                                 let f_res = if !fact_ops.is_empty() || !entity_aliases.is_empty() {
                                     match mem_s.apply_fact_ops_batch(
                                         &sc_s,
@@ -945,8 +972,28 @@ impl DreamingRunner {
                                 } else {
                                     Default::default()
                                 };
+                                let e_res = if sc_s.is_group() && !expression_cues.is_empty() {
+                                    match mem_s.apply_dreaming_expression_cues(
+                                        &sc_s,
+                                        &expression_cues,
+                                        &forb_s,
+                                        now_s,
+                                    ) {
+                                        Ok(sum) => sum,
+                                        Err(e) => {
+                                            tracing::warn!(
+                                                scope = %sc_s.to_key(),
+                                                error = %e,
+                                                "dreaming Pass 2 apply_dreaming_expression_cues failed"
+                                            );
+                                            Default::default()
+                                        }
+                                    }
+                                } else {
+                                    Default::default()
+                                };
                                 mem_s.advance_dream_cursor(&sc_s, next_cursor_seq, now_s)?;
-                                Ok::<_, MemoryError>((f_res, j_res))
+                                Ok::<_, MemoryError>((f_res, j_res, e_res))
                             })
                             .await??;
 
@@ -955,11 +1002,14 @@ impl DreamingRunner {
                             facts_contested += f_sum.contested;
                             jargon_accepted += j_sum.accepted;
                             jargon_promoted += j_sum.promoted;
+                            expressions_accepted += e_sum.accepted;
+                            expressions_promoted += e_sum.promoted;
                             if f_sum.asserted > 0
                                 || f_sum.corroborated > 0
                                 || f_sum.contested > 0
                                 || f_sum.aliases_upserted > 0
                                 || j_sum.accepted > 0
+                                || e_sum.accepted > 0
                             {
                                 any_written = true;
                             }
@@ -1090,6 +1140,8 @@ impl DreamingRunner {
             "facts_asserted": facts_asserted,
             "facts_superseded": facts_superseded,
             "facts_contested": facts_contested,
+            "expressions_accepted": expressions_accepted,
+            "expressions_promoted": expressions_promoted,
         })
         .to_string();
         let from_seq = if global_from_seq == i64::MAX {
@@ -1124,6 +1176,8 @@ impl DreamingRunner {
             facts_asserted,
             facts_superseded,
             facts_contested,
+            expressions_accepted,
+            expressions_promoted,
         })
     }
 }
@@ -1288,6 +1342,89 @@ fn now_ms() -> i64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as i64
+}
+
+/// Mirrors newly committed `[fact ... | ev:<seq>]` lines from a verified Owner `private/*`
+/// `timeline.md` into `MemoryScope::OwnerCanonical` `timeline.md` using `TrustTier::Owner` + CAS
+/// retry so all verified Owner private scopes automatically share distilled personal chronology
+/// (preserving existing canonical entries and `<!-- pin -->` blocks, and rejecting recalled `ev:<seq>`).
+fn mirror_owner_timeline_to_canonical(
+    mem: &ScopedMemoryStore,
+    origin_scope: &ActiveScope,
+    old_timeline: &str,
+    new_timeline: &str,
+) {
+    if !mem.is_verified_owner_private_scope(origin_scope) {
+        return;
+    }
+    let old_lines: std::collections::HashSet<&str> = old_timeline.lines().map(str::trim).collect();
+    let new_entries: Vec<String> = new_timeline
+        .lines()
+        .map(str::trim)
+        .filter(|line| {
+            !line.is_empty()
+                && !old_lines.contains(*line)
+                && !line.starts_with('#')
+                && !crate::persona::is_persona_override_directive(line)
+                && line.to_ascii_lowercase().contains("[fact")
+                && !crate::memory::store::extract_ev_refs(line).is_empty()
+        })
+        .map(str::to_string)
+        .collect();
+    if new_entries.is_empty() {
+        return;
+    }
+    let origin_mem = origin_scope.as_memory_scope();
+    for _attempt in 0..3 {
+        let Ok((cur_body_raw, cur_sha)) = mem.read_disk_wiki_with_sha(
+            &crate::core::types::MemoryScope::OwnerCanonical,
+            WikiFilename::Timeline,
+        ) else {
+            return;
+        };
+        let cur_body = if cur_body_raw.trim().is_empty() {
+            "# Owner Canonical Timeline\n".to_string()
+        } else {
+            cur_body_raw
+        };
+        let cur_set: std::collections::HashSet<&str> = cur_body.lines().map(str::trim).collect();
+        let to_append: Vec<&str> = new_entries
+            .iter()
+            .map(String::as_str)
+            .filter(|entry| !cur_set.contains(*entry))
+            .collect();
+        if to_append.is_empty() {
+            return;
+        }
+        let mut updated = cur_body.trim_end().to_string();
+        if !updated.is_empty() {
+            updated.push('\n');
+        }
+        for line in to_append {
+            updated.push_str(line);
+            updated.push('\n');
+        }
+        match mem.atomic_write_wiki_with_cas(
+            &origin_mem,
+            TrustTier::Owner,
+            &crate::core::types::MemoryScope::OwnerCanonical,
+            WikiFilename::Timeline,
+            CasExpectation::from_read_sha(cur_sha.as_deref()),
+            &updated,
+            false,
+        ) {
+            Ok(_) => return,
+            Err(MemoryError::CasConflict { .. }) => continue,
+            Err(err) => {
+                tracing::warn!(
+                    scope = %origin_scope.to_key(),
+                    error = %err,
+                    "skipping owner/canonical timeline mirror due to validation error"
+                );
+                return;
+            }
+        }
+    }
 }
 
 #[cfg(test)]

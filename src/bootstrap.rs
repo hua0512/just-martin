@@ -1620,6 +1620,9 @@ pub fn build_runtime_config_from_env(shadow_override: bool) -> RuntimeConfig {
         proactive.quiet_end_hour = h % 24;
     }
 
+    let dm_streaming_edit = env_non_empty("JUST_MARTIN_DM_STREAMING_EDIT")
+        .is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"));
+
     RuntimeConfig {
         reminder_poll_interval: (reminder_secs > 0).then(|| Duration::from_secs(reminder_secs)),
         dream_interval: (dream_secs > 0).then(|| Duration::from_secs(dream_secs)),
@@ -1630,6 +1633,7 @@ pub fn build_runtime_config_from_env(shadow_override: bool) -> RuntimeConfig {
             .and_then(|v| v.parse().ok())
             .unwrap_or(RuntimeConfig::default().max_concurrent_frames),
         proactive,
+        dm_streaming_edit,
         ..RuntimeConfig::default()
     }
 }
@@ -1784,4 +1788,168 @@ pub fn build_discord_adapter_from_env(
             .with_bot_identity(engine.bot_identity())
             .with_persona(Arc::clone(&engine.persona)),
     ))
+}
+
+/// Builds all enabled platform [`crate::runtime::LiveAdapter`]s declared in [`crate::config::AdaptersConfig`]
+/// for single-process `just-martin serve --all` (RFC-0005 §6.1).
+pub async fn build_configured_adapters(
+    cfg: &crate::config::AdaptersConfig,
+    engine: &SocialEngine,
+    asr: Option<Arc<dyn AsrSeam>>,
+    stickers_root: PathBuf,
+) -> Result<Vec<Arc<dyn crate::runtime::LiveAdapter>>, String> {
+    let mut adapters: Vec<Arc<dyn crate::runtime::LiveAdapter>> = Vec::new();
+
+    if cfg.telegram.enabled {
+        let token_key = cfg
+            .telegram
+            .token_env
+            .as_deref()
+            .unwrap_or("TELEGRAM_BOT_TOKEN");
+        let token = env_non_empty(token_key).ok_or_else(|| {
+            format!("Telegram enabled in adapters config, but env var `{token_key}` is unset or empty")
+        })?;
+        let api_base = cfg
+            .telegram
+            .api_base
+            .clone()
+            .or_else(|| env_non_empty("TELEGRAM_API_BASE"))
+            .unwrap_or_else(|| "https://api.telegram.org".to_string());
+        let (tg_id, fetched_username, tg_first_name) =
+            resolve_telegram_bot_identity(&api_base, &token).await;
+        let username = cfg
+            .telegram
+            .bot_username
+            .as_deref()
+            .or_else(|| env::var("TELEGRAM_BOT_USERNAME").ok().as_deref().map(|_| ""))
+            .filter(|s| !s.is_empty())
+            .map(|u| u.trim().trim_start_matches('@').to_string())
+            .or_else(|| {
+                env_non_empty("TELEGRAM_BOT_USERNAME")
+                    .map(|u| u.trim().trim_start_matches('@').to_string())
+            })
+            .unwrap_or(fetched_username);
+        engine.bot_identity().set_platform_identity(
+            "telegram",
+            tg_id.as_deref(),
+            if username.is_empty() {
+                None
+            } else {
+                Some(username.as_str())
+            },
+            tg_first_name.as_deref(),
+        );
+        let mut tg_cfg = TelegramConfig::new(token, username);
+        tg_cfg.api_base = api_base;
+        tg_cfg.asr = asr.clone();
+        tg_cfg.stickers_root = stickers_root.clone();
+        tg_cfg.content_limits = engine.content_limits.clone();
+        adapters.push(Arc::new(
+            TelegramAdapter::new(tg_cfg).with_persona(Arc::clone(&engine.persona)),
+        ));
+    }
+
+    if cfg.onebot.enabled {
+        let ws_key = cfg.onebot.ws_url_env.as_deref().unwrap_or("ONEBOT_WS_URL");
+        let http_key = cfg
+            .onebot
+            .http_url_env
+            .as_deref()
+            .unwrap_or("ONEBOT_HTTP_URL");
+        let tok_key = cfg
+            .onebot
+            .access_token_env
+            .as_deref()
+            .unwrap_or("ONEBOT_ACCESS_TOKEN");
+        let self_key = cfg
+            .onebot
+            .self_id_env
+            .as_deref()
+            .unwrap_or("ONEBOT_SELF_ID");
+        let ws_url = env_non_empty(ws_key);
+        let http_base = env_non_empty(http_key).unwrap_or_else(|| {
+            if ws_url.is_some() {
+                String::new()
+            } else {
+                "http://127.0.0.1:3000".to_string()
+            }
+        });
+        let self_id = env::var(self_key).unwrap_or_default();
+        let mut ob_cfg = OneBotV11Config::new(http_base, self_id);
+        ob_cfg.ws_url = ws_url;
+        ob_cfg.access_token = env_non_empty(tok_key);
+        if let Some(raw_aliases) = env_non_empty("ONEBOT_ALIASES") {
+            let parsed: Vec<String> = raw_aliases
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect();
+            if !parsed.is_empty() {
+                ob_cfg.aliases = parsed;
+            }
+        } else if !engine.persona.manifest.identity.aliases.is_empty() {
+            ob_cfg.aliases = engine.persona.manifest.identity.aliases.clone();
+        }
+        ob_cfg.asr = asr.clone();
+        ob_cfg.stickers_root = stickers_root.clone();
+        ob_cfg.content_limits = engine.content_limits.clone();
+        adapters.push(Arc::new(
+            OneBotV11Adapter::new(ob_cfg)
+                .with_bot_identity(engine.bot_identity())
+                .with_persona(Arc::clone(&engine.persona)),
+        ));
+    }
+
+    if cfg.discord.enabled {
+        let tok_key = cfg
+            .discord
+            .token_env
+            .as_deref()
+            .unwrap_or("DISCORD_BOT_TOKEN");
+        let token = env_non_empty(tok_key).ok_or_else(|| {
+            format!("Discord enabled in adapters config, but env var `{tok_key}` is unset or empty")
+        })?;
+        let mut dc_cfg = DiscordConfig::new(token);
+        if let Some(api) = cfg
+            .discord
+            .api_base
+            .clone()
+            .or_else(|| env_non_empty("DISCORD_API_BASE"))
+        {
+            dc_cfg.api_base = api;
+        }
+        if let Some(gw) = cfg
+            .discord
+            .gateway_url
+            .clone()
+            .or_else(|| env_non_empty("DISCORD_GATEWAY_URL"))
+        {
+            dc_cfg.gateway_url = gw;
+        }
+        let bid_key = cfg
+            .discord
+            .bot_id_env
+            .as_deref()
+            .unwrap_or("DISCORD_BOT_ID");
+        if let Some(bot_id) = env_non_empty(bid_key) {
+            dc_cfg.bot_user_id = bot_id;
+        }
+        if let Some(intents) = env_non_empty("DISCORD_INTENTS").and_then(|v| v.parse::<u64>().ok())
+        {
+            dc_cfg.intents = intents;
+        }
+        if !engine.persona.manifest.identity.aliases.is_empty() {
+            dc_cfg.aliases = engine.persona.manifest.identity.aliases.clone();
+        }
+        dc_cfg.stickers_root = stickers_root;
+        dc_cfg.content_limits = engine.content_limits.clone();
+        adapters.push(Arc::new(
+            DiscordAdapter::new(dc_cfg)
+                .with_bot_identity(engine.bot_identity())
+                .with_persona(Arc::clone(&engine.persona)),
+        ));
+    }
+
+    Ok(adapters)
 }

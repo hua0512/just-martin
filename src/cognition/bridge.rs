@@ -287,11 +287,13 @@ async fn run_tool_loop_on_runner(
     stream_deltas: bool,
 ) -> Result<ToolLoopOutput, SeamError> {
     let role = tier_to_role(input.tier);
-    let scope_cap = authority.authorize(
-        input.active_scope.clone(),
-        &input.requester_id,
-        input.effective_tier,
-    );
+    let scope_cap = input.scope_cap.unwrap_or_else(|| {
+        authority.authorize(
+            input.active_scope.clone(),
+            &input.requester_id,
+            input.effective_tier,
+        )
+    });
     let initial_messages = if let Some(pre) = input.initial_messages {
         pre
     } else {

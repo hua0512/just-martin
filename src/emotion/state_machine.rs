@@ -357,12 +357,12 @@ pub fn format_affect_tail(tempo: &TempoState, active_speakers: &[(String, ActorS
     let mut lines = Vec::new();
     if tempo.level.value() > 0 && tempo.tag != RoomTempoTag::Neutral {
         let somber_guard = if tempo.tag == RoomTempoTag::Somber {
-            "（当前氛围沉重，保持真诚克制，禁止嬉笑与表情包）"
+            " (somber room tempo: stay sincere and restrained; no jokes or stickers)"
         } else {
             ""
         };
         lines.push(format!(
-            "[当前会话氛围: {}({}){}]",
+            "[room_tempo: {}({}){}]",
             tempo.tag.as_str(),
             tempo.level.value(),
             somber_guard
@@ -380,7 +380,7 @@ pub fn format_affect_tail(tempo: &TempoState, active_speakers: &[(String, ActorS
             .take(20)
             .collect();
         lines.push(format!(
-            "[对 {} 近期态度: {}({})/{}（因「{}」）——仅针对该成员微调语气，切勿迁怒他人]",
+            "[stance toward {}: {}({})/{} (reason: \"{}\") -- adjust tone only for this speaker, never spill onto others]",
             safe_name,
             stance.tag.as_str(),
             stance.level.value(),

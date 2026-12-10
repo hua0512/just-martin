@@ -655,6 +655,12 @@ pub(super) fn render_zone2_block(
         injected.self_index.trim(),
         injected.scope_index.trim()
     );
+    if !injected.owner_canonical_summary.trim().is_empty() {
+        block.push_str(&format!(
+            "\n\n### Owner Canonical Memory\n{}",
+            injected.owner_canonical_summary.trim()
+        ));
+    }
     if !injected.custom_knowledge_always.trim().is_empty() {
         block.push_str(&format!(
             "\n\n### Custom Knowledge\n{}",

@@ -789,9 +789,13 @@ pub struct InjectedMemoryContext {
     pub self_index: String,
     pub scope_index: String,
     #[serde(default)]
+    pub owner_canonical_summary: String,
+    #[serde(default)]
     pub custom_knowledge_always: String,
     pub active_speaker_cards: Vec<String>,
     pub intraday_highlights: Vec<IntradayHighlight>,
+    #[serde(default)]
+    pub group_expression_cues: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

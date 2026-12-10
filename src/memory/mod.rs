@@ -1,5 +1,6 @@
 pub mod dreaming;
 pub mod embedding;
+pub mod expressions;
 pub mod jargon;
 pub mod knowledge_store;
 pub mod mcp_store;

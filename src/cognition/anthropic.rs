@@ -553,6 +553,7 @@ mod tests {
                 controller: None,
                 initial_taint: martin_kernel::TaintFlags::CLEAN,
                 sink_envelope: martin_kernel::SinkEnvelope::empty(),
+                scope_cap: None,
                 resume_state: None,
                 max_steps: 2,
                 max_tokens: 200,

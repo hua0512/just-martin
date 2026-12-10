@@ -8,7 +8,7 @@ mod outbound;
 mod proactive;
 pub mod router;
 pub mod slash;
-mod slow_dispatch;
+pub mod slow_dispatch;
 #[cfg(test)]
 mod tests;
 pub mod voice;
@@ -2769,6 +2769,7 @@ impl SocialEngine {
                         scope = %frame.scope,
                         "fast voice draft hit per-scope forbidden term; retrying once"
                     );
+                    voice::emit_voice_stream_reset();
                     let mut retry_prompt = prompt;
                     if !retry_prompt.transient_tail.is_empty() {
                         retry_prompt.transient_tail.push_str("\n\n");

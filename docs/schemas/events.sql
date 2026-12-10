@@ -754,6 +754,7 @@ CREATE TABLE IF NOT EXISTS memory_facts (
   fact_id          TEXT PRIMARY KEY,
   scope            TEXT NOT NULL CHECK (
                      scope = 'self'
+                     OR scope = 'owner/canonical'
                      OR scope LIKE 'group/%/%'
                      OR scope LIKE 'private/%/%'
                    ),
@@ -979,3 +980,39 @@ CREATE INDEX IF NOT EXISTS idx_skill_traj_pending
   WHERE distilled_slug IS NULL;
 CREATE INDEX IF NOT EXISTS idx_skill_traj_scope
   ON skill_trajectories(scope, created_at DESC);
+
+-- ============================================================================
+-- 11. Phase 4: Quorum-Guarded Group Expression Cues (`scope_expressions`, RFC-0005 §6.3)
+--     Strictly `group/*` scopes; promotion requires `distinct_speakers >= 3` AND `obs_count >= 4`;
+--     atomically rolled back on `tombstone_recall`; never mutates Zone 1 / `soul.md`.
+-- ============================================================================
+CREATE TABLE IF NOT EXISTS scope_expressions (
+  expr_id           INTEGER PRIMARY KEY AUTOINCREMENT,
+  scope             TEXT NOT NULL CHECK (scope LIKE 'group/%/%'),
+  situation         TEXT NOT NULL,
+  style_cue         TEXT NOT NULL,
+  style_norm        TEXT NOT NULL,
+  status            TEXT NOT NULL DEFAULT 'CANDIDATE'
+                      CHECK (status IN ('CANDIDATE', 'ACTIVE', 'PINNED', 'REJECTED')),
+  obs_count         INTEGER NOT NULL DEFAULT 1,
+  distinct_speakers INTEGER NOT NULL DEFAULT 1,
+  created_at        INTEGER NOT NULL,
+  updated_at        INTEGER NOT NULL,
+  UNIQUE(scope, style_norm)
+);
+
+CREATE INDEX IF NOT EXISTS idx_scope_expressions_scope_status
+  ON scope_expressions(scope, status, obs_count DESC);
+
+CREATE TABLE IF NOT EXISTS scope_expression_sightings (
+  expr_id   INTEGER NOT NULL REFERENCES scope_expressions(expr_id) ON DELETE CASCADE,
+  scope     TEXT NOT NULL,
+  event_id  TEXT NOT NULL,
+  event_seq INTEGER NOT NULL,
+  actor_id  TEXT NOT NULL,
+  ts        INTEGER NOT NULL,
+  PRIMARY KEY (expr_id, event_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_scope_expr_sightings_event
+  ON scope_expression_sightings(scope, event_id);

@@ -894,6 +894,46 @@ impl AdapterSeam for DiscordAdapter {
         }
     }
 
+    fn supports_streaming_edit(&self) -> bool {
+        true
+    }
+
+    async fn edit_message(
+        &self,
+        channel_id: &str,
+        message_id: &str,
+        new_text: &str,
+    ) -> Result<(), SeamError> {
+        let clipped: String = new_text.chars().take(2_000).collect();
+        if clipped.trim().is_empty() {
+            return Ok(());
+        }
+        let base = self.cfg.api_base.trim_end_matches('/');
+        let auth_header = format!("Bot {}", self.cfg.bot_token);
+        let url = format!("{base}/channels/{channel_id}/messages/{message_id}");
+        let resp = self
+            .client
+            .patch(&url)
+            .header("Authorization", &auth_header)
+            .json(&json!({
+                "content": clipped,
+                "allowed_mentions": { "parse": [] }
+            }))
+            .send()
+            .await
+            .map_err(|e| SeamError::Adapter(format!("discord edit_message failed: {e}")))?;
+        if resp.status().is_success() {
+            return Ok(());
+        }
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        Err(SeamError::Adapter(format!(
+            "discord PATCH message HTTP {}: {}",
+            status.as_u16(),
+            body.chars().take(240).collect::<String>()
+        )))
+    }
+
     async fn fetch_group_roster(
         &self,
         channel_id: &str,

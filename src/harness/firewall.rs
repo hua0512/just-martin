@@ -64,8 +64,18 @@ impl ScopeFirewall {
             .resolve_effective_tier(platform, actor_id, declared_tier, scope)
     }
 
+    /// Returns true iff `scope` is a configured Owner's `private/*` DM (or embedded `private/webui/owner`).
+    /// Every `group/*` scope and every non-Owner stranger DM returns `false` forever.
+    pub fn is_verified_owner_private_scope(&self, scope: &ActiveScope) -> bool {
+        self.authority.is_verified_owner_private_scope(scope)
+    }
+
     pub fn allowed_read_scopes(&self, active: &ActiveScope) -> Vec<MemoryScope> {
-        vec![MemoryScope::SelfPublic, active.as_memory_scope()]
+        let mut scopes = vec![MemoryScope::SelfPublic, active.as_memory_scope()];
+        if self.is_verified_owner_private_scope(active) {
+            scopes.push(MemoryScope::OwnerCanonical);
+        }
+        scopes
     }
 
     pub fn assert_read_allowed(
@@ -97,6 +107,22 @@ impl ScopeFirewall {
         match target {
             MemoryScope::SelfPublic => {
                 if explicit_owner_public_update && actor_tier == TrustTier::Owner {
+                    Ok(())
+                } else {
+                    Err(SecurityError::WriteDenied {
+                        source_scope: source.to_key(),
+                        tier: actor_tier,
+                        target: target.to_key(),
+                    })
+                }
+            }
+            MemoryScope::OwnerCanonical => {
+                let source_ok = match source {
+                    MemoryScope::OwnerCanonical => true,
+                    MemoryScope::Active(s) => self.is_verified_owner_private_scope(s),
+                    MemoryScope::SelfPublic => false,
+                };
+                if source_ok && actor_tier == TrustTier::Owner {
                     Ok(())
                 } else {
                     Err(SecurityError::WriteDenied {

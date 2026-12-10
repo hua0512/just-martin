@@ -18,6 +18,17 @@ pub async fn with_voice_stream_tx<F: std::future::Future>(
     VOICE_STREAM_TX.scope(tx, fut).await
 }
 
+/// Control sentinel emitted over `VOICE_STREAM_TX` right before Vision->Fast fallback or
+/// `forbiddenTerms` corrective retries so streaming consumers clear their prior attempt buffer.
+pub const VOICE_STREAM_RESET_SENTINEL: &str = "\0JM_STREAM_RESET\0";
+
+/// Emits a stream reset sentinel to the active voice stream consumer, if any.
+pub(crate) fn emit_voice_stream_reset() {
+    if let Some(tx) = current_voice_stream_tx() {
+        let _ = tx.send(VOICE_STREAM_RESET_SENTINEL.to_string());
+    }
+}
+
 fn current_voice_stream_tx() -> Option<tokio::sync::mpsc::UnboundedSender<String>> {
     VOICE_STREAM_TX.try_with(Clone::clone).ok()
 }
@@ -303,6 +314,34 @@ impl SocialEngine {
                 .collect();
             tail_parts.push(format!("[intraday_highlights]\n{}", hl.join("\n")));
         }
+        if scope.is_group() && !injected.group_expression_cues.is_empty() {
+            let mut expr_lines: Vec<String> =
+                Vec::with_capacity(crate::memory::expressions::EXPR_MAX_ZONE4_LINES);
+            let mut total_chars = 0usize;
+            for cue in injected
+                .group_expression_cues
+                .iter()
+                .take(crate::memory::expressions::EXPR_MAX_ZONE4_LINES)
+            {
+                let safe = escape_xml_text(cue.trim());
+                if safe.is_empty() {
+                    continue;
+                }
+                let line = format!("- {safe}");
+                let add = line.chars().count() + usize::from(!expr_lines.is_empty());
+                if total_chars + add > crate::memory::expressions::EXPR_MAX_ZONE4_CHARS {
+                    break;
+                }
+                total_chars += add;
+                expr_lines.push(line);
+            }
+            if !expr_lines.is_empty() {
+                tail_parts.push(format!(
+                    "<group_expression_cues>\n{}\n</group_expression_cues>",
+                    expr_lines.join("\n")
+                ));
+            }
+        }
         if !lorebook_hits.is_empty() {
             let lines: Vec<String> = lorebook_hits
                 .iter()
@@ -440,6 +479,7 @@ impl SocialEngine {
                         error = %err,
                         "LlmTier::Vision rejected multimodal payload; falling back to text-only LlmTier::Fast"
                     );
+                    emit_voice_stream_reset();
                 }
                 Err(e) => return Err(e),
             }
@@ -599,6 +639,11 @@ impl SocialEngine {
                 controller: None,
                 initial_taint,
                 sink_envelope,
+                scope_cap: Some(self.firewall.authorize_scope(
+                    scope.clone(),
+                    requester_id,
+                    effective_tier,
+                )),
                 resume_state: None,
                 cancel: cancel.clone(),
             })

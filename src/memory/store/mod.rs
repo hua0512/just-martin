@@ -1219,6 +1219,59 @@ fn ensure_schema_migrations(
             )?;
         }
     }
+
+    // 8. Upgrade pre-Phase-4 `memory_facts` CHECK constraint to permit `'owner/canonical'` scope.
+    {
+        let ddl: Option<String> = conn
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'memory_facts'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(sql) = ddl
+            && !sql.contains("owner/canonical")
+        {
+            conn.execute_batch(
+                "PRAGMA foreign_keys = OFF;
+                 BEGIN TRANSACTION;
+                 CREATE TABLE memory_facts_v4 (
+                   fact_id          TEXT PRIMARY KEY,
+                   scope            TEXT NOT NULL CHECK (
+                                      scope = 'self'
+                                      OR scope = 'owner/canonical'
+                                      OR scope LIKE 'group/%/%'
+                                      OR scope LIKE 'private/%/%'
+                                    ),
+                   subject_entity   TEXT NOT NULL,
+                   predicate        TEXT NOT NULL,
+                   object_entity    TEXT,
+                   object_value     TEXT NOT NULL,
+                   cardinality      TEXT NOT NULL DEFAULT 'single' CHECK (cardinality IN ('single', 'multi')),
+                   status           TEXT NOT NULL DEFAULT 'ACTIVE' CHECK (status IN ('ACTIVE', 'SUPERSEDED', 'CONTESTED', 'REVOKED')),
+                   valid_from_ms    INTEGER NOT NULL,
+                   valid_to_ms      INTEGER,
+                   ingested_at_ms   INTEGER NOT NULL,
+                   superseded_by    TEXT REFERENCES memory_facts_v4(fact_id) ON DELETE SET NULL,
+                   confidence       REAL NOT NULL DEFAULT 0.7,
+                   origin_tier      TEXT NOT NULL CHECK (origin_tier IN ('OWNER', 'TRUSTED', 'MEMBER', 'UNKNOWN', 'BOT')),
+                   is_pinned        INTEGER NOT NULL DEFAULT 0,
+                   updated_at       INTEGER NOT NULL
+                 );
+                 INSERT INTO memory_facts_v4 SELECT * FROM memory_facts;
+                 DROP TABLE memory_facts;
+                 ALTER TABLE memory_facts_v4 RENAME TO memory_facts;
+                 CREATE INDEX IF NOT EXISTS idx_facts_scope_active
+                   ON memory_facts(scope, status, subject_entity, predicate);
+                 CREATE INDEX IF NOT EXISTS idx_facts_scope_obj
+                   ON memory_facts(scope, status, object_entity) WHERE object_entity IS NOT NULL;
+                 CREATE INDEX IF NOT EXISTS idx_facts_scope_valid
+                   ON memory_facts(scope, valid_from_ms, valid_to_ms);
+                 COMMIT;
+                 PRAGMA foreign_keys = ON;",
+            )?;
+        }
+    }
     Ok(())
 }
 
@@ -1324,6 +1377,11 @@ impl ScopedMemoryStore {
     /// Underlying on-disk SQLite path (`None` for ephemeral in-memory test stores).
     pub fn db_path(&self) -> Option<&Path> {
         self.db_path.as_deref()
+    }
+
+    /// Returns `true` when `scope` is a configured Owner `private/*` DM authorized for `owner/canonical`.
+    pub fn is_verified_owner_private_scope(&self, scope: &ActiveScope) -> bool {
+        self.firewall.is_verified_owner_private_scope(scope)
     }
 
     /// Returns `true` when dedicated WAL read-only connections are active for online reads.
@@ -1954,6 +2012,92 @@ impl ScopedMemoryStore {
             .join(" ")
     }
 
+    /// Ingests structured `scope_expressions` cues from Dreaming Pass 2 (`group/*` only).
+    pub fn apply_dreaming_expression_cues(
+        &self,
+        scope: &ActiveScope,
+        candidates: &[crate::memory::expressions::ExpressionCueCandidate],
+        forbidden_terms: &[String],
+        now_ts: i64,
+    ) -> Result<crate::memory::expressions::ExpressionApplySummary, MemoryError> {
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = conn.transaction()?;
+        let summary = crate::memory::expressions::apply_dreaming_expression_cues_in_tx(
+            &tx,
+            &scope.to_key(),
+            candidates,
+            forbidden_terms,
+            now_ts,
+        )?;
+        tx.commit()?;
+        Ok(summary)
+    }
+
+    /// Fetches a single `scope_expressions` row directly by primary key `expr_id`.
+    pub fn get_scope_expression(
+        &self,
+        expr_id: i64,
+    ) -> Result<Option<crate::memory::expressions::ScopeExpressionRow>, MemoryError> {
+        self.with_read_conn(|conn| {
+            crate::memory::expressions::get_scope_expression_in_conn(conn, expr_id)
+        })
+    }
+
+    /// Lists `scope_expressions` rows (read-only WAL pool).
+    pub fn list_scope_expressions(
+        &self,
+        scope_filter: Option<&str>,
+        status_filter: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<crate::memory::expressions::ScopeExpressionRow>, MemoryError> {
+        self.with_read_conn(|conn| {
+            Ok(crate::memory::expressions::list_scope_expressions_in_conn(
+                conn,
+                scope_filter,
+                status_filter,
+                limit,
+            )?)
+        })
+    }
+
+    /// Loads top active/pinned expression cues strictly for a `group/*` scope (WAL read pool).
+    pub fn load_active_group_expressions(
+        &self,
+        scope: &ActiveScope,
+        limit: usize,
+    ) -> Result<Vec<crate::memory::expressions::ScopeExpressionRow>, MemoryError> {
+        if !scope.is_group() {
+            return Ok(Vec::new());
+        }
+        let sc_key = scope.to_key();
+        self.with_read_conn(|conn| {
+            Ok(crate::memory::expressions::load_active_group_expressions_in_conn(
+                conn, &sc_key, limit,
+            )?)
+        })
+    }
+
+    /// Applies an admin curation action (`pin | approve | reject | edit`) to a `scope_expressions` row.
+    pub fn update_scope_expression_admin(
+        &self,
+        expr_id: i64,
+        action: &str,
+        new_situation: Option<&str>,
+        new_style_cue: Option<&str>,
+        forbidden_terms: &[String],
+        now_ts: i64,
+    ) -> Result<Option<crate::memory::expressions::ScopeExpressionRow>, MemoryError> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        crate::memory::expressions::update_scope_expression_admin_in_conn(
+            &conn,
+            expr_id,
+            action,
+            new_situation,
+            new_style_cue,
+            forbidden_terms,
+            now_ts,
+        )
+    }
 }
 
 fn latest_scope_seq(
@@ -1961,7 +2105,7 @@ fn latest_scope_seq(
     scope: &MemoryScope,
 ) -> Result<i64, rusqlite::Error> {
     match scope {
-        MemoryScope::SelfPublic => {
+        MemoryScope::SelfPublic | MemoryScope::OwnerCanonical => {
             tx.query_row("SELECT COALESCE(MAX(seq), 0) FROM events", [], |r| r.get(0))
         }
         MemoryScope::Active(active) => tx.query_row(

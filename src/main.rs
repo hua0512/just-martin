@@ -53,6 +53,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     }
 
     let shadow_flag = mode == "serve" && args.iter().any(|a| a == "--shadow");
+    let serve_all_flag = mode == "serve" && args.iter().any(|a| a == "--all");
+    let adapters_cfg_arg = args
+        .windows(2)
+        .find(|w| w[0] == "--adapters-config")
+        .map(|w| w[1].clone());
+    let loaded_adapters_cfg = if serve_all_flag {
+        Some(
+            just_martin::config::AdaptersConfig::load_or_detect_from_env(
+                adapters_cfg_arg.as_deref(),
+            )
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?,
+        )
+    } else {
+        None
+    };
     let webui_env_enabled = env::var("JUST_MARTIN_WEBUI_ENABLED")
         .ok()
         .is_some_and(|v| {
@@ -65,10 +80,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let webui_bind_arg = args
         .windows(2)
         .find(|w| w[0] == "--webui-bind" || (mode == "dashboard" && w[0] == "--bind"))
-        .map(|w| w[1].clone());
-    let enable_webui = mode == "dashboard" || (mode == "serve" && (webui_cli_flag || webui_env_enabled));
+        .map(|w| w[1].clone())
+        .or_else(|| {
+            loaded_adapters_cfg
+                .as_ref()
+                .and_then(|c| c.webchat.bind.clone())
+        });
+    let enable_webui = mode == "dashboard"
+        || (mode == "serve"
+            && (webui_cli_flag
+                || webui_env_enabled
+                || loaded_adapters_cfg
+                    .as_ref()
+                    .is_some_and(|c| c.webchat.enabled)));
 
-    let runtime_cfg = build_runtime_config_from_env(shadow_flag);
+    let mut runtime_cfg = build_runtime_config_from_env(shadow_flag);
+    if loaded_adapters_cfg
+        .as_ref()
+        .is_some_and(|c| c.dm_streaming_edit)
+    {
+        runtime_cfg.dm_streaming_edit = true;
+    }
 
     let mut builder = Harness::builder()
         .models(models)
@@ -167,6 +199,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 just_martin::eval::sandbox_skills_subagent::run_sandbox_skills_subagent_eval()
                     .await?;
             println!("{}", phase3_summary.format_report());
+            let phase4_summary =
+                just_martin::eval::privacy_ci::run_privacy_ci_gateway_eval().await?;
+            println!("{}", phase4_summary.format_report());
             harness.shutdown().await;
             if summary.passed != summary.total
                 || summary.privacy_leaks > 0
@@ -185,6 +220,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 || temporal_memory_summary.passed != temporal_memory_summary.total
                 || camel_wakeup_summary.passed != camel_wakeup_summary.total
                 || phase3_summary.passed != phase3_summary.total
+                || phase4_summary.passed != phase4_summary.total
             {
                 std::process::exit(1);
             }
@@ -927,24 +963,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             let _ = wakeup_handle.await;
         }
         "serve" => {
-            let platform = {
-                let mut picked: Option<String> = None;
-                let mut i = 2usize;
-                while i < args.len() {
-                    let a = &args[i];
-                    if a == "--webui-bind" || a == "--bind" {
-                        i += 2;
-                        continue;
-                    }
-                    if a.starts_with('-') {
-                        i += 1;
-                        continue;
-                    }
-                    picked = Some(a.clone());
-                    break;
-                }
-                picked.unwrap_or_else(|| "telegram".to_string())
-            };
             if runtime_cfg.shadow {
                 tracing::warn!(
                     "SHADOW MODE: gate decisions are logged, nothing will be sent to the chat"
@@ -959,25 +977,67 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             let stickers_root = build_sticker_config_from_env().stickers_root;
             let asr = harness.models().asr.clone();
 
-            match platform.as_str() {
-                "telegram" => {
-                    let adapter =
-                        build_telegram_adapter_from_env(engine, asr, stickers_root).await?;
-                    harness.serve(adapter).await?;
-                }
-                "onebot" | "qq" => {
-                    let adapter = build_onebot_adapter_from_env(engine, asr, stickers_root);
-                    harness.serve(adapter).await?;
-                }
-                "discord" => {
-                    let adapter = build_discord_adapter_from_env(engine, stickers_root)?;
-                    harness.serve(adapter).await?;
-                }
-                other => {
+            if let Some(ref adapters_cfg) = loaded_adapters_cfg {
+                let live_adapters = just_martin::bootstrap::build_configured_adapters(
+                    adapters_cfg,
+                    engine,
+                    asr,
+                    stickers_root,
+                )
+                .await
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+                if live_adapters.is_empty() && !enable_webui {
                     eprintln!(
-                        "Usage: just-martin serve [telegram|onebot|discord] (unknown platform: {other})"
+                        "No adapters enabled for `serve --all` (configure config/adapters.json or set TELEGRAM_BOT_TOKEN / ONEBOT_WS_URL / DISCORD_BOT_TOKEN / --webui)."
                     );
                     std::process::exit(2);
+                }
+                tracing::info!(
+                    platforms = ?live_adapters.iter().map(|a| a.platform()).collect::<Vec<_>>(),
+                    webui = enable_webui,
+                    "starting unified single-process multi-adapter gateway (`serve --all`)"
+                );
+                harness.serve_all(live_adapters).await?;
+            } else {
+                let platform = {
+                    let mut picked: Option<String> = None;
+                    let mut i = 2usize;
+                    while i < args.len() {
+                        let a = &args[i];
+                        if a == "--webui-bind" || a == "--bind" || a == "--adapters-config" {
+                            i += 2;
+                            continue;
+                        }
+                        if a.starts_with('-') {
+                            i += 1;
+                            continue;
+                        }
+                        picked = Some(a.clone());
+                        break;
+                    }
+                    picked.unwrap_or_else(|| "telegram".to_string())
+                };
+
+                match platform.as_str() {
+                    "telegram" => {
+                        let adapter =
+                            build_telegram_adapter_from_env(engine, asr, stickers_root).await?;
+                        harness.serve(adapter).await?;
+                    }
+                    "onebot" | "qq" => {
+                        let adapter = build_onebot_adapter_from_env(engine, asr, stickers_root);
+                        harness.serve(adapter).await?;
+                    }
+                    "discord" => {
+                        let adapter = build_discord_adapter_from_env(engine, stickers_root)?;
+                        harness.serve(adapter).await?;
+                    }
+                    other => {
+                        eprintln!(
+                            "Usage: just-martin serve [--all | telegram | onebot | discord] (unknown platform: {other})"
+                        );
+                        std::process::exit(2);
+                    }
                 }
             }
         }

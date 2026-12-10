@@ -230,6 +230,14 @@ pub async fn run_standalone_wakeup_loop(
                 {
                     tracing::warn!(error = %e, "standalone dashboard wakeup_bus tick failed");
                 }
+                if let Err(e) = crate::runtime::dispatch_due_webui_reminders(
+                    &engine,
+                    live_allow_scopes.as_ref(),
+                )
+                .await
+                {
+                    tracing::warn!(error = %e, "standalone dashboard webui reminder tick failed");
+                }
             }
         }
     }

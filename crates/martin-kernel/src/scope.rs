@@ -115,11 +115,16 @@ impl TryFrom<String> for ActiveScope {
     }
 }
 
-/// Physical privacy and isolation boundary (`self` | `ActiveScope`).
+/// Physical privacy and isolation boundary (`self` | `owner/canonical` | `ActiveScope`).
+///
+/// `OwnerCanonical` is authorized strictly for verified Owner `private/*` scopes to share
+/// distilled facts, `timeline.md`, `SKILL.md` skills, and cross-platform reminders while keeping
+/// raw `events`, `ChannelScheduler`, and Zone 3 strictly per-platform (`ActiveScope`).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
 pub enum MemoryScope {
     SelfPublic,
+    OwnerCanonical,
     Active(ActiveScope),
 }
 
@@ -127,8 +132,13 @@ impl MemoryScope {
     pub fn to_key(&self) -> String {
         match self {
             Self::SelfPublic => "self".to_string(),
+            Self::OwnerCanonical => "owner/canonical".to_string(),
             Self::Active(active) => active.to_key(),
         }
+    }
+
+    pub fn is_owner_canonical(&self) -> bool {
+        matches!(self, Self::OwnerCanonical)
     }
 }
 
@@ -149,6 +159,8 @@ impl TryFrom<String> for MemoryScope {
     fn try_from(value: String) -> Result<Self, Self::Error> {
         if value == "self" {
             Ok(Self::SelfPublic)
+        } else if value == "owner/canonical" {
+            Ok(Self::OwnerCanonical)
         } else {
             Ok(Self::Active(ActiveScope::try_from(value)?))
         }
