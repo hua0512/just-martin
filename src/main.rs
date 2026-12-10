@@ -163,6 +163,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             println!("{}", temporal_memory_summary.format_report());
             let camel_wakeup_summary = run_camel_wakeup_multimodal_eval().await?;
             println!("{}", camel_wakeup_summary.format_report());
+            let phase3_summary =
+                just_martin::eval::sandbox_skills_subagent::run_sandbox_skills_subagent_eval()
+                    .await?;
+            println!("{}", phase3_summary.format_report());
             harness.shutdown().await;
             if summary.passed != summary.total
                 || summary.privacy_leaks > 0
@@ -180,6 +184,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 || cognitive_bridge_summary.passed != cognitive_bridge_summary.total
                 || temporal_memory_summary.passed != temporal_memory_summary.total
                 || camel_wakeup_summary.passed != camel_wakeup_summary.total
+                || phase3_summary.passed != phase3_summary.total
             {
                 std::process::exit(1);
             }

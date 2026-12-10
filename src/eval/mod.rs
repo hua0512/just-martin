@@ -5,6 +5,7 @@ pub mod jargon_and_media;
 pub mod mcp;
 pub mod reminder;
 pub mod retrieval;
+pub mod sandbox_skills_subagent;
 pub mod sticker;
 pub mod temporal_memory;
 pub mod webui;

@@ -3,6 +3,7 @@ mod artifacts;
 mod events;
 mod facts;
 mod recall;
+mod skills;
 mod tasks;
 #[cfg(test)]
 mod tests;
@@ -22,6 +23,10 @@ pub use artifacts::{
 pub(in crate::memory) use artifacts::{get_artifact_by_slug_conn, list_artifacts_conn};
 pub use wakeup::{NewWakeupJob, WakeupJobKind, WakeupJobRow, normalized_output_sha256};
 pub(in crate::memory) use wakeup::list_wakeup_jobs_conn;
+pub use skills::{
+    NewSkillTrajectory, SkillMetricRow, SkillOrigin, SkillStatus, SkillTrajectoryRow,
+};
+pub(in crate::memory) use skills::list_skill_metrics_conn;
 
 pub use facts::{
     EntityAliasInput, EpistemicBadge, FactAdminAction, FactAdminMutationResult, FactBatchSummary,

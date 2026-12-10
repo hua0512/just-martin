@@ -284,7 +284,7 @@ impl HarnessBuilder {
         };
 
         let is_ephemeral = matches!(self.storage, StorageMode::Ephemeral);
-        let (memory, temp_guard) = match self.storage {
+        let (memory, skills_root, temp_guard) = match self.storage {
             StorageMode::Ephemeral => {
                 let tmp_dir =
                     std::env::temp_dir().join(format!("just-martin-harness-{}", Uuid::new_v4()));
@@ -300,13 +300,19 @@ impl HarnessBuilder {
                     &tmp_dir,
                     firewall.clone(),
                 )?);
-                (store, Some(Arc::new(EphemeralDirGuard(tmp_dir))))
+                let sk_root = tmp_dir.join("skills");
+                (store, sk_root, Some(Arc::new(EphemeralDirGuard(tmp_dir))))
             }
             StorageMode::Persistent {
                 db_path,
                 memory_root,
                 knowledge_root,
             } => {
+                let sk_root = memory_root
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .map(|p| p.join("skills"))
+                    .unwrap_or_else(|| memory_root.join("skills"));
                 let mut raw = ScopedMemoryStore::open(db_path, memory_root, firewall.clone())?;
                 if let Some(kb) = knowledge_root {
                     raw = raw.with_knowledge_root(kb);
@@ -321,7 +327,7 @@ impl HarnessBuilder {
                         "recovered stale RUNNING worker_tasks from prior crash"
                     );
                 }
-                (store, None)
+                (store, sk_root, None)
             }
         };
 
@@ -437,6 +443,8 @@ impl HarnessBuilder {
         .with_search_seam(models.search.clone())
         .with_embedding_seam(models.embedding.clone())
         .with_tts_seam(models.tts.clone())
+        .with_sandbox_seam(models.sandbox.clone())
+        .with_skill_registry(crate::skills::registry::SkillRegistry::new(skills_root))
         .with_mcp_gateway(mcp_gateway)
         .with_sticker_engine(sticker_engine)
         .with_outbound_review(outbound_review)

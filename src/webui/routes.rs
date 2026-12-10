@@ -122,6 +122,8 @@ pub fn build_router_with_webhooks(
             "/api/v1/read/artifacts/{slug}/raw",
             get(handle_artifact_raw_iframe),
         )
+        .route("/api/v1/read/skills", get(handle_skills_list))
+        .route("/api/v1/read/skills/{slug}", get(handle_skill_get))
         .route("/api/v1/read/config/safe", get(handle_safe_config))
         .route("/api/v1/read/persona/readonly", get(handle_persona_readonly))
         .route("/api/v1/read/traces", get(handle_read_traces))
@@ -156,6 +158,10 @@ pub fn build_router_with_webhooks(
         .route(
             "/api/v1/admin/approvals/{short_id}/resolve",
             post(handle_admin_resolve_approval),
+        )
+        .route(
+            "/api/v1/admin/skills/{slug}/action",
+            post(handle_admin_skill_action),
         )
         .route("/api/v1/admin/reload", post(handle_admin_reload))
         .route("/api/admin/reload", post(handle_admin_reload))
@@ -1666,6 +1672,228 @@ async fn handle_artifact_raw_iframe(
         }
         Ok(Ok(None)) => err_json(StatusCode::NOT_FOUND, "artifact not found"),
         Ok(Err(e)) => err_json(StatusCode::FORBIDDEN, e),
+        Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+// =============================================================================
+// Phase 3: Declarative SKILL.md Registry & Mem^p Promotion Endpoints
+// =============================================================================
+
+#[derive(Deserialize)]
+struct SkillsQuery {
+    scope: Option<String>,
+    status: Option<String>,
+    #[serde(default = "default_approvals_limit")]
+    limit: usize,
+}
+
+async fn handle_skills_list(
+    State(state): State<Arc<WebAppState>>,
+    Query(q): Query<SkillsQuery>,
+) -> Response {
+    let pool = Arc::clone(&state.read_pool);
+    let registry = state
+        .engine_slot
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map(|e| e.skill_registry())
+        .unwrap_or_default();
+    let scope = q.scope.filter(|s| !s.trim().is_empty());
+    let status = q
+        .status
+        .map(|s| s.trim().to_ascii_uppercase())
+        .filter(|s| !s.is_empty());
+    let limit = q.limit.clamp(1, 200);
+    let res = tokio::task::spawn_blocking(move || -> Result<serde_json::Value, String> {
+        let metrics = pool
+            .query_skill_metrics(scope.as_deref(), status.as_deref(), limit)
+            .map_err(|e| e.to_string())?;
+        let docs = registry.load_all(None);
+        let doc_map: std::collections::HashMap<String, crate::skills::registry::SkillDocument> =
+            docs.into_iter().map(|d| (d.slug.clone(), d)).collect();
+        let mut items = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for m in metrics {
+            seen.insert(m.slug.clone());
+            let doc = doc_map.get(&m.slug);
+            items.push(serde_json::json!({
+                "slug": m.slug,
+                "name": doc.map(|d| d.name.as_str()).unwrap_or(&m.slug),
+                "description": doc.map(|d| d.description.as_str()).unwrap_or(""),
+                "triggers": doc.map(|d| d.triggers.clone()).unwrap_or_default(),
+                "body": doc.map(|d| d.body.as_str()).unwrap_or(""),
+                "status": m.status.as_db_str(),
+                "origin": m.origin.as_str(),
+                "scopeKey": m.scope_key,
+                "sourceTaintFlags": m.source_taint_flags,
+                "cleanValidations": m.clean_validations,
+                "uses": m.uses,
+                "successes": m.successes,
+                "failures": m.failures,
+                "updatedAt": m.updated_at,
+            }));
+        }
+        // Also surface read-only `manual/` skills that have no DB metric row yet (filtered by `?scope=`).
+        let parsed_scope = scope
+            .as_deref()
+            .and_then(|s| crate::core::types::ActiveScope::try_from(s.to_string()).ok());
+        if status.is_none() || status.as_deref() == Some("ACTIVE") {
+            for (slug, doc) in doc_map {
+                if doc.origin == crate::memory::store::SkillOrigin::Manual && !seen.contains(&slug) {
+                    if let Some(ref sc) = parsed_scope
+                        && !doc.allows(sc, crate::core::types::TrustTier::Owner)
+                    {
+                        continue;
+                    }
+                    items.push(serde_json::json!({
+                        "slug": doc.slug,
+                        "name": doc.name,
+                        "description": doc.description,
+                        "triggers": doc.triggers,
+                        "body": doc.body,
+                        "status": doc.status.as_db_str(),
+                        "origin": "manual",
+                        "scopeKey": "manual",
+                        "sourceTaintFlags": 0,
+                        "cleanValidations": 0,
+                        "uses": 0,
+                        "successes": 0,
+                        "failures": 0,
+                        "updatedAt": 0,
+                    }));
+                }
+            }
+        }
+        Ok(serde_json::json!({ "skills": items }))
+    })
+    .await;
+
+    match res {
+        Ok(Ok(val)) => Json(val).into_response(),
+        Ok(Err(e)) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e),
+        Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+async fn handle_skill_get(
+    State(state): State<Arc<WebAppState>>,
+    Path(slug): Path<String>,
+) -> Response {
+    let clean_slug = match crate::skills::registry::sanitize_skill_slug(&slug) {
+        Ok(s) => s,
+        Err(e) => return err_json(StatusCode::BAD_REQUEST, e),
+    };
+    let mem = Arc::clone(&state.memory);
+    let registry = state
+        .engine_slot
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map(|e| e.skill_registry())
+        .unwrap_or_default();
+    let res = tokio::task::spawn_blocking(move || -> Result<Option<serde_json::Value>, String> {
+        let metric = mem
+            .get_skill_metric(&clean_slug)
+            .map_err(|e| e.to_string())?;
+        let doc = registry
+            .load_all(Some(&mem))
+            .into_iter()
+            .find(|d| d.slug == clean_slug);
+        match (doc, metric) {
+            (Some(d), m_opt) => Ok(Some(serde_json::json!({
+                "slug": d.slug,
+                "name": d.name,
+                "description": d.description,
+                "triggers": d.triggers,
+                "allowedScopes": d.allowed_scopes,
+                "minTier": d.min_tier.as_str(),
+                "body": d.body,
+                "status": m_opt.as_ref().map(|m| m.status.as_db_str()).unwrap_or_else(|| d.status.as_db_str()),
+                "origin": d.origin.as_str(),
+                "scopeKey": m_opt.as_ref().map(|m| m.scope_key.as_str()).unwrap_or("manual"),
+                "sourceTaintFlags": m_opt.as_ref().map(|m| m.source_taint_flags).unwrap_or(0),
+                "cleanValidations": m_opt.as_ref().map(|m| m.clean_validations).unwrap_or(0),
+                "uses": m_opt.as_ref().map(|m| m.uses).unwrap_or(0),
+                "successes": m_opt.as_ref().map(|m| m.successes).unwrap_or(0),
+                "failures": m_opt.as_ref().map(|m| m.failures).unwrap_or(0),
+                "updatedAt": m_opt.as_ref().map(|m| m.updated_at).unwrap_or(0),
+            }))),
+            (None, Some(m)) => Ok(Some(serde_json::json!({
+                "slug": m.slug,
+                "name": m.slug,
+                "description": "",
+                "triggers": [],
+                "allowedScopes": [m.scope_key],
+                "minTier": "MEMBER",
+                "body": "",
+                "status": m.status.as_db_str(),
+                "origin": m.origin.as_str(),
+                "scopeKey": m.scope_key,
+                "sourceTaintFlags": m.source_taint_flags,
+                "cleanValidations": m.clean_validations,
+                "uses": m.uses,
+                "successes": m.successes,
+                "failures": m.failures,
+                "updatedAt": m.updated_at,
+            }))),
+            (None, None) => Ok(None),
+        }
+    })
+    .await;
+
+    match res {
+        Ok(Ok(Some(val))) => Json(val).into_response(),
+        Ok(Ok(None)) => err_json(StatusCode::NOT_FOUND, "skill not found"),
+        Ok(Err(e)) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e),
+        Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+struct SkillAdminActionBody {
+    action: String,
+}
+
+async fn handle_admin_skill_action(
+    State(state): State<Arc<WebAppState>>,
+    Path(slug): Path<String>,
+    Json(body): Json<SkillAdminActionBody>,
+) -> Response {
+    if !state.auth.allow_mutations {
+        return err_json(StatusCode::FORBIDDEN, "admin mutations are disabled");
+    }
+    let clean_slug = match crate::skills::registry::sanitize_skill_slug(&slug) {
+        Ok(s) => s,
+        Err(e) => return err_json(StatusCode::BAD_REQUEST, e),
+    };
+    let registry = state
+        .engine_slot
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map(|e| e.skill_registry())
+        .unwrap_or_default();
+    let mem = Arc::clone(&state.memory);
+    let action = body.action.clone();
+    let now = now_epoch_ms();
+    let res = tokio::task::spawn_blocking(move || -> Result<crate::memory::store::SkillMetricRow, String> {
+        let updated = mem
+            .apply_skill_admin_action(&clean_slug, &action, now)
+            .map_err(|e| e.to_string())?;
+        let _ = registry.sync_distilled_status_on_disk(&updated.slug, updated.status);
+        Ok(updated)
+    })
+    .await;
+
+    match res {
+        Ok(Ok(row)) => Json(serde_json::json!({
+            "ok": true,
+            "skill": row,
+        }))
+        .into_response(),
+        Ok(Err(e)) => err_json(StatusCode::BAD_REQUEST, e),
         Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
 }

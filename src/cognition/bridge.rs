@@ -207,12 +207,12 @@ impl AgentToolExecutor for BridgedToolExecutor {
         &self,
         tool_name: &str,
         arguments: serde_json::Value,
-        _ctx: &AgentToolContext,
+        ctx: &AgentToolContext,
         cancel: CancellationToken,
     ) -> Result<String, String> {
         match self
             .inner
-            .execute(tool_name, arguments, &self.call_ctx, cancel)
+            .execute_with_taint(tool_name, arguments, &self.call_ctx, ctx.taint, cancel)
             .await
         {
             Ok(out) if self.wrap_xml => Ok(format!(

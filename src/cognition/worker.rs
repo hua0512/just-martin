@@ -113,6 +113,8 @@ pub struct SlowWorker {
     embedding: Option<Arc<dyn EmbeddingSeam>>,
     mcp: Option<Arc<McpGateway>>,
     tts: Arc<std::sync::RwLock<Option<Arc<dyn crate::core::seams::TtsSeam>>>>,
+    sandbox: Arc<std::sync::RwLock<Option<Arc<dyn crate::core::seams::SandboxSeam>>>>,
+    skills: Arc<std::sync::RwLock<crate::skills::registry::SkillRegistry>>,
     adapters: AdapterRegistry,
     tool_executor: Arc<SandboxedToolExecutor>,
     content_limits: std::sync::RwLock<ContentLimits>,
@@ -129,6 +131,10 @@ impl SlowWorker {
     ) -> Self {
         let adapters = AdapterRegistry::new();
         let tts = Arc::new(std::sync::RwLock::new(None));
+        let sandbox = Arc::new(std::sync::RwLock::new(None));
+        let skills = Arc::new(std::sync::RwLock::new(
+            crate::skills::registry::SkillRegistry::default(),
+        ));
         let tool_executor = Arc::new(
             SandboxedToolExecutor::with_seams(
                 firewall.clone(),
@@ -137,6 +143,9 @@ impl SlowWorker {
                 None,
             )
             .with_tts_slot(Arc::clone(&tts))
+            .with_sandbox_slot(Arc::clone(&sandbox))
+            .with_skills_slot(Arc::clone(&skills))
+            .with_llm_seam(Some(Arc::clone(&llm)))
             .with_adapter_registry(adapters.clone()),
         );
         Self {
@@ -148,6 +157,8 @@ impl SlowWorker {
             embedding: None,
             mcp: None,
             tts,
+            sandbox,
+            skills,
             adapters,
             tool_executor,
             content_limits: std::sync::RwLock::new(ContentLimits::default()),
@@ -246,6 +257,34 @@ impl SlowWorker {
         self.tts.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
+    pub fn with_sandbox_seam(
+        self,
+        sandbox: Option<Arc<dyn crate::core::seams::SandboxSeam>>,
+    ) -> Self {
+        self.swap_sandbox_seam(sandbox);
+        self
+    }
+
+    pub fn swap_sandbox_seam(&self, sandbox: Option<Arc<dyn crate::core::seams::SandboxSeam>>) {
+        *self.sandbox.write().unwrap_or_else(|e| e.into_inner()) = sandbox;
+    }
+
+    pub fn sandbox_seam(&self) -> Option<Arc<dyn crate::core::seams::SandboxSeam>> {
+        self.sandbox
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub fn with_skill_registry(self, registry: crate::skills::registry::SkillRegistry) -> Self {
+        *self.skills.write().unwrap_or_else(|e| e.into_inner()) = registry;
+        self
+    }
+
+    pub fn skill_registry(&self) -> crate::skills::registry::SkillRegistry {
+        self.skills.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
     fn rebuild_tool_executor(&mut self) {
         self.tool_executor = Arc::new(
             SandboxedToolExecutor::with_all_seams(
@@ -256,6 +295,9 @@ impl SlowWorker {
                 self.mcp.clone(),
             )
             .with_tts_slot(Arc::clone(&self.tts))
+            .with_sandbox_slot(Arc::clone(&self.sandbox))
+            .with_skills_slot(Arc::clone(&self.skills))
+            .with_llm_seam(Some(Arc::clone(&self.llm)))
             .with_adapter_registry(self.adapters.clone()),
         );
     }
@@ -347,10 +389,45 @@ impl SlowWorker {
         } else {
             req.complexity
         };
-        let target_tier = effective_complexity.llm_tier();
-        let step_budget = match effective_complexity {
-            TaskComplexity::FastTool => self.fast_tool_max_steps,
-            TaskComplexity::DeepPlan => self.max_tool_steps,
+
+        // Progressive SKILL.md discovery & Strong -> Fast routing (RFC-0005 §5.2):
+        // Load ONLY compact matching skill titles + <=160 char descriptions (zero Zone 1 bloat).
+        // When a proven ACTIVE skill strongly matches a non-artifact DeepPlan goal, route directly
+        // to `LlmTier::FastTools` instead of escalating to `PlannerStrong`!
+        let matched_skills = {
+            let reg = self.skill_registry();
+            let mem_sk = Arc::clone(&self.memory);
+            let sc_sk = req.scope.clone();
+            let tier_sk = req.effective_tier;
+            let goal_sk = req.goal.clone();
+            tokio::task::spawn_blocking(move || {
+                reg.match_active_skills(&sc_sk, tier_sk, &goal_sk, Some(&mem_sk), 4)
+            })
+            .await
+            .unwrap_or_default()
+        };
+        let routed_skill_slug: Option<String> = if !req.is_artifact
+            && effective_complexity == TaskComplexity::DeepPlan
+        {
+            matched_skills
+                .first()
+                .filter(|s| s.match_score >= 3)
+                .map(|s| s.slug.clone())
+        } else {
+            None
+        };
+        let target_tier = if routed_skill_slug.is_some() {
+            crate::core::types::LlmTier::FastTools
+        } else {
+            effective_complexity.llm_tier()
+        };
+        let step_budget = if routed_skill_slug.is_some() {
+            self.max_tool_steps.clamp(3, 6)
+        } else {
+            match effective_complexity {
+                TaskComplexity::FastTool => self.fast_tool_max_steps,
+                TaskComplexity::DeepPlan => self.max_tool_steps,
+            }
         };
         let search_depth = match effective_complexity {
             TaskComplexity::FastTool => SearchDepth::Basic,
@@ -456,6 +533,16 @@ impl SlowWorker {
         }
         if !fetched_docs.is_empty() {
             context_parts.push(fetched_docs.join("\n\n"));
+        }
+        if let Some(skill_index) =
+            crate::skills::registry::SkillRegistry::format_progressive_index(&matched_skills)
+        {
+            context_parts.push(skill_index);
+        }
+        if let Some(ref slug) = routed_skill_slug {
+            context_parts.push(format!(
+                "<skill_routing_hint>Proven active skill `{slug}` matches this goal; call load_skill(\"{slug}\") and follow its SOP concisely.</skill_routing_hint>"
+            ));
         }
         let worker_context = context_parts.join("\n\n");
 
@@ -630,6 +717,73 @@ impl SlowWorker {
                     tools = ?out.tools_called,
                     "slow worker completed via multi-step tool loop"
                 );
+                // Track skill usage & auto-deprecation + persist PlannerStrong trajectories for Mem^p!
+                let mut used_skills = scoped_executor.loaded_skills();
+                if let Some(ref slug) = routed_skill_slug
+                    && !used_skills.contains(slug)
+                {
+                    used_skills.push(slug.clone());
+                }
+                if !used_skills.is_empty() {
+                    let mem_m = Arc::clone(&self.memory);
+                    let reg_m = self.skill_registry();
+                    let sc_m = req.scope.clone();
+                    let sc_key = req.scope.to_key();
+                    let can_validate_candidate = out.final_taint.is_clean()
+                        && req.scope.is_private()
+                        && req.effective_tier == TrustTier::Owner;
+                    let taint_bits = out.final_taint.bits();
+                    let ts_m = now_ms();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        for slug in used_skills {
+                            if let Ok(true) = mem_m.record_skill_outcome(&slug, true, ts_m) {
+                                let _ = reg_m.sync_distilled_status_on_disk(
+                                    &slug,
+                                    crate::memory::store::SkillStatus::Deprecated,
+                                );
+                            }
+                            if can_validate_candidate
+                                && let Ok(Some(metric)) = mem_m.get_skill_metric(&slug)
+                                && metric.origin == crate::memory::store::SkillOrigin::Distilled
+                                && metric.status == crate::memory::store::SkillStatus::Candidate
+                                && metric.scope_key == sc_key
+                                && let Ok(Some(updated)) = mem_m
+                                    .record_skill_clean_validation(&slug, &sc_m, taint_bits, ts_m)
+                                && updated.status == crate::memory::store::SkillStatus::Active
+                            {
+                                let _ = reg_m.sync_distilled_status_on_disk(
+                                    &slug,
+                                    crate::memory::store::SkillStatus::Active,
+                                );
+                            }
+                        }
+                    })
+                    .await;
+                }
+                if target_tier == crate::core::types::LlmTier::Strong
+                    && out.tools_called.len() >= 2
+                {
+                    let live_sources =
+                        collect_live_sources(&req.source_event_ids, &req.trigger_event_id);
+                    let traj = crate::memory::store::NewSkillTrajectory {
+                        scope: req.scope.clone(),
+                        run_id: req.task_id.clone(),
+                        goal: req.goal.clone(),
+                        tools: out.tools_called.clone(),
+                        final_summary: out.text.clone(),
+                        tier: target_tier.as_str().to_string(),
+                        taint_flags: out.final_taint.bits(),
+                        status: "COMPLETED".to_string(),
+                        had_negative_followup: false,
+                        source_event_ids: live_sources,
+                    };
+                    let mem_t = Arc::clone(&self.memory);
+                    let ts_t = now_ms();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        mem_t.record_skill_trajectory(&traj, ts_t)
+                    })
+                    .await;
+                }
                 (out.text, out.usage)
             }
             Err(SeamError::Llm(msg)) if msg.contains("run_tool_loop not implemented") => {
@@ -697,6 +851,30 @@ impl SlowWorker {
                     } else {
                         "FAILED"
                     };
+                    if !cancel.is_cancelled() {
+                        let mut failed_skills = scoped_executor.loaded_skills();
+                        if let Some(ref slug) = routed_skill_slug
+                            && !failed_skills.contains(slug)
+                        {
+                            failed_skills.push(slug.clone());
+                        }
+                        if !failed_skills.is_empty() {
+                            let mem_m = Arc::clone(&self.memory);
+                            let reg_m = self.skill_registry();
+                            let ts_m = now_ms();
+                            let _ = tokio::task::spawn_blocking(move || {
+                                for slug in failed_skills {
+                                    if let Ok(true) = mem_m.record_skill_outcome(&slug, false, ts_m) {
+                                        let _ = reg_m.sync_distilled_status_on_disk(
+                                            &slug,
+                                            crate::memory::store::SkillStatus::Deprecated,
+                                        );
+                                    }
+                                }
+                            })
+                            .await;
+                        }
+                    }
                     self.finish_task_status(&req.task_id, st, None).await;
                     return Err(Box::new(e));
                 }
@@ -1217,22 +1395,37 @@ impl SlowWorker {
 }
 
 /// Checks whether a `<recent_dialogue>` snippet in a private DM contains ONLY lines from the
-/// verified Owner or the bot itself (no third-party / webhook / untrusted lines).
+/// verified Owner or clean Owner-turn bot replies (no third-party / webhook / forwarded / untrusted lines).
 fn dialogue_is_pure_owner_dm(dialogue: &str, owner_actor_id: &str) -> bool {
-    if dialogue.contains("untrusted_webhook") || dialogue.contains("forwarded") {
+    let lower = dialogue.to_ascii_lowercase();
+    if lower.contains("untrusted_webhook")
+        || lower.contains("forwarded")
+        || lower.contains("assistant[untrusted]")
+    {
         return false;
     }
-    let owner_tag = format!("@{owner_actor_id}");
+    let owner_paren = format!("(@{owner_actor_id})");
+    let owner_at = format!("@{owner_actor_id}");
     for line in dialogue.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
         }
-        if !(trimmed.contains(&owner_tag)
-            || trimmed.contains("just-martin")
-            || trimmed.starts_with("[bot")
-            || trimmed.starts_with("Martin:"))
-        {
+        let Some(speaker) = trimmed
+            .split_once(": ")
+            .map(|(s, _)| s)
+            .or_else(|| trimmed.strip_suffix(':'))
+        else {
+            return false;
+        };
+        let clean_speaker = speaker == "assistant"
+            || speaker == "Martin"
+            || speaker == "just-martin"
+            || speaker.starts_with("[bot")
+            || speaker == owner_actor_id
+            || speaker == owner_at
+            || speaker.ends_with(&owner_paren);
+        if !clean_speaker {
             return false;
         }
     }

@@ -932,3 +932,50 @@ CREATE TABLE IF NOT EXISTS artifacts (
 
 CREATE INDEX IF NOT EXISTS idx_artifacts_scope_created
   ON artifacts(scope, created_at DESC);
+
+-- ============================================================================
+-- 10. Phase 3: Declarative SKILL.md Metrics & Taint-Safe Mem^p Trajectories
+-- ============================================================================
+CREATE TABLE IF NOT EXISTS skill_metrics (
+  slug                  TEXT PRIMARY KEY,
+  status                TEXT NOT NULL CHECK (status IN ('CANDIDATE', 'ACTIVE', 'DEPRECATED', 'REJECTED')),
+  origin                TEXT NOT NULL CHECK (origin IN ('manual', 'distilled')),
+  scope_key             TEXT NOT NULL DEFAULT 'global',
+  source_taint_flags    INTEGER NOT NULL DEFAULT 0,
+  clean_validations     INTEGER NOT NULL DEFAULT 0,
+  uses                  INTEGER NOT NULL DEFAULT 0,
+  successes             INTEGER NOT NULL DEFAULT 0,
+  failures              INTEGER NOT NULL DEFAULT 0,
+  source_event_ids_json TEXT NOT NULL DEFAULT '[]',
+  file_path             TEXT NOT NULL DEFAULT '',
+  created_at            INTEGER NOT NULL,
+  updated_at            INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_skill_metrics_status_scope
+  ON skill_metrics(status, scope_key, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS skill_trajectories (
+  trajectory_id         TEXT PRIMARY KEY,
+  scope                 TEXT NOT NULL CHECK (
+                          scope LIKE 'group/%/%' OR scope LIKE 'private/%/%'
+                        ),
+  run_id                TEXT NOT NULL,
+  goal                  TEXT NOT NULL,
+  tools_json            TEXT NOT NULL DEFAULT '[]',
+  tool_count            INTEGER NOT NULL DEFAULT 0,
+  final_summary         TEXT NOT NULL DEFAULT '',
+  tier                  TEXT NOT NULL DEFAULT 'planner_strong',
+  taint_flags           INTEGER NOT NULL DEFAULT 0,
+  status                TEXT NOT NULL CHECK (status IN ('COMPLETED', 'FAILED', 'CANCELLED')),
+  had_negative_followup INTEGER NOT NULL DEFAULT 0,
+  distilled_slug        TEXT,
+  source_event_ids_json TEXT NOT NULL DEFAULT '[]',
+  created_at            INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_skill_traj_pending
+  ON skill_trajectories(status, tier, taint_flags, had_negative_followup, created_at DESC)
+  WHERE distilled_slug IS NULL;
+CREATE INDEX IF NOT EXISTS idx_skill_traj_scope
+  ON skill_trajectories(scope, created_at DESC);

@@ -1454,6 +1454,71 @@ impl TelemetryBudgetConfig {
     }
 }
 
+/// Optional isolated compute sandbox configuration (`SandboxSeam`, RFC-0005 §5.1; disabled by default).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SandboxConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    /// Backend kind: `"docker"`, `"e2b"`, or `"daytona"`.
+    #[serde(default)]
+    pub backend: Option<String>,
+    /// Cloud sandbox HTTP API endpoint (required for `"e2b"` / `"daytona"`).
+    #[serde(default)]
+    pub endpoint: Option<String>,
+    /// Env var supplying API key for `"e2b"` / `"daytona"`.
+    #[serde(default)]
+    pub api_key_env: Option<String>,
+    /// Container image (Docker, e.g. `"python:3.12-slim"`) or template ID (E2B / Daytona).
+    #[serde(default)]
+    pub image_or_template: Option<String>,
+    /// Base directory for per-scope local sandbox workspaces (default `"data/sandboxes"`).
+    #[serde(default)]
+    pub workspace_root: Option<String>,
+    #[serde(default = "default_sandbox_timeout_secs")]
+    pub timeout_secs: u64,
+    #[serde(default = "default_sandbox_memory_mb")]
+    pub memory_mb: u32,
+    #[serde(default = "default_sandbox_cpus")]
+    pub cpus: f32,
+    #[serde(default = "default_sandbox_pids_limit")]
+    pub pids_limit: u32,
+    /// When true, Owner private DMs may explicitly request `--network=bridge` under CaMeL control.
+    #[serde(default)]
+    pub allow_owner_network_egress: bool,
+}
+
+fn default_sandbox_timeout_secs() -> u64 {
+    30
+}
+fn default_sandbox_memory_mb() -> u32 {
+    256
+}
+fn default_sandbox_cpus() -> f32 {
+    1.0
+}
+fn default_sandbox_pids_limit() -> u32 {
+    64
+}
+
+impl Default for SandboxConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            backend: None,
+            endpoint: None,
+            api_key_env: None,
+            image_or_template: None,
+            workspace_root: None,
+            timeout_secs: default_sandbox_timeout_secs(),
+            memory_mb: default_sandbox_memory_mb(),
+            cpus: default_sandbox_cpus(),
+            pids_limit: default_sandbox_pids_limit(),
+            allow_owner_network_egress: false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ModelQuirksConfig {
@@ -1465,6 +1530,9 @@ pub struct ModelQuirksConfig {
     /// Optional telemetry retention, cache-hit alert floor, and daily USD budget guardrails (RFC-0004 Pillar 2).
     #[serde(default)]
     pub telemetry: TelemetryBudgetConfig,
+    /// Optional isolated compute sandbox (`SandboxSeam`, RFC-0005 §5.1; disabled by default).
+    #[serde(default)]
+    pub sandbox: SandboxConfig,
     /// Reusable custom gateway definitions (One API / New API / OpenRouter / LiteLLM / local vLLM & Ollama).
     #[serde(default)]
     pub gateways: HashMap<String, GatewayConfig>,

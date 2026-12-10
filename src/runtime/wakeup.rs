@@ -763,6 +763,29 @@ async fn dispatch_single_wakeup_job(
                     tracing::warn!(error = %e, "wakeup_bus OfflineMaintenance dreaming run failed");
                 }
             }
+            // Strictly separate background Mem^p Strong->Fast trajectory distillation pass
+            // (never stuffed into the 4096-token DreamingRunner Markdown call, RFC-0005 §5.2).
+            if !cancel.is_cancelled() {
+                let distiller = crate::skills::registry::SkillDistiller::new(
+                    Arc::clone(&engine.memory),
+                    Arc::clone(&engine.llm),
+                    engine.skill_registry(),
+                )
+                .with_telemetry(engine.telemetry());
+                match distiller.distill_pending_once(4, cancel.clone()).await {
+                    Ok(out) if !out.distilled_slugs.is_empty() => {
+                        tracing::info!(
+                            distilled = ?out.distilled_slugs,
+                            inspected = out.inspected,
+                            "wakeup_bus Mem^p skill distillation complete"
+                        );
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        tracing::warn!(error = %e, "wakeup_bus Mem^p skill distillation failed");
+                    }
+                }
+            }
             let _ = complete_job_async(&engine.memory, &job.job_id, None, next_cron, now).await;
         }
     }

@@ -214,6 +214,24 @@ pub trait ToolExecutor: Send + Sync {
         cancel: CancellationToken,
     ) -> Result<String, String>;
 
+    /// Executes a tool with the live parent CaMeL [`martin_kernel::TaintFlags`] from
+    /// `martin_agent::AgentLoopRunner` (used by `spawn_subagent` to propagate parent taint into children).
+    async fn execute_with_taint(
+        &self,
+        tool_name: &str,
+        arguments: serde_json::Value,
+        ctx: &ToolCallContext,
+        _current_taint: martin_kernel::TaintFlags,
+        cancel: CancellationToken,
+    ) -> Result<String, String> {
+        self.execute(tool_name, arguments, ctx, cancel).await
+    }
+
+    /// Returns any `SKILL.md` slugs lazily loaded via `load_skill` during this task execution.
+    fn loaded_skills(&self) -> Vec<String> {
+        Vec::new()
+    }
+
     /// True once a side-effecting tool (e.g. `schedule_reminder` or mutating MCP call) has committed
     /// or been pessimistically dispatched in this execution.
     fn has_committed_side_effects(&self) -> bool {
@@ -525,4 +543,71 @@ pub struct TtsOutput {
 pub trait TtsSeam: Send + Sync {
     fn provider_id(&self) -> &str;
     async fn synthesize(&self, req: TtsRequest) -> Result<TtsOutput, SeamError>;
+}
+
+/// Network isolation level for [`SandboxSeam::exec`] (RFC-0005 §5.1).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SandboxNetworkPolicy {
+    /// Default air-gapped compute (`--network=none`), safe for untrusted group CSV/chart tasks.
+    #[default]
+    None,
+    /// Controlled bridge egress (`--network=bridge`), restricted strictly to Owner DM + CaMeL gate.
+    Bridge,
+}
+
+/// Command execution request for [`SandboxSeam`].
+#[derive(Debug, Clone)]
+pub struct SandboxExecRequest {
+    pub scope: ActiveScope,
+    pub command: String,
+    pub stdin: Option<String>,
+    pub timeout: Duration,
+    pub network: SandboxNetworkPolicy,
+    pub cancel: CancellationToken,
+}
+
+/// Bounded command execution output returned by [`SandboxSeam::exec`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SandboxExecOutput {
+    pub exit_code: i32,
+    pub stdout: String,
+    pub stderr: String,
+    pub duration_ms: u64,
+    pub timed_out: bool,
+}
+
+/// Seam 8: Opt-in Pluggable Isolated Compute (`SandboxSeam`, RFC-0005 §5.1; disabled by default).
+/// Implemented by zero-container Remote Cloud APIs (E2B / Daytona) or hardened Local Docker
+/// (`--read-only --cap-drop=ALL --security-opt=no-new-privileges --pids-limit=64 --memory=256m --cpus=1 --network=none`).
+#[async_trait]
+pub trait SandboxSeam: Send + Sync {
+    fn backend_id(&self) -> &str;
+
+    async fn exec(&self, req: SandboxExecRequest) -> Result<SandboxExecOutput, SeamError>;
+
+    async fn read_file(
+        &self,
+        scope: &ActiveScope,
+        rel_path: &str,
+        max_bytes: usize,
+        cancel: CancellationToken,
+    ) -> Result<Vec<u8>, SeamError>;
+
+    async fn write_file(
+        &self,
+        scope: &ActiveScope,
+        rel_path: &str,
+        bytes: &[u8],
+        cancel: CancellationToken,
+    ) -> Result<(), SeamError>;
+
+    async fn export_artifact(
+        &self,
+        scope: &ActiveScope,
+        rel_path: &str,
+        max_bytes: usize,
+        cancel: CancellationToken,
+    ) -> Result<Vec<u8>, SeamError>;
 }

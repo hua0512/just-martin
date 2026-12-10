@@ -176,6 +176,13 @@ impl ScopedMemoryStore {
                             &event.event_id,
                         )?;
                     pre_recall_unlink_paths.append(&mut art_paths);
+                    let mut skill_paths =
+                        super::skills::purge_skills_and_trajectories_for_recalled_event_in_tx(
+                            &tx,
+                            &scope_key,
+                            &event.event_id,
+                        )?;
+                    pre_recall_unlink_paths.append(&mut skill_paths);
                     redact_worker_folds_for_event(&tx, &scope_key, &event.event_id, rec_ts)?;
                     redact_reply_quotes_for_event(&tx, &scope_key, &event.event_id, None)?;
                 }
@@ -880,6 +887,13 @@ impl ScopedMemoryStore {
                         target_event_id,
                     )?;
                 unlink_paths.append(&mut artifact_paths);
+                let mut skill_paths =
+                    super::skills::purge_skills_and_trajectories_for_recalled_event_in_tx(
+                        &tx,
+                        &scope_key,
+                        target_event_id,
+                    )?;
+                unlink_paths.append(&mut skill_paths);
                 let _ = super::approvals::cancel_approvals_for_recalled_event_in_tx(
                     &tx,
                     &scope_key,
@@ -971,6 +985,13 @@ impl ScopedMemoryStore {
                     now_ts,
                 )?;
                 if requester_filter.is_none() {
+                    let mut skill_paths =
+                        super::skills::purge_skills_and_trajectories_for_recalled_event_in_tx(
+                            &tx,
+                            &scope_key,
+                            target_event_id,
+                        )?;
+                    unlink_paths.append(&mut skill_paths);
                     redact_worker_folds_for_event(&tx, &scope_key, target_event_id, now_ts)?;
                     let jargon_touched = crate::memory::jargon::scrub_jargon_for_event_in_conn(
                         &tx,
@@ -1550,7 +1571,7 @@ impl ScopedMemoryStore {
             let max_seq = as_of_seq.unwrap_or(i64::MAX);
             let fetch_limit = (max_messages + exclude_event_ids.len() + 4) as i64;
             let mut stmt = conn.prepare(
-                "SELECT event_id, event_type, COALESCE(actor_name, actor_id), actor_id, text_content, payload_json
+                "SELECT event_id, event_type, COALESCE(actor_name, actor_id), actor_id, text_content, payload_json, trust_tier
                  FROM events
                  WHERE scope = ?1 AND seq <= ?2 AND recalled_at IS NULL
                    AND event_type IN ('message', 'bot_reply', 'bot_followup', 'external_self_msg')
@@ -1567,13 +1588,15 @@ impl ScopedMemoryStore {
                     r.get::<_, String>(3)?,
                     r.get::<_, Option<String>>(4)?,
                     r.get::<_, String>(5)?,
+                    r.get::<_, String>(6)?,
                 ))
             })?;
             for row in rows {
                 if lines.len() >= max_messages {
                     break;
                 }
-                let (eid, ev_type, actor_name, actor_id, text_opt, payload_json) = row?;
+                let (eid, ev_type, actor_name, actor_id, text_opt, payload_json, trust_tier) =
+                    row?;
                 if exclude_event_ids.iter().any(|x| x == &eid) {
                     continue;
                 }
@@ -1589,11 +1612,16 @@ impl ScopedMemoryStore {
                     continue;
                 }
                 let clipped: String = compact.chars().take(180).collect();
-                let speaker = if ev_type == "bot_reply"
-                    || ev_type == "bot_followup"
-                    || ev_type == "external_self_msg"
-                {
-                    "assistant".to_string()
+                let speaker = if ev_type == "external_self_msg" {
+                    "assistant[untrusted]".to_string()
+                } else if ev_type == "bot_reply" || ev_type == "bot_followup" {
+                    if trust_tier == "OWNER" {
+                        "assistant".to_string()
+                    } else {
+                        // Autonomous wakeup/webhook/reminder replies are persisted at <= TRUSTED
+                        // and must stay distinguishable from clean direct Owner-DM turns!
+                        "assistant[untrusted]".to_string()
+                    }
                 } else if actor_id.is_empty() || actor_name == actor_id {
                     actor_name
                 } else {

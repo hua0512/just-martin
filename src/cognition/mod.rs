@@ -649,6 +649,34 @@ impl SocialEngine {
         self.slow_worker.tts_seam()
     }
 
+    /// Attaches the opt-in [`crate::core::seams::SandboxSeam`] (8th trait seam; disabled by default).
+    pub fn with_sandbox_seam(
+        mut self,
+        sandbox: Option<Arc<dyn crate::core::seams::SandboxSeam>>,
+    ) -> Self {
+        self.slow_worker = self.slow_worker.with_sandbox_seam(sandbox);
+        self
+    }
+
+    /// Atomically swaps the live [`crate::core::seams::SandboxSeam`] on hot-reload.
+    pub fn swap_sandbox_seam(&self, sandbox: Option<Arc<dyn crate::core::seams::SandboxSeam>>) {
+        self.slow_worker.swap_sandbox_seam(sandbox);
+    }
+
+    pub fn sandbox_seam(&self) -> Option<Arc<dyn crate::core::seams::SandboxSeam>> {
+        self.slow_worker.sandbox_seam()
+    }
+
+    /// Configures the declarative `SKILL.md` progressive-disclosure registry (`manual/` + `distilled/`).
+    pub fn with_skill_registry(mut self, registry: crate::skills::registry::SkillRegistry) -> Self {
+        self.slow_worker = self.slow_worker.with_skill_registry(registry);
+        self
+    }
+
+    pub fn skill_registry(&self) -> crate::skills::registry::SkillRegistry {
+        self.slow_worker.skill_registry()
+    }
+
     pub fn embedding_seam(&self) -> Option<Arc<dyn EmbeddingSeam>> {
         self.embedding.clone()
     }
@@ -1666,6 +1694,18 @@ impl SocialEngine {
             }) => ActorStanceTag::from_db(choice),
             _ => ActorStanceTag::Neutral,
         };
+        if persist_events
+            && !shadow
+            && matches!(stance_choice, ActorStanceTag::Annoyed | ActorStanceTag::Guarded)
+        {
+            let mem_neg = Arc::clone(&self.memory);
+            let sc_neg = frame.scope.clone();
+            let since = now_ts.saturating_sub(15 * 60 * 1_000);
+            let _ = tokio::task::spawn_blocking(move || {
+                mem_neg.mark_recent_trajectory_negative_followup(&sc_neg, since)
+            })
+            .await;
+        }
         let mut new_stance_opt = None;
         if stance_choice != ActorStanceTag::Neutral {
             // Pass UNDECAYED `raw_st` + `st_turns` to prevent double decay!

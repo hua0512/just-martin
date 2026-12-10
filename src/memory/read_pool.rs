@@ -791,6 +791,17 @@ impl WebReadPool {
     ) -> Result<Vec<crate::memory::store::ArtifactRow>, MemoryError> {
         self.with_readonly(|conn| crate::memory::store::list_artifacts_conn(conn, scope_filter, limit))
     }
+
+    pub fn query_skill_metrics(
+        &self,
+        scope_filter: Option<&str>,
+        status_filter: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<crate::memory::store::SkillMetricRow>, MemoryError> {
+        self.with_readonly(|conn| {
+            crate::memory::store::list_skill_metrics_conn(conn, scope_filter, status_filter, limit)
+        })
+    }
 }
 
 #[cfg(test)]

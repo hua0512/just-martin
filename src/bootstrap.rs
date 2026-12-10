@@ -108,6 +108,7 @@ pub struct ModelSuite {
     pub live_llm: bool,
     pub asr: Option<Arc<dyn AsrSeam>>,
     pub tts: Option<Arc<dyn crate::core::seams::TtsSeam>>,
+    pub sandbox: Option<Arc<dyn crate::core::seams::SandboxSeam>>,
     pub search: Option<Arc<dyn SearchSeam>>,
     pub embedding: Option<Arc<dyn EmbeddingSeam>>,
     pub telemetry_config: TelemetryBudgetConfig,
@@ -142,6 +143,7 @@ impl ModelSuite {
             live_llm: false,
             asr: None,
             tts: None,
+            sandbox: None,
             search: None,
             embedding: None,
             telemetry_config: TelemetryBudgetConfig::default().sanitized(),
@@ -176,6 +178,7 @@ impl ModelSuite {
             live_llm: true,
             asr: None,
             tts: None,
+            sandbox: None,
             search: None,
             embedding: None,
             telemetry_config: TelemetryBudgetConfig::default().sanitized(),
@@ -196,6 +199,7 @@ impl ModelSuite {
         } = build_llm(cfg_ref, is_example_fallback);
         let asr = build_asr(cfg_ref, is_example_fallback);
         let tts = build_tts(cfg_ref, is_example_fallback);
+        let sandbox = build_sandbox(cfg_ref, is_example_fallback);
         let search = build_search(cfg_ref);
         let embedding = build_embedding(cfg_ref, is_example_fallback);
         let telemetry_config = quirks_config
@@ -213,11 +217,24 @@ impl ModelSuite {
             live_llm,
             asr,
             tts,
+            sandbox,
             search,
             embedding,
             telemetry_config,
         }
     }
+}
+
+/// Builds opt-in [`crate::core::seams::SandboxSeam`] from `sandbox` in `model-quirks.json` (default OFF).
+pub fn build_sandbox(
+    cfg: Option<&ModelQuirksConfig>,
+    is_example_fallback: bool,
+) -> Option<Arc<dyn crate::core::seams::SandboxSeam>> {
+    if is_example_fallback {
+        return None;
+    }
+    let cfg = cfg?;
+    crate::skills::sandbox::build_sandbox_seam_from_config(&cfg.sandbox, env_non_empty)
 }
 
 /// Builds opt-in [`crate::core::seams::TtsSeam`] from `roles.tts` in `model-quirks.json` (default OFF).
@@ -961,6 +978,8 @@ impl HotReloader {
             }
             let new_tts = build_tts(Some(&cfg), is_example);
             self.engine.swap_tts_seam(new_tts);
+            let new_sandbox = build_sandbox(Some(&cfg), is_example);
+            self.engine.swap_sandbox_seam(new_sandbox);
         }
 
         let fresh_persona = crate::persona::PersonaRegistry::load_or_fallback(
