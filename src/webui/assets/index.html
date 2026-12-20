@@ -1,0 +1,439 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Just-Martin Ops Console</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="dot" id="sse-dot" title="SSE stream status"></span>
+      <strong>Just-Martin</strong>
+      <span class="badge" id="mode-badge">offline</span>
+      <span class="badge warn hidden" id="budget-alert-badge">Budget Exceeded</span>
+      <span class="badge warn hidden" id="cache-alert-badge">Low Cache Hit</span>
+    </div>
+    <nav class="tabs" id="nav-tabs">
+      <button type="button" class="tab active" data-tab="overview">Overview &amp; Cost</button>
+      <button type="button" class="tab" data-tab="webchat">WebChat &amp; Setup</button>
+      <button type="button" class="tab" data-tab="traces">Traces</button>
+      <button type="button" class="tab" data-tab="gate">Gate Labeller</button>
+      <button type="button" class="tab" data-tab="scopes">Scopes &amp; Masks</button>
+      <button type="button" class="tab" data-tab="facts">Facts &amp; Conflicts</button>
+      <button type="button" class="tab" data-tab="approvals">Approvals &amp; Artifacts</button>
+      <button type="button" class="tab" data-tab="jargon">Jargon</button>
+      <button type="button" class="tab" data-tab="reminders">Reminders</button>
+      <button type="button" class="tab" data-tab="config">Config &amp; Persona</button>
+    </nav>
+    <div class="top-actions">
+      <button type="button" class="btn ghost" id="hot-reload-btn" title="Hot-reload model-quirks.json, ContentLimits &amp; scope masks">Reload Config</button>
+      <button type="button" class="btn ghost" id="refresh-btn">Refresh</button>
+      <button type="button" class="btn ghost hidden" id="logout-btn">Logout</button>
+    </div>
+  </header>
+
+  <main class="container">
+    <div id="toast" class="toast hidden"></div>
+
+    <!-- Login View -->
+    <section id="login-view" class="panel login-card hidden">
+      <h1>Operator Authentication</h1>
+      <p class="muted">
+        Enter the loopback one-time token printed in stderr (or <code>JUST_MARTIN_WEBUI_TOKEN</code>).
+        Session is stored in an <code>HttpOnly; SameSite=Strict</code> cookie.
+      </p>
+      <form id="login-form">
+        <label for="token-input">Access Token</label>
+        <input id="token-input" type="password" autocomplete="current-password" placeholder="Paste access token..." required>
+        <div class="row">
+          <button type="submit" class="btn primary">Sign In</button>
+          <span id="login-error" class="err-text"></span>
+        </div>
+      </form>
+    </section>
+
+    <!-- Main App Views -->
+    <div id="app-views" class="hidden">
+      <!-- Tab 1: Overview & Cost -->
+      <section class="tab-panel" data-panel="overview">
+        <div class="kpi-grid" id="kpi-grid"></div>
+        <div class="split-2">
+          <div class="panel">
+            <div class="panel-head">
+              <h2>7-Day Cost &amp; Cache Hit</h2>
+              <span class="muted" id="chart-meta"></span>
+            </div>
+            <div id="cost-chart" class="chart-wrap"></div>
+          </div>
+          <div class="panel">
+            <div class="panel-head">
+              <h2>Live Event Stream (SSE)</h2>
+              <span class="muted" id="sse-status">Disconnected</span>
+            </div>
+            <ul id="sse-feed" class="feed"></ul>
+          </div>
+        </div>
+        <div class="panel">
+          <div class="panel-head">
+            <h2>Usage Breakdown (7d)</h2>
+            <span class="muted">Grouped by Scope / Role / Model</span>
+          </div>
+          <div class="table-wrap">
+            <table id="usage-table">
+              <thead>
+                <tr>
+                  <th>Scope</th>
+                  <th>Role</th>
+                  <th>Model</th>
+                  <th>Calls</th>
+                  <th>Errors</th>
+                  <th>Input</th>
+                  <th>Cached</th>
+                  <th>Hit %</th>
+                  <th>Output</th>
+                  <th>Est. USD</th>
+                </tr>
+              </thead>
+              <tbody></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- Tab 1b: Embedded WebChat & 1-Key Setup Wizard -->
+      <section class="tab-panel hidden" data-panel="webchat">
+        <div class="split-2">
+          <div class="panel">
+            <div class="panel-head">
+              <h2>Private WebChat (<code>private/webui/owner</code>)</h2>
+              <span class="badge" id="webchat-status-badge">ready</span>
+            </div>
+            <div id="webchat-messages" class="chat-box"></div>
+            <form id="webchat-form" class="chat-form">
+              <textarea id="webchat-input" class="code-input" rows="2" placeholder="Talk to Martin (or run /status, /dream, /model ...)" required></textarea>
+              <div class="row">
+                <button type="submit" class="btn primary" id="webchat-send-btn">Send (SSE)</button>
+                <button type="button" class="btn ghost" id="webchat-status-cmd">/status</button>
+                <span id="webchat-meta" class="muted"></span>
+              </div>
+            </form>
+          </div>
+          <div class="panel">
+            <div class="panel-head">
+              <h2>1-Key Quick Setup</h2>
+              <span class="badge" id="setup-live-badge">mock</span>
+            </div>
+            <p class="muted">
+              Paste a single API key to activate all roles live without restarting. Keys are never echoed back by any read API.
+            </p>
+            <form id="setup-form" class="setup-form">
+              <label for="setup-provider">Provider Preset</label>
+              <select id="setup-provider" class="select-input">
+                <option value="openai">OpenAI</option>
+                <option value="anthropic">Anthropic</option>
+                <option value="deepseek">DeepSeek</option>
+                <option value="openrouter">OpenRouter</option>
+                <option value="gemini">Gemini (OpenAI compat)</option>
+                <option value="ollama">Local Ollama / vLLM</option>
+                <option value="custom">Custom Relay</option>
+              </select>
+              <label for="setup-apikey">API Key</label>
+              <input id="setup-apikey" type="password" autocomplete="off" placeholder="sk-... (optional for local Ollama)">
+              <label for="setup-model">Model (optional override)</label>
+              <input id="setup-model" type="text" placeholder="Leave blank for preset default">
+              <label for="setup-baseurl">Base URL (optional override)</label>
+              <input id="setup-baseurl" type="text" placeholder="https://...">
+              <div class="row">
+                <button type="submit" class="btn primary">Activate Provider Live</button>
+                <span id="setup-result" class="muted"></span>
+              </div>
+            </form>
+            <h3>Active Roles</h3>
+            <pre id="setup-roles-pre" class="code-box"></pre>
+          </div>
+        </div>
+      </section>
+
+      <!-- Tab 1c: Turn Trace Drawer -->
+      <section class="tab-panel hidden" data-panel="traces">
+        <div class="split-2">
+          <div class="panel">
+            <div class="panel-head">
+              <h2>Turn Trace Inspector</h2>
+              <div class="row">
+                <input id="traces-scope-filter" type="text" placeholder="Filter scope (optional)">
+                <button type="button" class="btn ghost" id="traces-reload-btn">Filter</button>
+              </div>
+            </div>
+            <div class="table-wrap">
+              <table id="traces-table">
+                <thead>
+                  <tr>
+                    <th>Time</th>
+                    <th>Scope</th>
+                    <th>Gate</th>
+                    <th>Prob/Ent</th>
+                    <th>Z1/Z2/Z3/Z4</th>
+                    <th>Tok (Cached)</th>
+                    <th>ms</th>
+                  </tr>
+                </thead>
+                <tbody></tbody>
+              </table>
+            </div>
+          </div>
+          <div class="panel">
+            <div class="panel-head">
+              <h2>Trace Drawer Detail</h2>
+              <span class="muted">Recalled turns are atomically scrubbed</span>
+            </div>
+            <pre id="trace-detail-pre" class="code-box">Select a trace row to inspect Zone sizes, Lore/Jargon hits, tools, and downgrade reasons.</pre>
+          </div>
+        </div>
+      </section>
+
+      <!-- Tab 2: Gate Labeller & Calibration -->
+      <section class="tab-panel hidden" data-panel="gate">
+        <div class="split-2">
+          <div class="panel">
+            <div class="panel-head">
+              <h2>Stage 1 Gate Report</h2>
+              <button type="button" class="btn ghost" id="reload-gate-btn">Recompute Fit</button>
+            </div>
+            <div id="gate-metrics" class="kv-grid"></div>
+            <h3>Platt &amp; Gate-Bias Fit</h3>
+            <div class="table-wrap">
+              <table id="gate-fit-table">
+                <thead>
+                  <tr>
+                    <th>Provider</th>
+                    <th>Labels (R/S)</th>
+                    <th>plattA</th>
+                    <th>gateBias</th>
+                    <th>Brier</th>
+                    <th>Ready</th>
+                  </tr>
+                </thead>
+                <tbody></tbody>
+              </table>
+            </div>
+            <h3>Recommended Patch</h3>
+            <pre id="gate-patch-pre" class="code-box"></pre>
+          </div>
+          <div class="panel">
+            <div class="panel-head">
+              <h2>Interactive Labeller</h2>
+              <span class="muted">Keys: <kbd>R</kbd> Respond · <kbd>S</kbd> Silent · <kbd>Space</kbd> Skip</span>
+            </div>
+            <div id="sample-card" class="sample-card"></div>
+            <div class="row" id="sample-actions">
+              <button type="button" class="btn primary" id="label-respond-btn">Respond (R)</button>
+              <button type="button" class="btn danger" id="label-silent-btn">Silent (S)</button>
+              <button type="button" class="btn ghost" id="label-skip-btn">Skip (Space)</button>
+              <button type="button" class="btn ghost" id="fetch-samples-btn">Load More</button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Tab 3: Scopes & Masks -->
+      <section class="tab-panel hidden" data-panel="scopes">
+        <div class="split-2">
+          <div class="panel">
+            <div class="panel-head">
+              <h2>Active Scopes</h2>
+              <span class="muted">Click to inspect</span>
+            </div>
+            <div class="table-wrap">
+              <table id="scopes-table">
+                <thead>
+                  <tr>
+                    <th>Scope</th>
+                    <th>Msgs</th>
+                    <th>Tempo</th>
+                    <th>Rem</th>
+                    <th>Today USD</th>
+                    <th>Mask</th>
+                  </tr>
+                </thead>
+                <tbody></tbody>
+              </table>
+            </div>
+          </div>
+          <div class="panel">
+            <div class="panel-head">
+              <h2 id="scope-detail-title">Select a Scope</h2>
+              <span class="muted">Recalled messages are permanently scrubbed</span>
+            </div>
+            <div id="scope-events" class="event-list"></div>
+            <div id="mask-editor-wrap" class="hidden">
+              <h3>Per-Scope Mask JSON (<code>data/persona/masks/&lt;stem&gt;.json</code>)</h3>
+              <textarea id="mask-json-input" class="code-input" rows="8" spellcheck="false"></textarea>
+              <div class="row">
+                <button type="button" class="btn primary" id="save-mask-btn">Save Scope Mask</button>
+                <span id="mask-save-status" class="muted"></span>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Tab 3a: Bi-Temporal Facts & Pending Conflicts -->
+      <section class="tab-panel hidden" data-panel="facts">
+        <div class="panel">
+          <div class="panel-head">
+            <h2>Memory Facts &amp; Pending Conflicts</h2>
+            <div class="row">
+              <input id="facts-scope-filter" type="text" placeholder="Filter scope (optional)">
+              <select id="facts-status-filter" class="select-input">
+                <option value="ALL">All statuses</option>
+                <option value="CONTESTED">CONTESTED (Pending)</option>
+                <option value="ACTIVE">ACTIVE</option>
+                <option value="SUPERSEDED">SUPERSEDED</option>
+                <option value="REVOKED">REVOKED</option>
+              </select>
+              <button type="button" class="btn ghost" id="facts-reload-btn">Filter</button>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table id="facts-table">
+              <thead>
+                <tr>
+                  <th>ID</th>
+                  <th>Scope</th>
+                  <th>Subject</th>
+                  <th>Predicate</th>
+                  <th>Value</th>
+                  <th>Status / Quorum</th>
+                  <th>Validity</th>
+                  <th>Actions</th>
+                </tr>
+              </thead>
+              <tbody></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- Tab 3b: Group Jargon Glossary -->
+      <section class="tab-panel hidden" data-panel="jargon">
+        <div class="panel">
+          <div class="panel-head">
+            <h2>Auto-Discovered Group Jargon</h2>
+            <span class="muted">Quorum &ge;2 speakers &amp; &ge;3 obs · Pin / Edit / Reject</span>
+          </div>
+          <div class="table-wrap">
+            <table id="jargon-table">
+              <thead>
+                <tr>
+                  <th>ID</th>
+                  <th>Scope</th>
+                  <th>Term</th>
+                  <th>Meaning</th>
+                  <th>Status</th>
+                  <th>Obs / Spk</th>
+                  <th>Action</th>
+                </tr>
+              </thead>
+              <tbody></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- Tab 4: Reminders -->
+      <section class="tab-panel hidden" data-panel="reminders">
+        <div class="panel">
+          <div class="panel-head">
+            <h2>Scheduled Reminders</h2>
+            <label class="checkbox-label">
+              <input type="checkbox" id="reminders-history-toggle"> Show completed/cancelled
+            </label>
+          </div>
+          <div class="table-wrap">
+            <table id="reminders-table">
+              <thead>
+                <tr>
+                  <th>ID</th>
+                  <th>Scope</th>
+                  <th>Schedule</th>
+                  <th>TZ</th>
+                  <th>Next Run</th>
+                  <th>Fires</th>
+                  <th>Status</th>
+                  <th>Goal</th>
+                  <th>Action</th>
+                </tr>
+              </thead>
+              <tbody></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- Tab: Pending Approvals & Zero-Escape Sandboxed Artifacts -->
+      <section class="tab-panel hidden" data-panel="approvals">
+        <div class="panel">
+          <div class="panel-head">
+            <h2>CaMeL Pending Approvals</h2>
+            <button type="button" class="btn ghost" id="approvals-reload-btn">Reload</button>
+          </div>
+          <div class="table-wrap">
+            <table id="approvals-table">
+              <thead>
+                <tr>
+                  <th>ID</th>
+                  <th>Scope</th>
+                  <th>Tool</th>
+                  <th>Status</th>
+                  <th>Args</th>
+                  <th>Action</th>
+                </tr>
+              </thead>
+              <tbody></tbody>
+            </table>
+          </div>
+        </div>
+        <div class="panel">
+          <div class="panel-head">
+            <h2>Sandboxed Artifact Viewer</h2>
+            <span class="muted" id="artifact-meta">Select an artifact or open /a/:slug</span>
+          </div>
+          <div id="artifacts-list" class="pill-list"></div>
+          <iframe id="artifact-sandbox-frame" class="artifact-sandbox-frame" sandbox="allow-scripts" referrerpolicy="no-referrer"></iframe>
+        </div>
+      </section>
+
+      <!-- Tab 5: Safe Config & Read-Only Persona -->
+      <section class="tab-panel hidden" data-panel="config">
+        <div class="split-2">
+          <div class="panel">
+            <div class="panel-head">
+              <h2>Safe Config (Redacted)</h2>
+              <span class="badge">Zero Secrets</span>
+            </div>
+            <h3>Environment Keys Presence</h3>
+            <div id="env-flags" class="pill-list"></div>
+            <h3>Active Model Role Chains</h3>
+            <pre id="roles-pre" class="code-box"></pre>
+            <h3>Telemetry &amp; Content Limits</h3>
+            <pre id="limits-pre" class="code-box"></pre>
+          </div>
+          <div class="panel">
+            <div class="panel-head">
+              <h2>Core Persona Files</h2>
+              <span class="badge">READ-ONLY</span>
+            </div>
+            <p class="muted">Core persona files under <code>data/persona/</code> are strictly read-only from the WebUI.</p>
+            <div id="persona-files"></div>
+          </div>
+        </div>
+      </section>
+    </div>
+  </main>
+
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

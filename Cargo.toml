@@ -1,0 +1,170 @@
+[workspace]
+resolver = "3"
+members = [
+    ".",
+    "crates/martin-kernel",
+    "crates/martin-ai",
+    "crates/martin-agent",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+
+[workspace.dependencies]
+martin-kernel = { version = "0.1.0", path = "crates/martin-kernel" }
+martin-ai = { version = "0.1.0", path = "crates/martin-ai" }
+martin-agent = { version = "0.1.0", path = "crates/martin-agent" }
+aho-corasick = "1"
+async-trait = "0.1"
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio", "query"] }
+croner = { version = "5", default-features = false, features = ["std", "jiff"] }
+encoding_rs = "0.8"
+flate2 = "1"
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+hex = { version = "0.4", default-features = false, features = ["alloc"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+jieba-rs = "0.12"
+jiff = { version = "1", default-features = false, features = ["std", "tzdb-bundle-platform", "tzdb-zoneinfo"] }
+lopdf = { version = "0.48", default-features = false }
+quick-xml = "0.42"
+reqwest = { version = "0.13", default-features = false, features = ["json", "multipart", "rustls", "stream"] }
+rusqlite = { version = "0.44", features = ["bundled", "hooks"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+tempfile = "3"
+thiserror = "2"
+tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] }
+tokio-util = "0.7"
+tracing = { version = "0.1", default-features = false, features = ["std"] }
+tracing-subscriber = { version = "0.3", default-features = false, features = ["ansi", "env-filter", "fmt", "smallvec"] }
+url = "2"
+uuid = { version = "1", default-features = false, features = ["v4"] }
+zip = { version = "9", default-features = false, features = ["deflate"] }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+dbg_macro = "warn"
+todo = "warn"
+
+[package]
+name = "just-martin"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Social-Native AI Agent Harness for group chats and private DMs"
+
+[[bin]]
+name = "just-martin"
+path = "src/main.rs"
+# All unit tests live in the library target; skipping the empty bin test harness
+# avoids compiling and linking a duplicate ~18 MB test binary on every test run.
+test = false
+
+[features]
+default = ["webui", "pdf"]
+webui = ["dep:axum"]
+pdf = ["dep:lopdf", "dep:flate2"]
+
+[dependencies]
+martin-kernel.workspace = true
+martin-ai.workspace = true
+martin-agent.workspace = true
+aho-corasick.workspace = true
+async-trait.workspace = true
+axum = { workspace = true, optional = true }
+croner.workspace = true
+encoding_rs.workspace = true
+flate2 = { workspace = true, optional = true }
+futures-util.workspace = true
+hex.workspace = true
+image.workspace = true
+jieba-rs.workspace = true
+jiff.workspace = true
+lopdf = { workspace = true, optional = true }
+quick-xml.workspace = true
+reqwest.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-tungstenite.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+url.workspace = true
+uuid.workspace = true
+zip.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true
+
+[profile.dev]
+# Line tables keep full file:line backtraces for this crate while avoiding full DWARF/PDB bloat.
+debug = "line-tables-only"
+
+# Strip debuginfo from third-party dependencies in dev/test/ci to cut cold compile time,
+# linker I/O, PDB/DWARF size, and CI rust-cache footprint without losing crate backtraces.
+[profile.dev.package."*"]
+debug = false
+
+# Optimize only runtime-hot dictionary decompression/segmentation crates in dev & test
+# so tests and `eval` stay fast without slowing cold dependency compilation.
+[profile.dev.package.jieba-rs]
+opt-level = 2
+
+[profile.dev.package.zstd]
+opt-level = 2
+
+[profile.dev.package.zstd-safe]
+opt-level = 2
+
+[profile.dev.package.libflate]
+opt-level = 2
+
+[profile.dev.package.libflate_lz77]
+opt-level = 2
+
+[profile.dev.package.image]
+opt-level = 2
+
+[profile.dev.package.png]
+opt-level = 2
+
+[profile.dev.package.zune-jpeg]
+opt-level = 2
+
+[profile.dev.package.image-webp]
+opt-level = 2
+
+[profile.dev.package.gif]
+opt-level = 2
+
+[profile.dev.package.miniz_oxide]
+opt-level = 2
+
+[profile.dev.package.fdeflate]
+opt-level = 2
+
+[profile.ci]
+inherits = "dev"
+debug = "line-tables-only"
+# Single-shot CI builds are faster and produce much smaller rust-cache entries without incremental state.
+incremental = false
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"

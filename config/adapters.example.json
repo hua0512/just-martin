@@ -1,0 +1,24 @@
+{
+  "dmStreamingEdit": false,
+  "telegram": {
+    "enabled": true,
+    "tokenEnv": "TELEGRAM_BOT_TOKEN",
+    "apiBase": "https://api.telegram.org"
+  },
+  "onebot": {
+    "enabled": false,
+    "wsUrlEnv": "ONEBOT_WS_URL",
+    "httpUrlEnv": "ONEBOT_HTTP_URL",
+    "accessTokenEnv": "ONEBOT_ACCESS_TOKEN",
+    "selfIdEnv": "ONEBOT_SELF_ID"
+  },
+  "discord": {
+    "enabled": false,
+    "tokenEnv": "DISCORD_BOT_TOKEN",
+    "botIdEnv": "DISCORD_BOT_ID"
+  },
+  "webchat": {
+    "enabled": true,
+    "bind": "127.0.0.1:8787"
+  }
+}

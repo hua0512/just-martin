@@ -1,0 +1,20 @@
+[store]
+dir = "target/nextest"
+
+[profile.default]
+slow-timeout = { period = "15s", terminate-after = 4 }
+leak-timeout = "500ms"
+
+[profile.ci]
+# Report all failures in one pass instead of aborting on the first test failure.
+fail-fast = false
+retries = 0
+slow-timeout = { period = "15s", terminate-after = 4 }
+leak-timeout = "500ms"
+status-level = "pass"
+final-status-level = "flaky"
+
+[profile.ci.junit]
+path = "junit.xml"
+store-success-output = false
+store-failure-output = true

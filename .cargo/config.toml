@@ -1,0 +1,15 @@
+# Fast bundled LLD linker on Windows MSVC (ships with rustup; zero extra installs).
+# Note: x86_64-unknown-linux-gnu already defaults to rust-lld on modern Rust toolchains.
+[target.x86_64-pc-windows-msvc]
+linker = "rust-lld"
+rustflags = ["-C", "linker-flavor=lld-link"]
+
+[registries.crates-io]
+protocol = "sparse"
+
+[alias]
+xcheck = "clippy --all-targets -- -D warnings"
+xtest = "nextest run"
+xeval = "run -- eval"
+ci-clippy = "clippy --locked --profile ci --all-targets -- -D warnings"
+ci-test = "nextest run --locked --cargo-profile ci --profile ci"

@@ -1,0 +1,34 @@
+services:
+  just-martin:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: just-martin:latest
+    container_name: just-martin
+    restart: unless-stopped
+    # Host loopback bind ONLY by default (never expose admin console to 0.0.0.0 unintentionally).
+    ports:
+      - "127.0.0.1:8787:8787"
+    environment:
+      RUST_LOG: ${RUST_LOG:-info}
+      # Required (>= 32 chars) because container listens on 0.0.0.0:8787 inside bridge network:
+      JUST_MARTIN_WEBUI_TOKEN: ${JUST_MARTIN_WEBUI_TOKEN:?Set a >=32 char JUST_MARTIN_WEBUI_TOKEN in .env}
+      JUST_MARTIN_WEBUI_ALLOW_REMOTE: "1"
+      JUST_MARTIN_WEBUI_ALLOWED_HOSTS: "127.0.0.1:8787,localhost:8787"
+      # Optional: provide one API key via env, OR leave unset and paste it in the WebUI 1-Key Setup Wizard!
+      LLM_API_KEY: ${LLM_API_KEY:-}
+      LLM_ENDPOINT: ${LLM_ENDPOINT:-}
+      LLM_MODEL: ${LLM_MODEL:-}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      OWNER_TELEGRAM_IDS: ${OWNER_TELEGRAM_IDS:-}
+      OWNER_QQ_IDS: ${OWNER_QQ_IDS:-}
+      OWNER_DISCORD_IDS: ${OWNER_DISCORD_IDS:-}
+    volumes:
+      - ./data:/app/data
+      - ./config:/app/config
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 256
+    mem_limit: 512m

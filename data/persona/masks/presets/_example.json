@@ -1,0 +1,11 @@
+{
+  "stylePrompt": "技术/运维群通用预设：结论先行、直接给排查思路，不水群、不客套。",
+  "knowledgePacks": [],
+  "stickerEnabled": true,
+  "gateBias": -0.2,
+  "voicePolicy": {
+    "casualMaxChars": 220,
+    "reinforceEveryNTurns": 6,
+    "extraReinforceRule": "保持简洁务实的技术同行口吻。"
+  }
+}
