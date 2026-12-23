@@ -213,9 +213,6 @@ impl PlanWindow {
                 continue;
             };
             let owner = cited[cited.len() - 1];
-            if let Some(old) = &plan.replaces {
-                cancel(old, &owner.actor_id)?;
-            }
             let summary: String = sanitize_for_markdown_prompt(&plan.summary)
                 .split_whitespace()
                 .collect::<Vec<_>>()
@@ -238,6 +235,9 @@ impl PlanWindow {
                 || run_at <= self.now
             {
                 continue;
+            }
+            if let Some(old) = &plan.replaces {
+                cancel(old, &owner.actor_id)?;
             }
             let new = NewFollowup {
                 channel_id: owner.channel_id.clone(),
@@ -398,6 +398,20 @@ mod tests {
             |seq: i64| serde_json::json!({ "dropped": [{ "id": id, "evidence_seqs": [seq] }] });
 
         assert_eq!(chat.apply(dropped(ben)).len(), 1);
+
+        // An invalid replacement must never cancel the existing valid plan.
+        for bad_replacement in [
+            plan("exam", "next week", &[ann]),
+            plan("exam", "2026-03-25T09:00", &[ann]),
+            plan("the taboo exam", "2026-03-13T09:00", &[ann]),
+        ] {
+            let mut invalid_move = bad_replacement;
+            invalid_move["replaces"] = serde_json::json!(id);
+            let still_there = chat.apply(serde_json::json!({ "plans": [invalid_move] }));
+            assert_eq!(still_there.len(), 1);
+            assert_eq!(still_there[0].2, "Thu 2026-03-12 09:00");
+        }
+
         let mut moved = plan("exam", "2026-03-13T09:00", &[ann]);
         moved["replaces"] = serde_json::json!(id);
         let waiting = chat.apply(serde_json::json!({ "plans": [moved] }));

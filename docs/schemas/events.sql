@@ -247,6 +247,8 @@ CREATE TABLE IF NOT EXISTS dream_cursors (
   last_dreamed_seq        INTEGER NOT NULL DEFAULT 0,
   consecutive_rejections  INTEGER NOT NULL DEFAULT 0,
   last_rejected_watermark INTEGER NOT NULL DEFAULT 0,
+  last_self_claims_seq    INTEGER NOT NULL DEFAULT 0,
+  last_plans_seq          INTEGER NOT NULL DEFAULT 0,
   updated_at              INTEGER NOT NULL
 );
 

@@ -1129,45 +1129,6 @@ impl DreamingRunner {
                             }
                         }
 
-                        if !had_conflict && !cancel.is_cancelled() {
-                            match self
-                                .record_self_claims(
-                                    scope,
-                                    cursor,
-                                    next_cursor_seq,
-                                    &forbidden_terms,
-                                    &run_id,
-                                    &cancel,
-                                )
-                                .await
-                            {
-                                Ok(0) => {}
-                                Ok(n) => {
-                                    self_claims_stored += n;
-                                    any_written = true;
-                                }
-                                Err(e) => {
-                                    tracing::warn!(scope = %scope.to_key(), error = %e, "self-memory extraction failed");
-                                }
-                            }
-                            match self
-                                .record_plans(
-                                    scope,
-                                    cursor,
-                                    next_cursor_seq,
-                                    &forbidden_terms,
-                                    &run_id,
-                                    &cancel,
-                                )
-                                .await
-                            {
-                                Ok(n) => followups_scheduled += n,
-                                Err(e) => {
-                                    tracing::warn!(scope = %scope.to_key(), error = %e, "looking for plans to follow up on failed");
-                                }
-                            }
-                        }
-
                         if any_written {
                             scope_was_updated = true;
                         }
@@ -1194,6 +1155,117 @@ impl DreamingRunner {
             }
             if scope_was_updated {
                 scopes_updated.push(scope.clone());
+            }
+        }
+
+        // Independent continuity scans (`self_claims` and `plans` follow-ups) run on their own
+        // cursors so quiet low-salience chats (<12 messages) and scopes whose Pass 1 failed never
+        // miss follow-ups or self-memory extraction, without advancing `last_dreamed_seq`.
+        if !cancel.is_cancelled()
+            && let Some(persona_ref) = self.persona.as_ref()
+        {
+            let continuity_scopes: Vec<ActiveScope> = match scopes_filter {
+                Some(list) => list.to_vec(),
+                None => {
+                    let mem_c = Arc::clone(&self.memory);
+                    tokio::task::spawn_blocking(move || {
+                        mem_c.list_scopes_with_unscanned_continuity_events()
+                    })
+                    .await??
+                }
+            };
+            for scope in &continuity_scopes {
+                if cancel.is_cancelled() {
+                    break;
+                }
+                let self_enabled = persona_ref.effective_self_memory_policy(scope).enabled;
+                let proactive_policy = persona_ref.effective_initiative_policy(scope).proactive;
+                let plans_enabled = proactive_policy.allows(ProactiveMode::Followup)
+                    && proactive_policy.enabled.unwrap_or(self.proactive_default)
+                    && scope.platform() != "webui";
+                if !self_enabled && !plans_enabled {
+                    continue;
+                }
+                let mem_cur = Arc::clone(&self.memory);
+                let sc_cur = scope.clone();
+                let ((self_cursor, plans_cursor), latest_seq) =
+                    tokio::task::spawn_blocking(move || {
+                        Ok::<_, MemoryError>((
+                            mem_cur.get_continuity_cursors(&sc_cur)?,
+                            mem_cur.latest_scope_seq_at(&sc_cur, None)?,
+                        ))
+                    })
+                    .await??;
+                if latest_seq <= 0 {
+                    continue;
+                }
+                let forbidden_terms = persona_ref.load_scope_config(scope).forbidden_terms;
+                let mut continuity_wrote = false;
+
+                if self_enabled && latest_seq > self_cursor && !cancel.is_cancelled() {
+                    match self
+                        .record_self_claims(
+                            scope,
+                            self_cursor,
+                            latest_seq,
+                            &forbidden_terms,
+                            &run_id,
+                            &cancel,
+                        )
+                        .await
+                    {
+                        Ok(Some(n)) => {
+                            if n > 0 {
+                                self_claims_stored += n;
+                                continuity_wrote = true;
+                            }
+                            let mem_adv = Arc::clone(&self.memory);
+                            let sc_adv = scope.clone();
+                            let ts_adv = now_ms();
+                            let _ = tokio::task::spawn_blocking(move || {
+                                mem_adv.advance_self_claims_cursor(&sc_adv, latest_seq, ts_adv)
+                            })
+                            .await;
+                        }
+                        Ok(None) => {}
+                        Err(e) => {
+                            tracing::warn!(scope = %scope.to_key(), error = %e, "self-memory extraction failed");
+                        }
+                    }
+                }
+
+                if plans_enabled && latest_seq > plans_cursor && !cancel.is_cancelled() {
+                    match self
+                        .record_plans(
+                            scope,
+                            plans_cursor,
+                            latest_seq,
+                            &forbidden_terms,
+                            &run_id,
+                            &cancel,
+                        )
+                        .await
+                    {
+                        Ok(Some(n)) => {
+                            followups_scheduled += n;
+                            let mem_adv = Arc::clone(&self.memory);
+                            let sc_adv = scope.clone();
+                            let ts_adv = now_ms();
+                            let _ = tokio::task::spawn_blocking(move || {
+                                mem_adv.advance_plans_cursor(&sc_adv, latest_seq, ts_adv)
+                            })
+                            .await;
+                        }
+                        Ok(None) => {}
+                        Err(e) => {
+                            tracing::warn!(scope = %scope.to_key(), error = %e, "looking for plans to follow up on failed");
+                        }
+                    }
+                }
+
+                if continuity_wrote && !scopes_updated.contains(scope) {
+                    scopes_updated.push(scope.clone());
+                }
             }
         }
 
@@ -1360,20 +1432,20 @@ impl DreamingRunner {
         forbidden_terms: &[String],
         run_id: &str,
         cancel: &CancellationToken,
-    ) -> Result<usize, Box<dyn std::error::Error + Send + Sync>> {
+    ) -> Result<Option<usize>, Box<dyn std::error::Error + Send + Sync>> {
         let Some(persona) = self
             .persona
             .as_ref()
             .filter(|p| p.effective_self_memory_policy(scope).enabled)
         else {
-            return Ok(0);
+            return Ok(None);
         };
         if self
             .telemetry
             .as_ref()
             .is_some_and(|t| t.should_shed_purpose(&scope.to_key(), "dreaming_self"))
         {
-            return Ok(0);
+            return Ok(None);
         }
         let mem = Arc::clone(&self.memory);
         let sc = scope.clone();
@@ -1385,7 +1457,7 @@ impl DreamingRunner {
         })
         .await??;
         if statements.is_empty() {
-            return Ok(0);
+            return Ok(Some(0));
         }
 
         let name = persona.name();
@@ -1453,15 +1525,17 @@ impl DreamingRunner {
             .unwrap_or_default()
             .claims;
         if claims.is_empty() {
-            return Ok(0);
+            return Ok(Some(0));
         }
         let mem = Arc::clone(&self.memory);
         let sc = scope.clone();
         let forbidden = forbidden_terms.to_vec();
-        Ok(tokio::task::spawn_blocking(move || {
-            mem.apply_self_claims(&sc, after_seq, up_to_seq, &claims, &forbidden)
-        })
-        .await??)
+        Ok(Some(
+            tokio::task::spawn_blocking(move || {
+                mem.apply_self_claims(&sc, after_seq, up_to_seq, &claims, &forbidden)
+            })
+            .await??,
+        ))
     }
 
     /// Finds plans people mentioned in `(after_seq, up_to_seq]` and schedules a follow-up for each,
@@ -1475,29 +1549,29 @@ impl DreamingRunner {
         forbidden_terms: &[String],
         run_id: &str,
         cancel: &CancellationToken,
-    ) -> Result<usize, Box<dyn std::error::Error + Send + Sync>> {
+    ) -> Result<Option<usize>, Box<dyn std::error::Error + Send + Sync>> {
         let Some(persona) = self.persona.as_ref() else {
-            return Ok(0);
+            return Ok(None);
         };
         let policy = persona.effective_initiative_policy(scope).proactive;
         if !policy.allows(ProactiveMode::Followup)
             || !policy.enabled.unwrap_or(self.proactive_default)
             || scope.platform() == "webui"
         {
-            return Ok(0);
+            return Ok(None);
         }
         let Some(tz_spec) =
             crate::cognition::configured_timezone(&persona.load_scope_config(scope))
         else {
             tracing::warn!(scope = %scope.to_key(), "follow-ups are on but no timezone is configured; skipping them");
-            return Ok(0);
+            return Ok(None);
         };
         if self
             .telemetry
             .as_ref()
             .is_some_and(|t| t.should_shed_purpose(&scope.to_key(), "dreaming_plans"))
         {
-            return Ok(0);
+            return Ok(None);
         }
         let mem = Arc::clone(&self.memory);
         let sc = scope.clone();
@@ -1506,7 +1580,7 @@ impl DreamingRunner {
         })
         .await??
         else {
-            return Ok(0);
+            return Ok(Some(0));
         };
         let out = crate::telemetry::with_call_attribution(
             crate::telemetry::CallAttribution::new(
@@ -1535,12 +1609,14 @@ impl DreamingRunner {
         let mem = Arc::clone(&self.memory);
         let sc = scope.clone();
         let forbidden = forbidden_terms.to_vec();
-        Ok(tokio::task::spawn_blocking(move || {
-            window.apply(&mem, &sc, &found, &forbidden, || {
-                (uuid::Uuid::new_v4().as_u128() % 1_000_000_007) as i64
+        Ok(Some(
+            tokio::task::spawn_blocking(move || {
+                window.apply(&mem, &sc, &found, &forbidden, || {
+                    (uuid::Uuid::new_v4().as_u128() % 1_000_000_007) as i64
+                })
             })
-        })
-        .await??)
+            .await??,
+        ))
     }
 
     /// Updates how well the bot knows people, for scopes whose persona uses `closeness`. With

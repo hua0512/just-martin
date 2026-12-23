@@ -2919,6 +2919,20 @@ mod tests {
         assert_eq!(eff.sample_reply_delay_ms(23), 50);
         assert_eq!(eff.sample_reply_delay_ms(5), 50);
         assert_eq!(eff.sample_reply_delay_ms(12), 5_050);
+
+        // `"activeHours": [0, 24]` turns off an inherited window completely so `may_delay_replies()`
+        // returns `false` (preserving DM streaming edits) when `replyDelayMs` is zero.
+        fs::write(
+            dir.path().join("masks/private__qq__always.json"),
+            r#"{ "rhythmPolicy": { "replyDelayMs": [0, 0], "activeHours": [0, 24] } }"#,
+        )
+        .unwrap();
+        let always = reg.effective_rhythm_policy(&ActiveScope::private("qq", "always").unwrap());
+        assert_eq!(always.active_hours, None);
+        assert!(!always.may_delay_replies());
+        for hour in 0..24 {
+            assert_eq!(always.sample_reply_delay_ms(hour), 0);
+        }
     }
 
     #[test]

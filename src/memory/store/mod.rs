@@ -1240,6 +1240,26 @@ fn ensure_schema_migrations(
                 [],
             )?;
         }
+        if !cols.iter().any(|c| c == "last_self_claims_seq") {
+            conn.execute(
+                "ALTER TABLE dream_cursors ADD COLUMN last_self_claims_seq INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+            conn.execute(
+                "UPDATE dream_cursors SET last_self_claims_seq = last_dreamed_seq WHERE last_dreamed_seq > 0",
+                [],
+            )?;
+        }
+        if !cols.iter().any(|c| c == "last_plans_seq") {
+            conn.execute(
+                "ALTER TABLE dream_cursors ADD COLUMN last_plans_seq INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+            conn.execute(
+                "UPDATE dream_cursors SET last_plans_seq = last_dreamed_seq WHERE last_dreamed_seq > 0",
+                [],
+            )?;
+        }
     }
 
     // 7b. Add `gate_decisions.posture`; older rows were all made without one.

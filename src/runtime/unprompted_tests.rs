@@ -660,3 +660,96 @@ async fn a_followup_waits_for_a_better_moment() {
     assert!(rig.take_sent().is_empty());
     assert!(rig.stage1.questions.lock().unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn quiet_low_salience_chats_still_extract_plans_and_self_claims_once() {
+    let on = followup_mask(ALWAYS_AWAKE);
+    let rig = Rig::new(
+        r#"{ "identity": { "name": "June" }, "selfMemory": { "enabled": true } }"#,
+        &[("private__test-sim__quiet_dm.json", on.as_str())],
+    );
+    let dm = ActiveScope::private("test-sim", "quiet_dm").unwrap();
+    let written = now_ms() - HOUR;
+    let event_ts = (now_ms() + 3 * HOUR) / 60_000 * 60_000;
+    let at = jiff::Timestamp::from_millisecond(event_ts)
+        .unwrap()
+        .to_zoned_datetime(jiff::tz::TimeZone::UTC)
+        .strftime("%Y-%m-%dT%H:%M")
+        .to_string();
+
+    // Only 1 low-salience (0.1) user message + 1 bot reply — well below the 12-message
+    // unflagged backlog and 0.5 salience threshold for Pass 1/2.
+    rig.store
+        .append_inbound_event(
+            &InboundEvent {
+                event_id: "dm-low-1".into(),
+                seq: None,
+                ts: written,
+                platform: "test-sim".into(),
+                scope: dm.clone(),
+                channel_id: "c-dm".into(),
+                actor_id: "u1".into(),
+                actor_name: "Ann".into(),
+                trust_tier: TrustTier::Member,
+                kind: InboundEventKind::Message,
+                text: Some("interview tomorrow at 3pm, wish me luck".into()),
+                reply_to_event_id: None,
+                target_event_id: None,
+                mentions_bot: true,
+                attachments: vec![],
+                reply_context: None,
+                forward_context: None,
+                media_group_id: None,
+            },
+            0.1,
+        )
+        .unwrap();
+    let bot_seq = rig
+        .store
+        .append_bot_reply_with_id(
+            &dm,
+            "c-dm",
+            Some("dm-low-1"),
+            Some("b-low-1"),
+            "good luck! i always get nervous before interviews too, my cat helps",
+            written + 1000,
+        )
+        .unwrap();
+    let lines = rig.store.load_chat_lines(&dm, 0, i64::MAX, 0, 10).unwrap();
+    let user_seq = lines[0].seq;
+    *rig.llm.voice.lock().unwrap() = format!(
+        r#"{{ "claims": [{{ "claim": "has a cat", "evidence_seq": {bot_seq} }}], "plans": [{{ "summary": "interview", "at": "{at}", "evidence_seqs": [{user_seq}] }}] }}"#
+    );
+
+    let runner = DreamingRunner::new(
+        Arc::clone(&rig.store),
+        Arc::clone(&rig.llm) as Arc<dyn LlmSeam>,
+    )
+    .with_persona(Some(rig.engine.persona_snapshot()));
+
+    let first = runner
+        .run_once(None, CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(first.followups_scheduled, 1, "{:?}", first.scope_errors);
+    assert_eq!(first.self_claims_stored, 1, "{:?}", first.scope_errors);
+    assert_eq!(rig.store.list_pending_followups(&dm).unwrap().len(), 1);
+    assert_eq!(rig.store.list_self_claims(&dm, None).unwrap().len(), 1);
+    // Pass 1/2 dream cursor must NOT have advanced prematurely on this quiet low-salience chat.
+    assert_eq!(rig.store.get_dream_cursor(&dm).unwrap(), 0);
+    assert_eq!(
+        rig.store.get_continuity_cursors(&dm).unwrap(),
+        (bot_seq, bot_seq)
+    );
+    let calls_after_first = rig.llm.prompts.lock().unwrap().len();
+    assert_eq!(calls_after_first, 2);
+
+    // Running Dreaming again with no new messages must make 0 additional LLM calls.
+    let second = runner
+        .run_once(None, CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(second.followups_scheduled, 0);
+    assert_eq!(second.self_claims_stored, 0);
+    assert_eq!(rig.llm.prompts.lock().unwrap().len(), calls_after_first);
+}

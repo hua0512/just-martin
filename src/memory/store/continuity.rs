@@ -306,6 +306,7 @@ impl ScopedMemoryStore {
                  JOIN events m ON m.scope = r.scope AND m.event_id = r.reply_to_id
                  WHERE r.scope = ?1 AND r.event_type = 'bot_reply' AND r.ts >= ?2
                    AND r.recalled_at IS NULL
+                   AND m.recalled_at IS NULL
                    AND m.event_type = 'message'
                    AND m.trust_tier IN ('OWNER', 'TRUSTED', 'MEMBER')
                  GROUP BY m.actor_id",
@@ -582,6 +583,35 @@ mod tests {
             .append_bot_reply_with_id(&scope, "1", Some("m1"), Some("b1"), "hey", 1_001)
             .unwrap();
         store.refresh_closeness(&scope, 2_000).unwrap();
+        assert!(store.list_closeness_scopes().unwrap().is_empty());
+    }
+
+    #[test]
+    fn recalled_user_messages_do_not_count_toward_closeness() {
+        let (_dir, store) = store();
+        let scope = ActiveScope::group("qq", "1").unwrap();
+        let ids = ["u1".to_string()];
+        let start = 1_700_000_000_000;
+        for day in 0..10 {
+            let ts = start + day * DAY_MS;
+            let msg_id = format!("m{day}");
+            say(&store, &scope, &msg_id, TrustTier::Member, ts);
+            store
+                .append_bot_reply_with_id(
+                    &scope,
+                    "1",
+                    Some(&msg_id),
+                    Some(&format!("b{day}")),
+                    "hey",
+                    ts + 1,
+                )
+                .unwrap();
+            store
+                .tombstone_recall(&scope, &msg_id, "u1", TrustTier::Member, ts + 2)
+                .unwrap();
+            store.refresh_closeness(&scope, ts + 3).unwrap();
+        }
+        assert!(store.load_closeness(&scope, &ids).unwrap().is_empty());
         assert!(store.list_closeness_scopes().unwrap().is_empty());
     }
 }

@@ -48,9 +48,9 @@ impl RhythmPolicy {
                 MIN_BUBBLE_PAUSE_MS,
                 MAX_BUBBLE_PAUSE_MS,
             ),
-            active_hours: self
-                .active_hours
-                .filter(|[start, end]| *start <= 24 && *end <= 24 && start != end),
+            active_hours: self.active_hours.filter(|[start, end]| {
+                *start <= 24 && *end <= 24 && start != end && !(*start == 0 && *end == 24)
+            }),
             off_hours_delay_ms: range(self.off_hours_delay_ms, 0, MAX_OFF_HOURS_DELAY_MS),
         }
     }

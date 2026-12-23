@@ -678,6 +678,84 @@ impl ScopedMemoryStore {
         Ok(())
     }
 
+    /// Lists scopes with any unrecalled chat or bot events newer than their independent
+    /// continuity cursors (`last_self_claims_seq` / `last_plans_seq`), regardless of salience or
+    /// message count, so quiet chats never miss follow-ups or self-memory extraction.
+    pub fn list_scopes_with_unscanned_continuity_events(
+        &self,
+    ) -> Result<Vec<ActiveScope>, MemoryError> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt = conn.prepare(
+            "SELECT DISTINCT e.scope
+             FROM events e
+             LEFT JOIN dream_cursors d ON d.scope = e.scope
+             WHERE e.scope != 'self'
+               AND e.recalled_at IS NULL
+               AND (
+                 (e.event_type = 'message' AND e.seq > COALESCE(d.last_plans_seq, 0))
+                 OR (e.event_type IN ('bot_reply', 'bot_followup')
+                     AND e.seq > COALESCE(d.last_self_claims_seq, 0))
+               )",
+        )?;
+        let raw_scopes: Vec<String> = stmt
+            .query_map([], |r| r.get(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(raw_scopes
+            .into_iter()
+            .filter_map(|s| ActiveScope::try_from(s).ok())
+            .collect())
+    }
+
+    /// Returns `(last_self_claims_seq, last_plans_seq)` for `scope`.
+    pub fn get_continuity_cursors(&self, scope: &ActiveScope) -> Result<(i64, i64), MemoryError> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(conn
+            .query_row(
+                "SELECT last_self_claims_seq, last_plans_seq
+                 FROM dream_cursors WHERE scope = ?1",
+                params![scope.to_key()],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+            )
+            .optional()?
+            .unwrap_or((0, 0)))
+    }
+
+    pub fn advance_self_claims_cursor(
+        &self,
+        scope: &ActiveScope,
+        last_seq: i64,
+        now_ts: i64,
+    ) -> Result<(), MemoryError> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute(
+            "INSERT INTO dream_cursors (scope, last_dreamed_seq, consecutive_rejections, last_rejected_watermark, last_self_claims_seq, last_plans_seq, updated_at)
+             VALUES (?1, 0, 0, 0, ?2, 0, ?3)
+             ON CONFLICT(scope) DO UPDATE SET
+               last_self_claims_seq = MAX(last_self_claims_seq, excluded.last_self_claims_seq),
+               updated_at = excluded.updated_at",
+            params![scope.to_key(), last_seq, now_ts],
+        )?;
+        Ok(())
+    }
+
+    pub fn advance_plans_cursor(
+        &self,
+        scope: &ActiveScope,
+        last_seq: i64,
+        now_ts: i64,
+    ) -> Result<(), MemoryError> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute(
+            "INSERT INTO dream_cursors (scope, last_dreamed_seq, consecutive_rejections, last_rejected_watermark, last_self_claims_seq, last_plans_seq, updated_at)
+             VALUES (?1, 0, 0, 0, 0, ?2, ?3)
+             ON CONFLICT(scope) DO UPDATE SET
+               last_plans_seq = MAX(last_plans_seq, excluded.last_plans_seq),
+               updated_at = excluded.updated_at",
+            params![scope.to_key(), last_seq, now_ts],
+        )?;
+        Ok(())
+    }
+
     /// Samples high-salience (`>= 0.5`) anchor events CHRONOLOGICALLY (`ORDER BY seq ASC LIMIT max_anchors`)
     /// after `after_seq`, PLUS low-rate deterministic unflagged (`salience < 0.5`) windows (RFC-0001 §9 #2:
     /// up to 2 unflagged anchors per page when unflagged backlog >= 12 or striding every 20 unflagged messages)
