@@ -142,3 +142,9 @@ tokio::spawn(async move {
 - Multi-Provider System 1 Decision Router: [src/decision/mod.rs](src/decision/mod.rs)
 - Dual-Track Cognition Engine, Anthropic Client, Slow Worker & Sandboxed Skills: [src/cognition/mod.rs](src/cognition/mod.rs) / [src/cognition/anthropic.rs](src/cognition/anthropic.rs) / [src/cognition/worker.rs](src/cognition/worker.rs) / [src/skills/mod.rs](src/skills/mod.rs) / [src/skills/web_read.rs](src/skills/web_read.rs)
 - Platform Adapters & Eval Suites: [src/adapters/telegram.rs](src/adapters/telegram.rs) / [src/adapters/onebot_v11.rs](src/adapters/onebot_v11.rs) / [src/adapters/discord.rs](src/adapters/discord.rs) / [src/adapters/local_sim.rs](src/adapters/local_sim.rs) / [src/eval/mod.rs](src/eval/mod.rs) / [src/eval/gate.rs](src/eval/gate.rs) / [src/eval/retrieval.rs](src/eval/retrieval.rs) / [src/eval/mcp.rs](src/eval/mcp.rs) / [src/eval/sticker.rs](src/eval/sticker.rs)
+
+## License
+
+Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or [MIT license](LICENSE-MIT), at your option.
+
+Unless you explicitly state otherwise, any contribution you intentionally submit for inclusion in this project, as defined in the Apache-2.0 license, is dual licensed as above, without any additional terms or conditions.

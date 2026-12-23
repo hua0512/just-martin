@@ -3,6 +3,7 @@ name = "martin-agent"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
 description = "Universal reactive agent loop, context pipeline, event bus, mid-run steering, and reversible plugin host"
 
 [dependencies]

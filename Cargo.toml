@@ -11,6 +11,7 @@ members = [
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.89"
+license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
 martin-kernel = { version = "0.1.0", path = "crates/martin-kernel" }
@@ -59,6 +60,7 @@ name = "just-martin"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
 description = "Social-Native AI Agent Harness for group chats and private DMs"
 
 [[bin]]

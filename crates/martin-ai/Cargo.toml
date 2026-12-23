@@ -3,6 +3,7 @@ name = "martin-ai"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
 description = "Unified multi-provider LLM streaming, tool-calling, thinking, and KV-cache SDK"
 
 [dependencies]

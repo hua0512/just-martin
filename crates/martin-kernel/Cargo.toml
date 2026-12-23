@@ -3,6 +3,7 @@ name = "martin-kernel"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
 description = "System 0 security microkernel, capability-based IFC tokens, reversible effect scopes, and modular SQLite migrations"
 
 [dependencies]
