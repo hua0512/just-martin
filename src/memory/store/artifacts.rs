@@ -124,8 +124,8 @@ pub fn read_confined_outbound_bytes(
 ) -> Result<(Vec<u8>, String), String> {
     let canon_file = fs::canonicalize(file_path)
         .map_err(|e| format!("outbound media file inaccessible: {e}"))?;
-    let meta = fs::metadata(&canon_file)
-        .map_err(|e| format!("outbound media metadata failed: {e}"))?;
+    let meta =
+        fs::metadata(&canon_file).map_err(|e| format!("outbound media metadata failed: {e}"))?;
     if !meta.is_file() {
         return Err("outbound media target is not a regular file".to_string());
     }
@@ -154,8 +154,7 @@ pub fn read_confined_outbound_bytes(
         ));
     }
 
-    let bytes =
-        fs::read(&canon_file).map_err(|e| format!("outbound media read failed: {e}"))?;
+    let bytes = fs::read(&canon_file).map_err(|e| format!("outbound media read failed: {e}"))?;
     if bytes.is_empty() {
         return Err("outbound media file is empty".to_string());
     }
@@ -244,7 +243,9 @@ pub(super) fn delete_artifacts_for_recalled_event_in_tx(
          WHERE scope = ?1",
     )?;
     let rows: Vec<(String, String, String)> = stmt
-        .query_map(params![scope_key], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .query_map(params![scope_key], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })?
         .collect::<Result<Vec<_>, _>>()?;
     drop(stmt);
 
@@ -451,8 +452,7 @@ impl ScopedMemoryStore {
         fs::rename(&tmp_path, &file_path)?;
 
         let fp_str = file_path.to_string_lossy().to_string();
-        let src_json =
-            serde_json::to_string(source_event_ids).unwrap_or_else(|_| "[]".to_string());
+        let src_json = serde_json::to_string(source_event_ids).unwrap_or_else(|_| "[]".to_string());
         let clean_title: String = title.trim().chars().take(120).collect();
 
         // Final transactional in-flight recall verification + DB insert!

@@ -1,7 +1,9 @@
 mod approvals;
 mod artifacts;
+mod continuity;
 mod events;
 mod facts;
+mod followups;
 mod recall;
 mod skills;
 mod tasks;
@@ -10,24 +12,26 @@ mod tests;
 mod wakeup;
 mod wiki;
 
+pub(in crate::memory) use approvals::list_pending_approvals_conn;
 pub use approvals::{
     ApprovalClaimOutcome, DEFAULT_APPROVAL_TTL_MS, NewPendingApproval, PendingApprovalRow,
     PendingApprovalSummary, generate_short_id_8hex,
 };
-pub(in crate::memory) use approvals::list_pending_approvals_conn;
 pub use artifacts::{
     ArtifactKind, ArtifactRow, MAX_HTML_ARTIFACT_BYTES, MAX_OUTBOUND_FILE_BYTES,
     MAX_OUTBOUND_IMAGE_BYTES, MAX_OUTBOUND_VOICE_BYTES, is_silk_v3, read_confined_outbound_bytes,
     scope_artifact_hash, scoped_media_dir, sniff_audio_mime,
 };
 pub(in crate::memory) use artifacts::{get_artifact_by_slug_conn, list_artifacts_conn};
-pub use wakeup::{NewWakeupJob, WakeupJobKind, WakeupJobRow, normalized_output_sha256};
-pub(in crate::memory) use wakeup::list_wakeup_jobs_conn;
+pub(in crate::memory) use skills::list_skill_metrics_conn;
 pub use skills::{
     NewSkillTrajectory, SkillMetricRow, SkillOrigin, SkillStatus, SkillTrajectoryRow,
 };
-pub(in crate::memory) use skills::list_skill_metrics_conn;
+pub(in crate::memory) use wakeup::list_wakeup_jobs_conn;
+pub use wakeup::{NewWakeupJob, WakeupJobKind, WakeupJobRow, normalized_output_sha256};
 
+pub use continuity::{BotStatement, SelfClaim, SelfClaimInput};
+pub(in crate::memory) use facts::list_memory_facts_conn;
 pub use facts::{
     EntityAliasInput, EpistemicBadge, FactAdminAction, FactAdminMutationResult, FactBatchSummary,
     FactCardinality, FactOpInput, FactOpKind, FactRecallOptions, FactRecallResult, FactStatus,
@@ -35,17 +39,18 @@ pub use facts::{
     format_epoch_ym, normalize_alias_key, normalize_predicate, parse_iso_to_epoch_ms,
     render_zone4_recalled_facts, slugify_entity,
 };
-pub(in crate::memory) use facts::list_memory_facts_conn;
+pub use followups::{ChatLine, FollowupPlan, MAX_PENDING_FOLLOWUPS, NewFollowup};
+pub(crate) use recall::strip_mentions;
 pub use recall::{format_dense_recall_query, should_expand_context};
 pub use tasks::{TurnTraceRecord, TurnTraceRow};
 pub(in crate::memory) use tasks::{
     list_gate_decisions_conn, list_turn_traces_conn, sample_unlabeled_gate_decisions_conn,
 };
+pub(crate) use wiki::split_markdown_chunks_for_file;
 pub use wiki::{
     extract_ev_refs, format_wiki_embed_text, parse_people_sections, preserve_pin_blocks,
     strip_provenance_for_embedding,
 };
-pub(crate) use wiki::split_markdown_chunks_for_file;
 
 use crate::config::Zone3Format;
 use crate::core::types::{
@@ -98,6 +103,8 @@ pub struct GateDecisionRecord {
     pub degraded: Option<String>,
     pub latency_ms: u64,
     pub shadow: bool,
+    /// `socialPosture` of the persona that was asked.
+    pub posture: String,
 }
 
 /// A logged gate decision without message text, as read back for reporting & Platt fitting.
@@ -118,6 +125,7 @@ pub struct GateDecisionRow {
     pub latency_ms: u64,
     pub shadow: bool,
     pub label: Option<String>,
+    pub posture: String,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -166,6 +174,7 @@ pub struct SampledDreamEvent {
     pub actor_name: String,
     pub trust_tier: String,
     pub salience: f64,
+    pub ts: i64,
     pub text: String,
 }
 
@@ -296,11 +305,24 @@ pub struct ScopedMemoryStore {
     jargon_gen: AtomicU64,
     pub(super) fact_gen: AtomicU64,
     pub(super) wiki_dirty_notify: Arc<Notify>,
+    /// Name stored with the bot's own messages; prompts quote them under it.
+    bot_name: std::sync::RwLock<String>,
 }
 
 impl ScopedMemoryStore {
     pub(super) fn lock_conn(&self) -> std::sync::MutexGuard<'_, Connection> {
         self.conn.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn set_bot_name(&self, name: &str) {
+        *self.bot_name.write().unwrap_or_else(|e| e.into_inner()) = name.to_string();
+    }
+
+    fn bot_name(&self) -> String {
+        self.bot_name
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     /// Applies modular per-plugin SQLite schema migrations registered in `registry`.
@@ -1220,6 +1242,20 @@ fn ensure_schema_migrations(
         }
     }
 
+    // 7b. Add `gate_decisions.posture`; older rows were all made without one.
+    {
+        let mut stmt = conn.prepare("PRAGMA table_info(gate_decisions)")?;
+        let cols: Vec<String> = stmt
+            .query_map([], |r| r.get(1))?
+            .collect::<Result<Vec<_>, _>>()?;
+        if !cols.iter().any(|c| c == "posture") {
+            conn.execute(
+                "ALTER TABLE gate_decisions ADD COLUMN posture TEXT NOT NULL DEFAULT 'balanced'",
+                [],
+            )?;
+        }
+    }
+
     // 8. Upgrade pre-Phase-4 `memory_facts` CHECK constraint to permit `'owner/canonical'` scope.
     {
         let ddl: Option<String> = conn
@@ -1272,6 +1308,40 @@ fn ensure_schema_migrations(
             )?;
         }
     }
+    // 9. Permit `ProactiveFollowup` in the `wakeup_jobs.kind` CHECK constraint.
+    {
+        let ddl: Option<String> = conn
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'wakeup_jobs'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(old) = ddl
+            && !old.contains("'ProactiveFollowup'")
+        {
+            // Reuse the existing definition, so the copy has the same columns in the same order.
+            let new = old
+                .replacen(
+                    "'ProactiveCheckin'",
+                    "'ProactiveCheckin', 'ProactiveFollowup'",
+                    1,
+                )
+                .replacen("wakeup_jobs", "wakeup_jobs_v2", 1);
+            conn.execute_batch(&format!(
+                "BEGIN;
+                 {new};
+                 INSERT INTO wakeup_jobs_v2 SELECT * FROM wakeup_jobs;
+                 DROP TABLE wakeup_jobs;
+                 ALTER TABLE wakeup_jobs_v2 RENAME TO wakeup_jobs;
+                 CREATE INDEX IF NOT EXISTS idx_wakeup_due
+                   ON wakeup_jobs(status, run_at) WHERE status = 'SCHEDULED';
+                 CREATE INDEX IF NOT EXISTS idx_wakeup_scope_kind
+                   ON wakeup_jobs(scope, kind, status, created_at DESC);
+                 COMMIT;"
+            ))?;
+        }
+    }
     Ok(())
 }
 
@@ -1322,6 +1392,7 @@ impl ScopedMemoryStore {
             jargon_gen: AtomicU64::new(0),
             fact_gen: AtomicU64::new(0),
             wiki_dirty_notify: Arc::new(Notify::new()),
+            bot_name: std::sync::RwLock::new(crate::persona::PersonaIdentity::default().name),
         };
         let _ = store.rebuild_legacy_wiki_chunks_if_needed();
         let _ = store.backfill_mcp_tools_fts_if_empty();
@@ -1357,6 +1428,7 @@ impl ScopedMemoryStore {
             jargon_gen: AtomicU64::new(0),
             fact_gen: AtomicU64::new(0),
             wiki_dirty_notify: Arc::new(Notify::new()),
+            bot_name: std::sync::RwLock::new(crate::persona::PersonaIdentity::default().name),
         };
         let _ = store.rebuild_legacy_wiki_chunks_if_needed();
         let _ = store.backfill_mcp_tools_fts_if_empty();
@@ -1626,7 +1698,9 @@ impl ScopedMemoryStore {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .get(&scope_key)
-                .and_then(|(dv, lg, m)| (*dv == data_ver && *lg == local_gen).then(|| Arc::clone(m)));
+                .and_then(|(dv, lg, m)| {
+                    (*dv == data_ver && *lg == local_gen).then(|| Arc::clone(m))
+                });
             if let Some(m) = cached {
                 m
             } else {
@@ -1666,11 +1740,7 @@ impl ScopedMemoryStore {
     ) -> Result<bool, MemoryError> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let ok = super::jargon::update_scope_jargon_admin_conn(
-            &conn,
-            jargon_id,
-            status,
-            meaning,
-            now_ts,
+            &conn, jargon_id, status, meaning, now_ts,
         )?;
         if ok {
             self.jargon_gen.fetch_add(1, Ordering::AcqRel);
@@ -1692,47 +1762,47 @@ impl ScopedMemoryStore {
     ) -> Result<Option<CachedAttachmentText>, MemoryError> {
         let scope_key = scope.to_key();
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        let row: Option<CachedAttachmentText> = if let Some(sha) = sha256_opt.filter(|s| !s.is_empty())
-        {
-            conn.query_row(
-                "SELECT sha256, file_name, mime_type, extracted_text, char_count, truncated
+        let row: Option<CachedAttachmentText> =
+            if let Some(sha) = sha256_opt.filter(|s| !s.is_empty()) {
+                conn.query_row(
+                    "SELECT sha256, file_name, mime_type, extracted_text, char_count, truncated
                  FROM attachment_text_cache
                  WHERE scope = ?1 AND sha256 = ?2",
-                params![scope_key, sha],
-                |r| {
-                    Ok(CachedAttachmentText {
-                        sha256: r.get(0)?,
-                        file_name: r.get(1)?,
-                        mime_type: r.get(2)?,
-                        extracted_text: r.get(3)?,
-                        char_count: r.get::<_, i64>(4)?.max(0) as usize,
-                        truncated: r.get::<_, i64>(5)? != 0,
-                    })
-                },
-            )
-            .optional()?
-        } else if let Some(uid) = unique_id_opt.filter(|s| !s.is_empty()) {
-            conn.query_row(
-                "SELECT sha256, file_name, mime_type, extracted_text, char_count, truncated
+                    params![scope_key, sha],
+                    |r| {
+                        Ok(CachedAttachmentText {
+                            sha256: r.get(0)?,
+                            file_name: r.get(1)?,
+                            mime_type: r.get(2)?,
+                            extracted_text: r.get(3)?,
+                            char_count: r.get::<_, i64>(4)?.max(0) as usize,
+                            truncated: r.get::<_, i64>(5)? != 0,
+                        })
+                    },
+                )
+                .optional()?
+            } else if let Some(uid) = unique_id_opt.filter(|s| !s.is_empty()) {
+                conn.query_row(
+                    "SELECT sha256, file_name, mime_type, extracted_text, char_count, truncated
                  FROM attachment_text_cache
                  WHERE scope = ?1 AND platform_unique_id = ?2
                  ORDER BY last_used_at DESC LIMIT 1",
-                params![scope_key, uid],
-                |r| {
-                    Ok(CachedAttachmentText {
-                        sha256: r.get(0)?,
-                        file_name: r.get(1)?,
-                        mime_type: r.get(2)?,
-                        extracted_text: r.get(3)?,
-                        char_count: r.get::<_, i64>(4)?.max(0) as usize,
-                        truncated: r.get::<_, i64>(5)? != 0,
-                    })
-                },
-            )
-            .optional()?
-        } else {
-            None
-        };
+                    params![scope_key, uid],
+                    |r| {
+                        Ok(CachedAttachmentText {
+                            sha256: r.get(0)?,
+                            file_name: r.get(1)?,
+                            mime_type: r.get(2)?,
+                            extracted_text: r.get(3)?,
+                            char_count: r.get::<_, i64>(4)?.max(0) as usize,
+                            truncated: r.get::<_, i64>(5)? != 0,
+                        })
+                    },
+                )
+                .optional()?
+            } else {
+                None
+            };
 
         if let Some(ref hit) = row {
             let _ = conn.execute(
@@ -1895,9 +1965,10 @@ impl ScopedMemoryStore {
             if let Some(rc) = rc_opt
                 && !rc.unavailable_or_recalled
             {
-                let (target_eid, target_allowed) =
-                    if !rc.is_external && !rc.target_event_id.is_empty() {
-                        let target_recalled: bool = conn
+                let (target_eid, target_allowed) = if !rc.is_external
+                    && !rc.target_event_id.is_empty()
+                {
+                    let target_recalled: bool = conn
                             .query_row(
                                 "SELECT EXISTS(SELECT 1 FROM events WHERE scope = ?1 AND event_id = ?2 AND recalled_at IS NOT NULL)
                                  OR EXISTS(SELECT 1 FROM recall_tombstones WHERE scope = ?1 AND event_id = ?2)",
@@ -1906,7 +1977,7 @@ impl ScopedMemoryStore {
                             )
                             .unwrap_or(0)
                             != 0;
-                        let target_tier_ok: bool = conn
+                    let target_tier_ok: bool = conn
                             .query_row(
                                 "SELECT trust_tier FROM events WHERE scope = ?1 AND event_id = ?2 LIMIT 1",
                                 params![scope_key, rc.target_event_id],
@@ -1914,10 +1985,13 @@ impl ScopedMemoryStore {
                             )
                             .optional()?
                             .is_none_or(|t| matches!(t.as_str(), "OWNER" | "TRUSTED" | "MEMBER"));
-                        (rc.target_event_id.clone(), !target_recalled && target_tier_ok)
-                    } else {
-                        (eid.clone(), true)
-                    };
+                    (
+                        rc.target_event_id.clone(),
+                        !target_recalled && target_tier_ok,
+                    )
+                } else {
+                    (eid.clone(), true)
+                };
                 if target_allowed {
                     for a in rc.media {
                         if a.kind == AttachmentKind::File && matches_name(&a) {
@@ -2071,9 +2145,11 @@ impl ScopedMemoryStore {
         }
         let sc_key = scope.to_key();
         self.with_read_conn(|conn| {
-            Ok(crate::memory::expressions::load_active_group_expressions_in_conn(
-                conn, &sc_key, limit,
-            )?)
+            Ok(
+                crate::memory::expressions::load_active_group_expressions_in_conn(
+                    conn, &sc_key, limit,
+                )?,
+            )
         })
     }
 

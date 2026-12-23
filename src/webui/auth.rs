@@ -183,8 +183,7 @@ impl WebAuthState {
     }
 
     pub fn validate_session_cookie(&self, raw_cookie_value: &str) -> bool {
-        if raw_cookie_value.len() != 64
-            || !raw_cookie_value.bytes().all(|b| b.is_ascii_hexdigit())
+        if raw_cookie_value.len() != 64 || !raw_cookie_value.bytes().all(|b| b.is_ascii_hexdigit())
         {
             return false;
         }
@@ -385,7 +384,11 @@ pub async fn require_auth_middleware(
     }
 
     // 2. Bearer token path (for CLI/programmatic clients & tests, rate-limited per IP).
-    if let Some(auth_hdr) = req.headers().get(AUTHORIZATION).and_then(|v| v.to_str().ok()) {
+    if let Some(auth_hdr) = req
+        .headers()
+        .get(AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+    {
         if auth.is_ip_locked_out(&peer) {
             return json_error_response(
                 StatusCode::TOO_MANY_REQUESTS,

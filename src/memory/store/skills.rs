@@ -297,7 +297,9 @@ pub(super) fn purge_skills_and_trajectories_for_recalled_event_in_tx(
          WHERE scope_key = ?1 AND origin = 'distilled'",
     )?;
     let sk_rows: Vec<(String, String, String)> = sk_stmt
-        .query_map(params![scope_key], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .query_map(params![scope_key], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })?
         .collect::<Result<Vec<_>, _>>()?;
     drop(sk_stmt);
 
@@ -519,7 +521,14 @@ impl ScopedMemoryStore {
                      file_path = ?4,
                      updated_at = ?5
                  WHERE slug = ?6",
-                params![next_status, next_clean, merged_json, file_path, now_ts, slug],
+                params![
+                    next_status,
+                    next_clean,
+                    merged_json,
+                    file_path,
+                    now_ts,
+                    slug
+                ],
             )?;
         } else {
             let src_json =
@@ -604,7 +613,12 @@ impl ScopedMemoryStore {
             "UPDATE skill_metrics
              SET status = ?1, clean_validations = ?2, updated_at = ?3
              WHERE slug = ?4",
-            params![rec.status.as_db_str(), rec.clean_validations as i64, now_ts, slug],
+            params![
+                rec.status.as_db_str(),
+                rec.clean_validations as i64,
+                now_ts,
+                slug
+            ],
         )?;
         rec.updated_at = now_ts;
         tx.commit()?;

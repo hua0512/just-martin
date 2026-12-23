@@ -19,7 +19,9 @@ use image::codecs::gif::GifDecoder;
 use image::codecs::jpeg::JpegEncoder;
 use image::codecs::webp::WebPDecoder;
 use image::imageops::FilterType;
-use image::{AnimationDecoder, DynamicImage, GenericImageView, ImageDecoder, Limits, Rgba, RgbaImage};
+use image::{
+    AnimationDecoder, DynamicImage, GenericImageView, ImageDecoder, Limits, Rgba, RgbaImage,
+};
 use quick_xml::Reader as XmlReader;
 use quick_xml::events::Event as XmlEvent;
 use std::io::{Cursor, Read};
@@ -84,7 +86,8 @@ fn is_disallowed_binary_magic(bytes: &[u8]) -> bool {
             || h4 == [0x1A, 0x45, 0xDF, 0xA3] // EBML/WebM/MKV
             || h4 == [0x52, 0x61, 0x72, 0x21] // RAR
             || h4 == [0x37, 0x7A, 0xBC, 0xAF] // 7z
-            || h4 == [0xFD, 0x37, 0x7A, 0x58] // XZ
+            || h4 == [0xFD, 0x37, 0x7A, 0x58]
+        // XZ
         {
             return true;
         }
@@ -669,8 +672,7 @@ fn validate_png_predictor_parms(
     let row_bytes = bpp
         .checked_mul(eff_cols)
         .ok_or_else(|| "PDF PNG Predictor row_bytes overflow".to_string())?;
-    if row_bytes > PDF_MAX_PREDICTOR_ROW_BYTES as u64
-        || row_bytes > decompressed_len.max(1) as u64
+    if row_bytes > PDF_MAX_PREDICTOR_ROW_BYTES as u64 || row_bytes > decompressed_len.max(1) as u64
     {
         return Err(format!(
             "PDF PNG Predictor row allocation ({row_bytes} bytes) exceeds safety cap"
@@ -813,9 +815,7 @@ fn preflight_scan_raw_pdf_streams(bytes: &[u8]) -> Result<(), String> {
             let has_ascii85 = find_subslice(dict_bytes, b"/ASCII85Decode").is_some();
             if flate_mentions.saturating_add(usize::from(has_ascii85)) > PDF_MAX_FILTER_CHAIN_DEPTH
             {
-                return Err(
-                    "PDF stream filter chain exceeds safety depth cap".to_string(),
-                );
+                return Err("PDF stream filter chain exceeds safety depth cap".to_string());
             }
             let mut decoded_len = stream_slice.len();
             if flate_mentions > 0 || is_zlib_header(stream_slice) {
@@ -1267,7 +1267,9 @@ pub fn try_build_animated_storyboard_jpeg(
                 .map_err(|e| format!("GIF decode error: {e}"))?;
             let (w, h) = dec.dimensions();
             if w > ANIM_MAX_CANVAS_DIM || h > ANIM_MAX_CANVAS_DIM {
-                return Err(format!("GIF dimensions {w}x{h} exceed {ANIM_MAX_CANVAS_DIM} cap"));
+                return Err(format!(
+                    "GIF dimensions {w}x{h} exceed {ANIM_MAX_CANVAS_DIM} cap"
+                ));
             }
             dec.set_limits(limits)
                 .map_err(|e| format!("GIF limits rejected: {e}"))?;
@@ -1281,7 +1283,9 @@ pub fn try_build_animated_storyboard_jpeg(
             }
             let (w, h) = dec.dimensions();
             if w > ANIM_MAX_CANVAS_DIM || h > ANIM_MAX_CANVAS_DIM {
-                return Err(format!("WebP dimensions {w}x{h} exceed {ANIM_MAX_CANVAS_DIM} cap"));
+                return Err(format!(
+                    "WebP dimensions {w}x{h} exceed {ANIM_MAX_CANVAS_DIM} cap"
+                ));
             }
             dec.set_limits(limits)
                 .map_err(|e| format!("WebP limits rejected: {e}"))?;
@@ -1302,10 +1306,7 @@ pub fn try_build_animated_storyboard_jpeg(
     Ok(Some((jpeg_bytes, data_uri)))
 }
 
-fn collect_bounded_frames<'a>(
-    frames_iter: image::Frames<'a>,
-    deadline: Instant,
-) -> Vec<RgbaImage> {
+fn collect_bounded_frames<'a>(frames_iter: image::Frames<'a>, deadline: Instant) -> Vec<RgbaImage> {
     let mut out = Vec::new();
     let mut retained_bytes: u64 = 0;
     for frame_res in frames_iter {
@@ -1321,7 +1322,11 @@ fn collect_bounded_frames<'a>(
         // so full-canvas buffers (`<= 16 MiB` at 2048x2048) are dropped before decoding the next frame.
         let compact = if w > STORYBOARD_TILE_MAX || h > STORYBOARD_TILE_MAX {
             DynamicImage::ImageRgba8(raw)
-                .resize(STORYBOARD_TILE_MAX, STORYBOARD_TILE_MAX, FilterType::Triangle)
+                .resize(
+                    STORYBOARD_TILE_MAX,
+                    STORYBOARD_TILE_MAX,
+                    FilterType::Triangle,
+                )
                 .to_rgba8()
         } else {
             raw
@@ -1351,7 +1356,8 @@ fn is_blank_or_solid_frame(img: &RgbaImage) -> bool {
     for y in (0..h).step_by(step_y as usize) {
         for x in (0..w).step_by(step_x as usize) {
             let p = img.get_pixel(x, y);
-            let luma = ((u16::from(p[0]) * 77 + u16::from(p[1]) * 150 + u16::from(p[2]) * 29) >> 8) as u8;
+            let luma =
+                ((u16::from(p[0]) * 77 + u16::from(p[1]) * 150 + u16::from(p[2]) * 29) >> 8) as u8;
             if luma < min_luma {
                 min_luma = luma;
             }
@@ -1422,7 +1428,11 @@ pub fn compose_2x2_storyboard_jpeg(frames: &[DynamicImage]) -> Result<Vec<u8>, S
         .map(|img| {
             let (w, h) = img.dimensions();
             if w > STORYBOARD_TILE_MAX || h > STORYBOARD_TILE_MAX {
-                img.resize(STORYBOARD_TILE_MAX, STORYBOARD_TILE_MAX, FilterType::Triangle)
+                img.resize(
+                    STORYBOARD_TILE_MAX,
+                    STORYBOARD_TILE_MAX,
+                    FilterType::Triangle,
+                )
             } else {
                 img.clone()
             }
@@ -1590,38 +1600,39 @@ pub async fn try_build_video_storyboard_jpeg(
     }
 
     let tmp_path = tmp.path().to_path_buf();
-    let storyboard = tokio::task::spawn_blocking(move || -> Result<Option<(Vec<u8>, String)>, String> {
-        let mut frame_paths: Vec<PathBuf> = std::fs::read_dir(&tmp_path)
-            .map_err(|e| e.to_string())?
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| {
-                p.file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| n.starts_with("frame_") && n.ends_with(".jpg"))
-            })
-            .collect();
-        frame_paths.sort();
-        if frame_paths.is_empty() {
-            return Ok(None);
-        }
-        let mut imgs = Vec::new();
-        for p in frame_paths.into_iter().take(4) {
-            if let Ok(bytes) = std::fs::read(&p)
-                && let Ok(img) = image::load_from_memory(&bytes)
-            {
-                imgs.push(img);
+    let storyboard =
+        tokio::task::spawn_blocking(move || -> Result<Option<(Vec<u8>, String)>, String> {
+            let mut frame_paths: Vec<PathBuf> = std::fs::read_dir(&tmp_path)
+                .map_err(|e| e.to_string())?
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.starts_with("frame_") && n.ends_with(".jpg"))
+                })
+                .collect();
+            frame_paths.sort();
+            if frame_paths.is_empty() {
+                return Ok(None);
             }
-        }
-        if imgs.is_empty() {
-            return Ok(None);
-        }
-        let jpeg = compose_2x2_storyboard_jpeg(&imgs)?;
-        let uri = format!("data:image/jpeg;base64,{}", encode_base64(&jpeg));
-        Ok(Some((jpeg, uri)))
-    })
-    .await
-    .map_err(|e| e.to_string())??;
+            let mut imgs = Vec::new();
+            for p in frame_paths.into_iter().take(4) {
+                if let Ok(bytes) = std::fs::read(&p)
+                    && let Ok(img) = image::load_from_memory(&bytes)
+                {
+                    imgs.push(img);
+                }
+            }
+            if imgs.is_empty() {
+                return Ok(None);
+            }
+            let jpeg = compose_2x2_storyboard_jpeg(&imgs)?;
+            let uri = format!("data:image/jpeg;base64,{}", encode_base64(&jpeg));
+            Ok(Some((jpeg, uri)))
+        })
+        .await
+        .map_err(|e| e.to_string())??;
 
     Ok(storyboard)
 }

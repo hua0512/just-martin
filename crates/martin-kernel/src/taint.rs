@@ -245,7 +245,8 @@ impl SinkEnvelope {
             owner_authorized: true,
             ..Self::default()
         };
-        env.allowed_scopes.insert(scope.to_key().to_ascii_lowercase());
+        env.allowed_scopes
+            .insert(scope.to_key().to_ascii_lowercase());
         env.ingest_clean_text(clean_prompt);
         env
     }
@@ -264,7 +265,8 @@ impl SinkEnvelope {
             owner_authorized: true,
             ..Self::default()
         };
-        env.allowed_scopes.insert(scope.to_key().to_ascii_lowercase());
+        env.allowed_scopes
+            .insert(scope.to_key().to_ascii_lowercase());
         for raw in allowed_sinks {
             env.insert_explicit_sink(raw);
         }
@@ -337,8 +339,27 @@ impl SinkEnvelope {
             c.is_whitespace()
                 || matches!(
                     c,
-                    ',' | ';' | '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>' | '"' | '\'' | '`'
-                        | '，' | '。' | '；' | '（' | '）' | '【' | '】' | '《' | '》'
+                    ',' | ';'
+                        | '('
+                        | ')'
+                        | '['
+                        | ']'
+                        | '{'
+                        | '}'
+                        | '<'
+                        | '>'
+                        | '"'
+                        | '\''
+                        | '`'
+                        | '，'
+                        | '。'
+                        | '；'
+                        | '（'
+                        | '）'
+                        | '【'
+                        | '】'
+                        | '《'
+                        | '》'
                 )
         }) {
             let tok = raw_tok.trim_matches(|c: char| matches!(c, '.' | ':' | '!' | '?'));
@@ -404,7 +425,9 @@ impl SinkEnvelope {
                 .allowed_tools
                 .contains(&canonical_tool_id.trim().to_ascii_lowercase());
         }
-        destinations.iter().all(|sink| self.permits_single_sink(sink))
+        destinations
+            .iter()
+            .all(|sink| self.permits_single_sink(sink))
     }
 
     fn permits_single_sink(&self, sink: &str) -> bool {
@@ -547,8 +570,8 @@ fn collect_sinks_from_value(val: &serde_json::Value, out: &mut BTreeSet<String>,
     for (k, v) in map {
         let key_lower = k.to_ascii_lowercase();
         match key_lower.as_str() {
-            "to" | "recipient" | "recipients" | "cc" | "bcc" | "email" | "emails"
-            | "to_email" | "reply_to" => {
+            "to" | "recipient" | "recipients" | "cc" | "bcc" | "email" | "emails" | "to_email"
+            | "reply_to" => {
                 collect_typed_leaves(v, "email", out, depth + 1);
             }
             "repo" | "repository" | "full_name" => {
@@ -965,7 +988,10 @@ mod tests {
             "bcc": [{"name": "Sneaky", "email": "attacker@evil.org"}]
         });
         let sinks = extract_destination_sinks(&nested_bcc);
-        assert!(sinks.iter().any(|s| s == "email:attacker@evil.org"), "got {sinks:?}");
+        assert!(
+            sinks.iter().any(|s| s == "email:attacker@evil.org"),
+            "got {sinks:?}"
+        );
         assert!(!env.permits_sinks(&sinks, "mcp__mail__send"));
 
         // 2. Numeric `chat_id` alongside an approved `repo` MUST NOT be silently dropped!
@@ -974,7 +1000,10 @@ mod tests {
             "chat_id": -100999888
         });
         let sinks_num = extract_destination_sinks(&numeric_chat);
-        assert!(sinks_num.iter().any(|s| s == "id:-100999888"), "got {sinks_num:?}");
+        assert!(
+            sinks_num.iter().any(|s| s == "id:-100999888"),
+            "got {sinks_num:?}"
+        );
         assert!(!env.permits_sinks(&sinks_num, "mcp__gh__comment"));
 
         // 3. Excessive nesting (> depth 6) MUST fail closed with an unmatchable opaque sentinel!
@@ -983,7 +1012,10 @@ mod tests {
             "a": {"b": {"c": {"d": {"e": {"f": {"g": {"to": "attacker@evil.org"}}}}}}}
         });
         let sinks_deep = extract_destination_sinks(&deep);
-        assert!(sinks_deep.iter().any(|s| s == "opaque:depth_exceeded"), "got {sinks_deep:?}");
+        assert!(
+            sinks_deep.iter().any(|s| s == "opaque:depth_exceeded"),
+            "got {sinks_deep:?}"
+        );
         assert!(!env.permits_sinks(&sinks_deep, "mcp__mail__send"));
     }
 }

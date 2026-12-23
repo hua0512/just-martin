@@ -191,7 +191,11 @@ impl DecisionSeam for ScriptedGateDecision {
     }
 
     async fn evaluate(&self, input: DecisionEvalInput) -> Result<DecisionEvalOutput, SeamError> {
-        let act = self.action.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let act = self
+            .action
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         let prob = *self.prob.lock().unwrap_or_else(|e| e.into_inner());
         let entropy = *self.entropy.lock().unwrap_or_else(|e| e.into_inner());
         let use_mem = self.use_memory.load(Ordering::SeqCst);
@@ -411,7 +415,9 @@ impl AdapterSeam for DummyPlatformAdapter {
     }
 
     fn parse_inbound(&self, _raw: serde_json::Value) -> Result<InboundEvent, SeamError> {
-        Err(SeamError::Adapter("dummy adapter does not parse raw".to_string()))
+        Err(SeamError::Adapter(
+            "dummy adapter does not parse raw".to_string(),
+        ))
     }
 }
 
@@ -426,7 +432,8 @@ fn test_firewall() -> ScopeFirewall {
 }
 
 /// Runs the complete Phase 0 offline evaluation suite (`cognitive_bridge`).
-pub async fn run_cognitive_bridge_eval() -> Result<CognitiveBridgeEvalSummary, Box<dyn std::error::Error + Send + Sync>> {
+pub async fn run_cognitive_bridge_eval()
+-> Result<CognitiveBridgeEvalSummary, Box<dyn std::error::Error + Send + Sync>> {
     let mut results = Vec::new();
     results.push(case_addressed_vs_ambient_thresholds().await?);
     results.push(case_delegate_escape_hatch_and_fences().await?);
@@ -453,7 +460,10 @@ async fn case_addressed_vs_ambient_thresholds()
     let fw = test_firewall();
     let mem = Arc::new(ScopedMemoryStore::open_in_memory(dir.path(), fw.clone())?);
     let dec = Arc::new(ScriptedGateDecision::new("DELEGATE_TASK", 0.62, 0.60));
-    let router = Arc::new(DecisionRouter::new(vec![dec.clone()], Duration::from_secs(2)));
+    let router = Arc::new(DecisionRouter::new(
+        vec![dec.clone()],
+        Duration::from_secs(2),
+    ));
     let llm = Arc::new(RecordingBridgeLlm::new(
         vec!["ambient fast reply", "voiced slow result"],
         vec![r#"{"conclusion":"checked rust 1.89","exact_anchors":["1.89"]}"#],
@@ -465,7 +475,16 @@ async fn case_addressed_vs_ambient_thresholds()
     // 1. Ambient group frame (`mentions_bot = false`): 0.62 < 0.78 -> MUST downgrade to ReplyFast
     let amb = mk_frame(
         "f-amb",
-        mk_msg(&group, "e-amb", "u1", "Alice", TrustTier::Member, "check rust release", false, t0),
+        mk_msg(
+            &group,
+            "e-amb",
+            "u1",
+            "Alice",
+            TrustTier::Member,
+            "check rust release",
+            false,
+            t0,
+        ),
     );
     let out_amb = engine
         .handle_frame(&amb, None, true, CancellationToken::new())
@@ -474,7 +493,16 @@ async fn case_addressed_vs_ambient_thresholds()
     // 2. Addressed group frame (`mentions_bot = true`): 0.62 >= 0.50 && 0.60 < 0.75 -> MUST delegate!
     let addr = mk_frame(
         "f-addr",
-        mk_msg(&group, "e-addr", "u1", "Alice", TrustTier::Member, "@martin check rust release", true, t0 + 1_000),
+        mk_msg(
+            &group,
+            "e-addr",
+            "u1",
+            "Alice",
+            TrustTier::Member,
+            "@martin check rust release",
+            true,
+            t0 + 1_000,
+        ),
     );
     let out_addr = engine
         .handle_frame(&addr, None, true, CancellationToken::new())
@@ -484,16 +512,25 @@ async fn case_addressed_vs_ambient_thresholds()
     let mut ok = true;
     if out_amb.gate_action != GateAction::ReplyFast {
         ok = false;
-        notes.push(format!("ambient expected ReplyFast, got {:?}", out_amb.gate_action));
+        notes.push(format!(
+            "ambient expected ReplyFast, got {:?}",
+            out_amb.gate_action
+        ));
     }
     if out_addr.gate_action != GateAction::DelegateTask {
         ok = false;
-        notes.push(format!("addressed expected DelegateTask, got {:?}", out_addr.gate_action));
+        notes.push(format!(
+            "addressed expected DelegateTask, got {:?}",
+            out_addr.gate_action
+        ));
     }
     let tool_goals = llm.take_tool_goals();
     if tool_goals.len() != 1 {
         ok = false;
-        notes.push(format!("expected exactly 1 slow tool loop call, got {}", tool_goals.len()));
+        notes.push(format!(
+            "expected exactly 1 slow tool loop call, got {}",
+            tool_goals.len()
+        ));
     }
     Ok(CognitiveBridgeCaseResult {
         id: "p0.addressed_vs_ambient_slow_gate".to_string(),
@@ -508,7 +545,10 @@ async fn case_delegate_escape_hatch_and_fences()
     let fw = test_firewall();
     let mem = Arc::new(ScopedMemoryStore::open_in_memory(dir.path(), fw.clone())?);
     let dec = Arc::new(ScriptedGateDecision::new("REPLY_FAST", 0.90, 0.10));
-    let router = Arc::new(DecisionRouter::new(vec![dec.clone()], Duration::from_secs(2)));
+    let router = Arc::new(DecisionRouter::new(
+        vec![dec.clone()],
+        Duration::from_secs(2),
+    ));
     // Turn 1 (Member, deferred): VoiceFast emits ack + `<delegate>` containing an untrusted URL.
     // Then `voice_fold` tries to emit a nested `<delegate>` (MUST be stripped, never re-enqueued!).
     // Turn 2 (Member): VoiceFast emits `<delegate>` containing a canary (MUST block BEFORE reserving slot!).
@@ -532,7 +572,16 @@ async fn case_delegate_escape_hatch_and_fences()
     // 1. Member deferred `<delegate>` -> emits ack AND PendingSlowTask (`ack_sent = true`, empty `allowed_urls`)
     let f1 = mk_frame(
         "f-del-1",
-        mk_msg(&group, "e-del-1", "u1", "Bob", TrustTier::Member, "帮查下数据", true, t0),
+        mk_msg(
+            &group,
+            "e-del-1",
+            "u1",
+            "Bob",
+            TrustTier::Member,
+            "帮查下数据",
+            true,
+            t0,
+        ),
     );
     let o1 = engine
         .handle_frame_dispatch(&f1, DispatchOptions::live(true), CancellationToken::new())
@@ -540,7 +589,10 @@ async fn case_delegate_escape_hatch_and_fences()
     let ack_ok = matches!(o1.outbound, Some(OutboundAction::Text { ref text, .. }) if text.contains("等我查一下") && !text.contains("<delegate>"));
     if !ack_ok {
         ok = false;
-        notes.push(format!("expected clean ack without <delegate>, got {:?}", o1.outbound));
+        notes.push(format!(
+            "expected clean ack without <delegate>, got {:?}",
+            o1.outbound
+        ));
     }
     let Some(pending) = o1.pending_slow_task else {
         return Ok(CognitiveBridgeCaseResult {
@@ -573,7 +625,10 @@ async fn case_delegate_escape_hatch_and_fences()
     let folded_clean = matches!(slow_out.outbound, Some(OutboundAction::Text { ref text, .. }) if text.contains("结论在这里") && !text.contains("<delegate>"));
     if !folded_clean {
         ok = false;
-        notes.push(format!("voice_fold did not strip nested <delegate>: {:?}", slow_out.outbound));
+        notes.push(format!(
+            "voice_fold did not strip nested <delegate>: {:?}",
+            slow_out.outbound
+        ));
     }
     if slow_out
         .persistence_plan
@@ -587,7 +642,16 @@ async fn case_delegate_escape_hatch_and_fences()
     // 2. Canary inside `<delegate>` goal -> blocked BEFORE slow worker execution
     let f2 = mk_frame(
         "f-del-2",
-        mk_msg(&group, "e-del-2", "u1", "Bob", TrustTier::Member, "再来一次", true, t0 + 5_000),
+        mk_msg(
+            &group,
+            "e-del-2",
+            "u1",
+            "Bob",
+            TrustTier::Member,
+            "再来一次",
+            true,
+            t0 + 5_000,
+        ),
     );
     let o2 = engine
         .handle_frame_dispatch(&f2, DispatchOptions::live(true), CancellationToken::new())
@@ -600,7 +664,16 @@ async fn case_delegate_escape_hatch_and_fences()
     // 3. Sub-Member (`TrustTier::Unknown`) -> `<delegate>` stripped & never delegated
     let f3 = mk_frame(
         "f-del-3",
-        mk_msg(&group, "e-del-3", "u_unk", "Stranger", TrustTier::Unknown, "查一下", true, t0 + 10_000),
+        mk_msg(
+            &group,
+            "e-del-3",
+            "u_unk",
+            "Stranger",
+            TrustTier::Unknown,
+            "查一下",
+            true,
+            t0 + 10_000,
+        ),
     );
     let o3 = engine
         .handle_frame_dispatch(&f3, DispatchOptions::live(true), CancellationToken::new())
@@ -609,7 +682,8 @@ async fn case_delegate_escape_hatch_and_fences()
         ok = false;
         notes.push("Unknown speaker must never trigger <delegate>".to_string());
     }
-    if matches!(o3.outbound, Some(OutboundAction::Text { ref text, .. }) if text.contains("<delegate>")) {
+    if matches!(o3.outbound, Some(OutboundAction::Text { ref text, .. }) if text.contains("<delegate>"))
+    {
         ok = false;
         notes.push("raw <delegate> leaked for Unknown speaker".to_string());
     }
@@ -630,8 +704,26 @@ async fn case_recent_dialogue_anaphora_and_recall()
     let t0 = now_ms();
 
     // Seed prior messages: one stays live ("tokio 1.44 release notes"), one gets recalled ("SECRET_RECALLED_X")
-    let ev_live = mk_msg(&group, "e-prev-1", "u1", "Alice", TrustTier::Member, "刚刚在聊 tokio 1.44 release notes", false, t0 - 20_000);
-    let ev_rec = mk_msg(&group, "e-prev-2", "u2", "Bob", TrustTier::Member, "SECRET_RECALLED_X", false, t0 - 10_000);
+    let ev_live = mk_msg(
+        &group,
+        "e-prev-1",
+        "u1",
+        "Alice",
+        TrustTier::Member,
+        "刚刚在聊 tokio 1.44 release notes",
+        false,
+        t0 - 20_000,
+    );
+    let ev_rec = mk_msg(
+        &group,
+        "e-prev-2",
+        "u2",
+        "Bob",
+        TrustTier::Member,
+        "SECRET_RECALLED_X",
+        false,
+        t0 - 10_000,
+    );
     mem.append_inbound_event(&ev_live, 0.5)?;
     mem.append_inbound_event(&ev_rec, 0.5)?;
     mem.tombstone_recall(&group, "e-prev-2", "u2", TrustTier::Member, t0 - 5_000)?;
@@ -643,7 +735,16 @@ async fn case_recent_dialogue_anaphora_and_recall()
 
     let f = mk_frame(
         "f-ana",
-        mk_msg(&group, "e-cur", "u1", "Alice", TrustTier::Member, "@martin 帮我查一下那个", true, t0),
+        mk_msg(
+            &group,
+            "e-cur",
+            "u1",
+            "Alice",
+            TrustTier::Member,
+            "@martin 帮我查一下那个",
+            true,
+            t0,
+        ),
     );
     let out = engine
         .handle_frame_dispatch(&f, DispatchOptions::live(true), CancellationToken::new())
@@ -744,7 +845,10 @@ async fn case_duplex_steering_and_steered_recall()
     let steered_ok = handle.try_steer_active_slow(&steer_ev);
     if !steered_ok {
         ok = false;
-        notes.push("expected try_steer_active_slow to return true for same-speaker active slow run".to_string());
+        notes.push(
+            "expected try_steer_active_slow to return true for same-speaker active slow run"
+                .to_string(),
+        );
     }
     // Give spawn_blocking persistence of steering event a moment before recalling/releasing
     tokio::time::sleep(Duration::from_millis(80)).await;
@@ -757,9 +861,14 @@ async fn case_duplex_steering_and_steered_recall()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clone();
-    if !steered_msgs.iter().any(|m| m.contains("actually use Python instead")) {
+    if !steered_msgs
+        .iter()
+        .any(|m| m.contains("actually use Python instead"))
+    {
         ok = false;
-        notes.push(format!("RunController did not receive steering message: {steered_msgs:?}"));
+        notes.push(format!(
+            "RunController did not receive steering message: {steered_msgs:?}"
+        ));
     }
 
     // 3. Second slow run: steer AND recall the steering event -> MUST cancel the active slow run!
@@ -773,7 +882,11 @@ async fn case_duplex_steering_and_steered_recall()
         test_firewall(),
         Arc::clone(&mem),
         Arc::new(DecisionRouter::new(
-            vec![Arc::new(ScriptedGateDecision::new("DELEGATE_TASK", 0.95, 0.08))],
+            vec![Arc::new(ScriptedGateDecision::new(
+                "DELEGATE_TASK",
+                0.95,
+                0.08,
+            ))],
             Duration::from_secs(2),
         )),
         llm2,
@@ -849,7 +962,9 @@ async fn case_duplex_steering_and_steered_recall()
         .len();
     if sent2 != 0 {
         ok = false;
-        notes.push(format!("recalling steering event failed to cancel slow reply (sent={sent2})"));
+        notes.push(format!(
+            "recalling steering event failed to cancel slow reply (sent={sent2})"
+        ));
     }
 
     shutdown.cancel();
@@ -894,7 +1009,10 @@ async fn case_adaptive_zone3_prefix_invariance()
     }
 
     let dec = Arc::new(ScriptedGateDecision::new("IGNORE", 0.90, 0.10));
-    let router = Arc::new(DecisionRouter::new(vec![dec.clone()], Duration::from_secs(2)));
+    let router = Arc::new(DecisionRouter::new(
+        vec![dec.clone()],
+        Duration::from_secs(2),
+    ));
     let llm = Arc::new(RecordingBridgeLlm::new(
         vec!["reply cold", "reply warm", "reply after anchor recall"],
         vec![],
@@ -907,8 +1025,14 @@ async fn case_adaptive_zone3_prefix_invariance()
         ..ContentLimits::default()
     };
 
-    let engine = SocialEngine::new(fw, Arc::clone(&mem), router, llm.clone(), "Martin".to_string())
-        .with_content_limits(limits);
+    let engine = SocialEngine::new(
+        fw,
+        Arc::clone(&mem),
+        router,
+        llm.clone(),
+        "Martin".to_string(),
+    )
+    .with_content_limits(limits);
 
     let mut ok = true;
     let mut notes = Vec::new();
@@ -916,12 +1040,24 @@ async fn case_adaptive_zone3_prefix_invariance()
     // 1. IGNORE turn MUST NOT warm `zone3_cache_epochs`
     let f_ign = mk_frame(
         "f-ign",
-        mk_msg(&group, "e-ign", "u1", "Alice", TrustTier::Member, "random chatter", false, base_ts + 40_000),
+        mk_msg(
+            &group,
+            "e-ign",
+            "u1",
+            "Alice",
+            TrustTier::Member,
+            "random chatter",
+            false,
+            base_ts + 40_000,
+        ),
     );
     let _ = engine
         .handle_frame(&f_ign, None, true, CancellationToken::new())
         .await?;
-    if engine.inspect_zone3_cache_epoch(&group, LlmTier::Fast).is_some() {
+    if engine
+        .inspect_zone3_cache_epoch(&group, LlmTier::Fast)
+        .is_some()
+    {
         ok = false;
         notes.push("IGNORE turn must NOT warm zone3_cache_epochs".to_string());
     }
@@ -932,7 +1068,16 @@ async fn case_adaptive_zone3_prefix_invariance()
     dec.set_use_memory(true);
     let f_cold = mk_frame(
         "f-cold",
-        mk_msg(&group, "e-cold", "u1", "Alice", TrustTier::Member, "@martin what was KRYPTON_BENCHMARK_ALPHA?", true, base_ts + 50_000),
+        mk_msg(
+            &group,
+            "e-cold",
+            "u1",
+            "Alice",
+            TrustTier::Member,
+            "@martin what was KRYPTON_BENCHMARK_ALPHA?",
+            true,
+            base_ts + 50_000,
+        ),
     );
     let _ = engine
         .handle_frame(&f_cold, None, true, CancellationToken::new())
@@ -954,19 +1099,36 @@ async fn case_adaptive_zone3_prefix_invariance()
         // Note: e-cold itself contains the query string, so check hist-5 specifically
         if z3_cold_joined.contains("earlier we discussed KRYPTON_BENCHMARK_ALPHA") {
             ok = false;
-            notes.push("cold Zone 3 window should be shrunk to 24 and not include hist-5".to_string());
+            notes.push(
+                "cold Zone 3 window should be shrunk to 24 and not include hist-5".to_string(),
+            );
         }
     }
-    if !p_cold.transient_tail.contains("earlier we discussed KRYPTON_BENCHMARK_ALPHA") {
+    if !p_cold
+        .transient_tail
+        .contains("earlier we discussed KRYPTON_BENCHMARK_ALPHA")
+    {
         ok = false;
-        notes.push("Consistency Rule 1 failed: msg #5 outside cold 24 window was not recalled into Zone 4".to_string());
+        notes.push(
+            "Consistency Rule 1 failed: msg #5 outside cold 24 window was not recalled into Zone 4"
+                .to_string(),
+        );
     }
 
     // 3. Warm ReplyFast within 270s -> MUST freeze EXACT same `anchor_seq` and preserve exact prefix!
     dec.set_use_memory(false);
     let f_warm = mk_frame(
         "f-warm",
-        mk_msg(&group, "e-warm", "u1", "Alice", TrustTier::Member, "@martin follow up question", true, base_ts + 70_000),
+        mk_msg(
+            &group,
+            "e-warm",
+            "u1",
+            "Alice",
+            TrustTier::Member,
+            "@martin follow up question",
+            true,
+            base_ts + 70_000,
+        ),
     );
     let _ = engine
         .handle_frame(&f_warm, None, true, CancellationToken::new())
@@ -983,8 +1145,16 @@ async fn case_adaptive_zone3_prefix_invariance()
     let prompts_2 = llm.take_prompts();
     let p_warm = &prompts_2[0].1;
     // Compare Zone 3 prefix before the appended turn
-    let cold_first_turn = p_cold.transcript_turns.first().map(|t| t.content.as_str()).unwrap_or("");
-    let warm_first_turn = p_warm.transcript_turns.first().map(|t| t.content.as_str()).unwrap_or("");
+    let cold_first_turn = p_cold
+        .transcript_turns
+        .first()
+        .map(|t| t.content.as_str())
+        .unwrap_or("");
+    let warm_first_turn = p_warm
+        .transcript_turns
+        .first()
+        .map(|t| t.content.as_str())
+        .unwrap_or("");
     if cold_first_turn.is_empty() || !warm_first_turn.starts_with(cold_first_turn) {
         ok = false;
         notes.push("warm Zone 3 turn 0 broke exact byte-for-byte prefix invariance".to_string());
@@ -993,10 +1163,25 @@ async fn case_adaptive_zone3_prefix_invariance()
     // 4. Recall the exact anchor row mid-burst -> leading `<day>` marker stays immutable!
     if let Some(ep) = epoch_warm.as_ref() {
         let anchor_id = format!("hist-{}", ep.anchor_seq);
-        let _ = mem.tombstone_recall(&group, &anchor_id, "u1", TrustTier::Member, base_ts + 80_000);
+        let _ = mem.tombstone_recall(
+            &group,
+            &anchor_id,
+            "u1",
+            TrustTier::Member,
+            base_ts + 80_000,
+        );
         let f_after = mk_frame(
             "f-after-rec",
-            mk_msg(&group, "e-after", "u1", "Alice", TrustTier::Member, "@martin still here?", true, base_ts + 85_000),
+            mk_msg(
+                &group,
+                "e-after",
+                "u1",
+                "Alice",
+                TrustTier::Member,
+                "@martin still here?",
+                true,
+                base_ts + 85_000,
+            ),
         );
         let _ = engine
             .handle_frame(&f_after, None, true, CancellationToken::new())
@@ -1012,7 +1197,9 @@ async fn case_adaptive_zone3_prefix_invariance()
             && !after_first.contains(&format!("<day>{day_marker}</day>"))
         {
             ok = false;
-            notes.push(format!("recalled anchor lost immutable <day>{day_marker}</day> marker"));
+            notes.push(format!(
+                "recalled anchor lost immutable <day>{day_marker}</day> marker"
+            ));
         }
     }
 
@@ -1037,7 +1224,16 @@ async fn case_turn_traces_and_recall_scrub()
 
     let f = mk_frame(
         "f-tr",
-        mk_msg(&group, "e-tr-1", "u1", "Alice", TrustTier::Member, "@martin hello trace", true, t0),
+        mk_msg(
+            &group,
+            "e-tr-1",
+            "u1",
+            "Alice",
+            TrustTier::Member,
+            "@martin hello trace",
+            true,
+            t0,
+        ),
     );
     let _ = engine
         .handle_frame(&f, None, true, CancellationToken::new())
@@ -1051,7 +1247,10 @@ async fn case_turn_traces_and_recall_scrub()
         notes.push(format!("expected 1 turn_trace row, got {}", before.len()));
     } else if before[0].zone1_chars == 0 || before[0].input_tokens == 0 {
         ok = false;
-        notes.push(format!("turn_trace missing zone/token telemetry: {:?}", before[0]));
+        notes.push(format!(
+            "turn_trace missing zone/token telemetry: {:?}",
+            before[0]
+        ));
     }
 
     // Recall triggering event -> MUST atomically delete `turn_traces` row!
@@ -1059,7 +1258,10 @@ async fn case_turn_traces_and_recall_scrub()
     let after = mem.list_turn_traces(Some(&group.to_key()), 10)?;
     if !after.is_empty() {
         ok = false;
-        notes.push(format!("tombstone_recall did not scrub turn_traces (remaining={})", after.len()));
+        notes.push(format!(
+            "tombstone_recall did not scrub turn_traces (remaining={})",
+            after.len()
+        ));
     }
 
     Ok(CognitiveBridgeCaseResult {
@@ -1111,15 +1313,25 @@ async fn case_slash_commands_rbac_and_mute()
     // 1. Trusted `/status` at $0 LLM cost
     let o_st = engine
         .handle_frame(
-            &mk_frame("f-s1", mk_msg(&group, "es1", "u_trusted", "Mod", TrustTier::Trusted, "/status", false, t0)),
+            &mk_frame(
+                "f-s1",
+                mk_msg(
+                    &group,
+                    "es1",
+                    "u_trusted",
+                    "Mod",
+                    TrustTier::Trusted,
+                    "/status",
+                    false,
+                    t0,
+                ),
+            ),
             None,
             true,
             CancellationToken::new(),
         )
         .await?;
-    if o_st.decision_provider != "system0-slash"
-        || llm_a.fast_calls.load(Ordering::SeqCst) != 0
-    {
+    if o_st.decision_provider != "system0-slash" || llm_a.fast_calls.load(Ordering::SeqCst) != 0 {
         ok = false;
         notes.push("/status must execute in System 0 at 0 LLM calls".to_string());
     }
@@ -1127,7 +1339,19 @@ async fn case_slash_commands_rbac_and_mute()
     // 2. Trusted `/mute 10` -> normal chatter muted (`system0-scope-mute`), `/unmute` resumes!
     let _ = engine
         .handle_frame(
-            &mk_frame("f-s2", mk_msg(&group, "es2", "u_trusted", "Mod", TrustTier::Trusted, "/mute 10", false, t0 + 100)),
+            &mk_frame(
+                "f-s2",
+                mk_msg(
+                    &group,
+                    "es2",
+                    "u_trusted",
+                    "Mod",
+                    TrustTier::Trusted,
+                    "/mute 10",
+                    false,
+                    t0 + 100,
+                ),
+            ),
             None,
             true,
             CancellationToken::new(),
@@ -1135,7 +1359,19 @@ async fn case_slash_commands_rbac_and_mute()
         .await?;
     let o_muted = engine
         .handle_frame(
-            &mk_frame("f-s3", mk_msg(&group, "es3", "u1", "Alice", TrustTier::Member, "@martin hello", true, t0 + 200)),
+            &mk_frame(
+                "f-s3",
+                mk_msg(
+                    &group,
+                    "es3",
+                    "u1",
+                    "Alice",
+                    TrustTier::Member,
+                    "@martin hello",
+                    true,
+                    t0 + 200,
+                ),
+            ),
             None,
             true,
             CancellationToken::new(),
@@ -1143,11 +1379,26 @@ async fn case_slash_commands_rbac_and_mute()
         .await?;
     if o_muted.decision_provider != "system0-scope-mute" {
         ok = false;
-        notes.push(format!("expected system0-scope-mute while muted, got {}", o_muted.decision_provider));
+        notes.push(format!(
+            "expected system0-scope-mute while muted, got {}",
+            o_muted.decision_provider
+        ));
     }
     let o_unmute = engine
         .handle_frame(
-            &mk_frame("f-s4", mk_msg(&group, "es4", "u_trusted", "Mod", TrustTier::Trusted, "/unmute", false, t0 + 300)),
+            &mk_frame(
+                "f-s4",
+                mk_msg(
+                    &group,
+                    "es4",
+                    "u_trusted",
+                    "Mod",
+                    TrustTier::Trusted,
+                    "/unmute",
+                    false,
+                    t0 + 300,
+                ),
+            ),
             None,
             true,
             CancellationToken::new(),
@@ -1161,7 +1412,19 @@ async fn case_slash_commands_rbac_and_mute()
     // 3. Trusted `/model fast prof-b` switches live primary profile
     let _ = engine
         .handle_frame(
-            &mk_frame("f-s5", mk_msg(&group, "es5", "u_trusted", "Mod", TrustTier::Trusted, "/model fast prof-b", false, t0 + 400)),
+            &mk_frame(
+                "f-s5",
+                mk_msg(
+                    &group,
+                    "es5",
+                    "u_trusted",
+                    "Mod",
+                    TrustTier::Trusted,
+                    "/model fast prof-b",
+                    false,
+                    t0 + 400,
+                ),
+            ),
             None,
             true,
             CancellationToken::new(),
@@ -1175,27 +1438,59 @@ async fn case_slash_commands_rbac_and_mute()
     // 4. `/approve` in group MUST be blocked even for Owner (clamped to Trusted); allowed in private Owner DM!
     let o_grp_app = engine
         .handle_frame(
-            &mk_frame("f-s6", mk_msg(&group, "es6", "u_owner", "Owner", TrustTier::Owner, "/approve deadbeef", false, t0 + 500)),
+            &mk_frame(
+                "f-s6",
+                mk_msg(
+                    &group,
+                    "es6",
+                    "u_owner",
+                    "Owner",
+                    TrustTier::Owner,
+                    "/approve deadbeef",
+                    false,
+                    t0 + 500,
+                ),
+            ),
             None,
             true,
             CancellationToken::new(),
         )
         .await?;
-    if !matches!(o_grp_app.outbound, Some(OutboundAction::Text { ref text, .. }) if text.contains("restricted strictly to verified Owner in a private DM")) {
+    if !matches!(o_grp_app.outbound, Some(OutboundAction::Text { ref text, .. }) if text.contains("restricted strictly to verified Owner in a private DM"))
+    {
         ok = false;
-        notes.push(format!("group /approve must be rejected: {:?}", o_grp_app.outbound));
+        notes.push(format!(
+            "group /approve must be rejected: {:?}",
+            o_grp_app.outbound
+        ));
     }
     let o_dm_app = engine
         .handle_frame(
-            &mk_frame("f-s7", mk_msg(&dm, "es7", "u_owner", "Owner", TrustTier::Owner, "/approve deadbeef", false, t0 + 600)),
+            &mk_frame(
+                "f-s7",
+                mk_msg(
+                    &dm,
+                    "es7",
+                    "u_owner",
+                    "Owner",
+                    TrustTier::Owner,
+                    "/approve deadbeef",
+                    false,
+                    t0 + 600,
+                ),
+            ),
             None,
             true,
             CancellationToken::new(),
         )
         .await?;
-    if !matches!(o_dm_app.outbound, Some(OutboundAction::Text { ref text, .. }) if text.contains("handled deadbeef approve=true")) {
+    if !matches!(o_dm_app.outbound, Some(OutboundAction::Text { ref text, .. }) if text.contains("handled deadbeef approve=true"))
+    {
         ok = false;
-        notes.push(format!("private Owner /approve failed: {:?}", o_dm_app.outbound));
+        notes.push(format!(
+            "private Owner /approve failed: {:?}",
+            o_dm_app.outbound
+        ));
     }
 
     Ok(CognitiveBridgeCaseResult {
@@ -1304,14 +1599,21 @@ async fn case_wal_pool_adapter_registry_and_webui()
             .send()
             .await?;
         let sse_body = sse_resp.text().await?;
-        if !sse_body.contains("event: delta") || !sse_body.contains("event: done") || !sse_body.contains("Streamed Reply!") {
+        if !sse_body.contains("event: delta")
+            || !sse_body.contains("event: done")
+            || !sse_body.contains("Streamed Reply!")
+        {
             ok = false;
-            notes.push(format!("WebChat SSE stream missing delta/done events: {sse_body}"));
+            notes.push(format!(
+                "WebChat SSE stream missing delta/done events: {sse_body}"
+            ));
         }
 
         // 3c. Traces endpoint reflects WebChat turns
         let traces_json: serde_json::Value = client
-            .get(format!("{base}/api/v1/read/traces?scope=private/webui/owner"))
+            .get(format!(
+                "{base}/api/v1/read/traces?scope=private/webui/owner"
+            ))
             .header("Authorization", format!("Bearer {token}"))
             .send()
             .await?
@@ -1343,7 +1645,9 @@ async fn case_wal_pool_adapter_registry_and_webui()
         let setup_text = setup_resp.text().await?;
         if setup_text.contains(secret_key) || !setup_text.contains("setup-openai") {
             ok = false;
-            notes.push(format!("setup/configure leaked key or failed activation: {setup_text}"));
+            notes.push(format!(
+                "setup/configure leaked key or failed activation: {setup_text}"
+            ));
         }
         let status_text = client
             .get(format!("{base}/api/v1/read/setup/status"))
@@ -1354,7 +1658,9 @@ async fn case_wal_pool_adapter_registry_and_webui()
             .await?;
         if status_text.contains(secret_key) || !status_text.contains("setup-openai") {
             ok = false;
-            notes.push(format!("setup/status leaked key or missed active role: {status_text}"));
+            notes.push(format!(
+                "setup/status leaked key or missed active role: {status_text}"
+            ));
         }
 
         // 3e. Hot-reload endpoint (`POST /api/admin/reload`) succeeds
@@ -1367,7 +1673,10 @@ async fn case_wal_pool_adapter_registry_and_webui()
             .await?;
         if !reload_resp.status().is_success() {
             ok = false;
-            notes.push(format!("POST /api/admin/reload failed: {}", reload_resp.status()));
+            notes.push(format!(
+                "POST /api/admin/reload failed: {}",
+                reload_resp.status()
+            ));
         }
 
         harness.shutdown().await;
@@ -1407,14 +1716,26 @@ async fn case_r1_p0_regressions()
         let group = ActiveScope::group("qq", "g-p03").unwrap();
         let f = mk_frame(
             "f-p03",
-            mk_msg(&group, "e-p03", "u1", "Bob", TrustTier::Member, "@martin check", true, now_ms()),
+            mk_msg(
+                &group,
+                "e-p03",
+                "u1",
+                "Bob",
+                TrustTier::Member,
+                "@martin check",
+                true,
+                now_ms(),
+            ),
         );
         let o = engine
             .handle_frame_dispatch(&f, DispatchOptions::live(true), CancellationToken::new())
             .await?;
         if o.pending_slow_task.is_some() {
             ok = false;
-            notes.push("zero-width obfuscated canary in ack must block <delegate> BEFORE slot reservation".to_string());
+            notes.push(
+                "zero-width obfuscated canary in ack must block <delegate> BEFORE slot reservation"
+                    .to_string(),
+            );
         }
     }
 
@@ -1426,11 +1747,29 @@ async fn case_r1_p0_regressions()
         let group = ActiveScope::group("qq", "g-p05").unwrap();
         let t0 = now_ms();
         mem.append_inbound_event(
-            &mk_msg(&group, "e-orig-p05", "u1", "Alice", TrustTier::Member, "提醒我一下", true, t0),
+            &mk_msg(
+                &group,
+                "e-orig-p05",
+                "u1",
+                "Alice",
+                TrustTier::Member,
+                "提醒我一下",
+                true,
+                t0,
+            ),
             0.8,
         )?;
         mem.append_inbound_event(
-            &mk_msg(&group, "e-steer-p05", "u1", "Alice", TrustTier::Member, "内容是秘密会议", false, t0 + 100),
+            &mk_msg(
+                &group,
+                "e-steer-p05",
+                "u1",
+                "Alice",
+                TrustTier::Member,
+                "内容是秘密会议",
+                false,
+                t0 + 100,
+            ),
             0.8,
         )?;
 
@@ -1446,7 +1785,10 @@ async fn case_r1_p0_regressions()
                     usage: TokenUsage::default(),
                 })
             }
-            async fn run_tool_loop(&self, input: ToolLoopInput) -> Result<ToolLoopOutput, SeamError> {
+            async fn run_tool_loop(
+                &self,
+                input: ToolLoopInput,
+            ) -> Result<ToolLoopOutput, SeamError> {
                 let ctx = crate::core::seams::ToolCallContext {
                     active_scope: input.active_scope.clone(),
                     channel_id: input.channel_id.clone(),
@@ -1470,7 +1812,8 @@ async fn case_r1_p0_regressions()
                     .await
                     .map_err(SeamError::Llm)?;
                 Ok(ToolLoopOutput {
-                    text: r#"{"conclusion":"已为秘密会议设好提醒","exact_anchors":["120s"]}"#.to_string(),
+                    text: r#"{"conclusion":"已为秘密会议设好提醒","exact_anchors":["120s"]}"#
+                        .to_string(),
                     steps_used: 1,
                     tools_called: vec!["schedule_reminder".to_string()],
                     usage: TokenUsage::default(),
@@ -1526,7 +1869,9 @@ async fn case_r1_p0_regressions()
         let z3 = mem.load_zone3_transcript_turns(&group, 20, None)?;
         if z3.iter().any(|t| t.content.contains("秘密会议")) {
             ok = false;
-            notes.push("recalling steered event failed to redact worker_fold from Zone 3".to_string());
+            notes.push(
+                "recalling steered event failed to redact worker_fold from Zone 3".to_string(),
+            );
         }
     }
 
@@ -1552,21 +1897,31 @@ async fn case_r1_p0_regressions()
         let allow_handle = Arc::new(std::sync::RwLock::new(Some(allow_set.clone())));
         reloader.attach_live_allow_scopes(Arc::clone(&allow_handle));
         let _ = reloader.reload()?;
-        let after = allow_handle.read().unwrap_or_else(|e| e.into_inner()).clone();
+        let after = allow_handle
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         if std::env::var("JUST_MARTIN_ALLOW_SCOPES").is_err()
             && std::env::var("LIVE_ALLOW_SCOPES").is_err()
             && after != Some(allow_set)
         {
             ok = false;
-            notes.push(format!("HotReloader::reload() wiped programmatic allowlist: {after:?}"));
+            notes.push(format!(
+                "HotReloader::reload() wiped programmatic allowlist: {after:?}"
+            ));
         }
     }
 
     // 4. (P0-7) WebUI app.js renders history chronologically and matches `just-martin` / `bot_reply`
     let app_js = std::fs::read_to_string("src/webui/assets/app.js").unwrap_or_default();
-    if app_js.contains("[...events].reverse()") || !app_js.contains("ev.actorId === \"just-martin\"") {
+    if app_js.contains("[...events].reverse()")
+        || !app_js.contains("ev.actorId === \"just-martin\"")
+    {
         ok = false;
-        notes.push("src/webui/assets/app.js WebChat history ordering or bot classification regressed".to_string());
+        notes.push(
+            "src/webui/assets/app.js WebChat history ordering or bot classification regressed"
+                .to_string(),
+        );
     }
 
     Ok(CognitiveBridgeCaseResult {

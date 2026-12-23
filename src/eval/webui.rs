@@ -112,7 +112,8 @@ fn now_epoch_ms() -> i64 {
         .as_millis() as i64
 }
 
-pub async fn run_webui_eval() -> Result<WebUiEvalSummary, Box<dyn std::error::Error + Send + Sync>> {
+pub async fn run_webui_eval() -> Result<WebUiEvalSummary, Box<dyn std::error::Error + Send + Sync>>
+{
     let mut total = 0usize;
     let mut passed = 0usize;
     let mut failures = Vec::new();
@@ -157,16 +158,18 @@ pub async fn run_webui_eval() -> Result<WebUiEvalSummary, Box<dyn std::error::Er
         let mut chains = HashMap::new();
         chains.insert(
             LlmTier::Fast,
-            vec![RoleBackend::new(
-                "chat-fast",
-                "stub-fast",
-                Arc::new(MeteredStubLlm {
-                    input_tokens: 100_000,
-                    cached_tokens: 80_000,
-                    output_tokens: 10_000,
-                }),
-            )
-            .with_pricing(Some(pricing))],
+            vec![
+                RoleBackend::new(
+                    "chat-fast",
+                    "stub-fast",
+                    Arc::new(MeteredStubLlm {
+                        input_tokens: 100_000,
+                        cached_tokens: 80_000,
+                        output_tokens: 10_000,
+                    }),
+                )
+                .with_pricing(Some(pricing)),
+            ],
         );
         let router = RoleLlmRouter::new(chains);
         router.attach_telemetry(Arc::clone(&sink));
@@ -377,6 +380,7 @@ pub async fn run_webui_eval() -> Result<WebUiEvalSummary, Box<dyn std::error::Er
             degraded: None,
             latency_ms: 12,
             shadow: true,
+            posture: "balanced".into(),
         })?;
         let mut raw_probs_ign = HashMap::new();
         raw_probs_ign.insert("REPLY_FAST".to_string(), 0.15);
@@ -398,6 +402,7 @@ pub async fn run_webui_eval() -> Result<WebUiEvalSummary, Box<dyn std::error::Er
             degraded: None,
             latency_ms: 14,
             shadow: true,
+            posture: "balanced".into(),
         })?;
         harness.memory().schedule_reminder_atomic(
             "rem-eval-1",
@@ -505,7 +510,10 @@ pub async fn run_webui_eval() -> Result<WebUiEvalSummary, Box<dyn std::error::Er
         check(
             "webui_dns_rebinding_421",
             raw_resp.starts_with("HTTP/1.1 421"),
-            &format!("expected 421, got: {}", raw_resp.lines().next().unwrap_or("")),
+            &format!(
+                "expected 421, got: {}",
+                raw_resp.lines().next().unwrap_or("")
+            ),
         );
 
         // 2d. Query ?token= rejected unconditionally with 400
@@ -525,8 +533,14 @@ pub async fn run_webui_eval() -> Result<WebUiEvalSummary, Box<dyn std::error::Er
         );
 
         // 2e. Unauthenticated overview -> 401; health -> 200
-        let unauth_ov = client.get(format!("{base}/api/v1/read/overview")).send().await?;
-        let health = client.get(format!("{base}/api/v1/read/health")).send().await?;
+        let unauth_ov = client
+            .get(format!("{base}/api/v1/read/overview"))
+            .send()
+            .await?;
+        let health = client
+            .get(format!("{base}/api/v1/read/health"))
+            .send()
+            .await?;
         check(
             "webui_unauth_blocked_and_health_open",
             unauth_ov.status() == reqwest::StatusCode::UNAUTHORIZED
@@ -581,7 +595,9 @@ pub async fn run_webui_eval() -> Result<WebUiEvalSummary, Box<dyn std::error::Er
             !cfg_text.contains(secret_token)
                 && cfg_text.contains("envStatus")
                 && persona_json["coreReadOnly"] == serde_json::json!(true)
-                && persona_json.to_string().contains("CORE_SOUL_IMMUTABLE_SENTINEL"),
+                && persona_json
+                    .to_string()
+                    .contains("CORE_SOUL_IMMUTABLE_SENTINEL"),
             "config leaked token or persona read-only snapshot missing",
         );
 
@@ -625,11 +641,11 @@ pub async fn run_webui_eval() -> Result<WebUiEvalSummary, Box<dyn std::error::Er
             .await?;
         let fit_ready = rep_json["report"]["labeled_respond"] == serde_json::json!(1)
             && rep_json["report"]["labeled_silent"] == serde_json::json!(1)
-            && rep_json["recommendedPatch"]["modelQuirks"]["profiles"]["test-provider"]
-                ["calibration"]["gate.action"]["method"]
+            && rep_json["recommendedPatch"]["modelQuirks"]["profiles"]["test-provider"]["calibration"]
+                ["gate.action"]["method"]
                 == serde_json::json!("platt")
-            && rep_json["recommendedPatch"]["modelQuirks"]["profiles"]["test-provider"]
-                ["calibration"]["gate.action"]["b"]
+            && rep_json["recommendedPatch"]["modelQuirks"]["profiles"]["test-provider"]["calibration"]
+                ["gate.action"]["b"]
                 == serde_json::json!(0.0)
             && rep_json["recommendedPatch"]["scopeMaskDefault"]["test-provider"]["gateBias"]
                 .is_number();
@@ -708,7 +724,9 @@ pub async fn run_webui_eval() -> Result<WebUiEvalSummary, Box<dyn std::error::Er
                 .any(|s| s["scope"] == "group/qq/777" && s["tempoTag"] == "lively")
         });
         let dunder_resp = client
-            .get(format!("{base}/api/v1/read/scopes/group__qq__my__room/events"))
+            .get(format!(
+                "{base}/api/v1/read/scopes/group__qq__my__room/events"
+            ))
             .header("Cookie", &cookie_pair)
             .send()
             .await?;
@@ -720,7 +738,9 @@ pub async fn run_webui_eval() -> Result<WebUiEvalSummary, Box<dyn std::error::Er
         check(
             "webui_scopes_list_tempo_and_dunder_roundtrip",
             scopes_status == reqwest::StatusCode::OK && has_777_tempo && dunder_ok,
-            &format!("scopes_status={scopes_status} has_777_tempo={has_777_tempo} dunder_ok={dunder_ok} body={scopes_json}"),
+            &format!(
+                "scopes_status={scopes_status} has_777_tempo={has_777_tempo} dunder_ok={dunder_ok} body={scopes_json}"
+            ),
         );
 
         // 2i-c. Simulate an Edit on `ev-live-1` before Recall (P0-2 edit-then-recall privacy test)
@@ -994,11 +1014,6 @@ mod tests {
     #[tokio::test]
     async fn webui_and_telemetry_eval_suite_passes_all() {
         let summary = run_webui_eval().await.unwrap();
-        assert_eq!(
-            summary.passed,
-            summary.total,
-            "{}",
-            summary.format_report()
-        );
+        assert_eq!(summary.passed, summary.total, "{}", summary.format_report());
     }
 }

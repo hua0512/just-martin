@@ -1417,18 +1417,18 @@ impl TelemetryBudgetConfig {
         F: Fn(&str) -> Option<String>,
     {
         let mut next = self.clone();
-        if let Some(v) = get_env("JUST_MARTIN_DAILY_BUDGET_USD")
-            .and_then(|s| s.trim().parse::<f64>().ok())
+        if let Some(v) =
+            get_env("JUST_MARTIN_DAILY_BUDGET_USD").and_then(|s| s.trim().parse::<f64>().ok())
         {
             next.global_daily_usd = if v <= 0.0 { None } else { Some(v) };
         }
-        if let Some(v) = get_env("JUST_MARTIN_SCOPE_DAILY_BUDGET_USD")
-            .and_then(|s| s.trim().parse::<f64>().ok())
+        if let Some(v) =
+            get_env("JUST_MARTIN_SCOPE_DAILY_BUDGET_USD").and_then(|s| s.trim().parse::<f64>().ok())
         {
             next.per_scope_daily_usd = if v <= 0.0 { None } else { Some(v) };
         }
-        if let Some(v) = get_env("JUST_MARTIN_CACHE_ALERT_FLOOR_PCT")
-            .and_then(|s| s.trim().parse::<f64>().ok())
+        if let Some(v) =
+            get_env("JUST_MARTIN_CACHE_ALERT_FLOOR_PCT").and_then(|s| s.trim().parse::<f64>().ok())
         {
             next.alert_cache_hit_floor_pct = v;
         }
@@ -2215,10 +2215,18 @@ pub struct AdaptersConfig {
 
 impl AdaptersConfig {
     pub fn load_from_file(path: impl AsRef<Path>) -> Result<Self, String> {
-        let raw = fs::read_to_string(path.as_ref())
-            .map_err(|e| format!("failed to read adapters config {}: {e}", path.as_ref().display()))?;
-        serde_json::from_str::<Self>(&raw)
-            .map_err(|e| format!("invalid adapters config JSON {}: {e}", path.as_ref().display()))
+        let raw = fs::read_to_string(path.as_ref()).map_err(|e| {
+            format!(
+                "failed to read adapters config {}: {e}",
+                path.as_ref().display()
+            )
+        })?;
+        serde_json::from_str::<Self>(&raw).map_err(|e| {
+            format!(
+                "invalid adapters config JSON {}: {e}",
+                path.as_ref().display()
+            )
+        })
     }
 
     /// Loads `explicit_path` -> `JUST_MARTIN_ADAPTERS_CONFIG` -> `config/adapters.json`, or falls
@@ -2243,9 +2251,14 @@ impl AdaptersConfig {
     where
         F: Fn(&str) -> Option<String>,
     {
-        let non_empty = |k: &str| get_env(k).map(|v| v.trim().to_string()).filter(|s| !s.is_empty());
-        let dm_streaming_edit = non_empty("JUST_MARTIN_DM_STREAMING_EDIT")
-            .is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"));
+        let non_empty = |k: &str| {
+            get_env(k)
+                .map(|v| v.trim().to_string())
+                .filter(|s| !s.is_empty())
+        };
+        let dm_streaming_edit = non_empty("JUST_MARTIN_DM_STREAMING_EDIT").is_some_and(|v| {
+            matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on")
+        });
         Self {
             dm_streaming_edit,
             telegram: TelegramAdapterConfig {
@@ -2253,7 +2266,8 @@ impl AdaptersConfig {
                 ..Default::default()
             },
             onebot: OneBotAdapterConfig {
-                enabled: non_empty("ONEBOT_WS_URL").is_some() || non_empty("ONEBOT_HTTP_URL").is_some(),
+                enabled: non_empty("ONEBOT_WS_URL").is_some()
+                    || non_empty("ONEBOT_HTTP_URL").is_some(),
                 ..Default::default()
             },
             discord: DiscordAdapterConfig {
@@ -2261,8 +2275,9 @@ impl AdaptersConfig {
                 ..Default::default()
             },
             webchat: WebChatAdapterConfig {
-                enabled: non_empty("JUST_MARTIN_WEBUI_ENABLED")
-                    .is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on")),
+                enabled: non_empty("JUST_MARTIN_WEBUI_ENABLED").is_some_and(|v| {
+                    matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on")
+                }),
                 bind: non_empty("JUST_MARTIN_WEBUI_BIND"),
             },
         }
@@ -2532,10 +2547,7 @@ mod tests {
             overridden.outbound_max_mentions,
             HARD_CAP_OUTBOUND_MAX_MENTIONS
         );
-        assert_eq!(
-            overridden.poke_reply_mode,
-            PokeReplyMode::ReciprocalOrVoice
-        );
+        assert_eq!(overridden.poke_reply_mode, PokeReplyMode::ReciprocalOrVoice);
         assert_eq!(overridden.poke_cooldown_secs, 5);
 
         // When decisionMaxImages exceeds visionMaxImages, effective_decision_max_images clamps to visionMaxImages

@@ -207,7 +207,9 @@ pub(super) fn cancel_approvals_for_recalled_event_in_tx(
          WHERE scope = ?1 AND status IN ('PENDING', 'RESUMING')",
     )?;
     let rows: Vec<(String, String, String)> = stmt
-        .query_map(params![scope_key], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .query_map(params![scope_key], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })?
         .collect::<Result<Vec<_>, _>>()?;
     drop(stmt);
 
@@ -317,8 +319,8 @@ impl ScopedMemoryStore {
         let scope_key = input.scope.to_key();
         let ttl = input.ttl_ms.clamp(30_000, 24 * 60 * 60 * 1000);
         let expires_at = now_ts.saturating_add(ttl);
-        let src_json = serde_json::to_string(&input.source_event_ids)
-            .unwrap_or_else(|_| "[]".to_string());
+        let src_json =
+            serde_json::to_string(&input.source_event_ids).unwrap_or_else(|_| "[]".to_string());
 
         let mut conn = self.lock_conn();
         let tx = conn.transaction()?;

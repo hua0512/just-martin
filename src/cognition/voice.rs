@@ -290,7 +290,7 @@ impl SocialEngine {
                     )
                 })
                 .collect();
-            tail_parts.push(format!("[intraday_highlights]\n{}", hl.join("\n")));
+            tail_parts.push(xml_block("intraday_highlights", &hl.join("\n")));
         }
         if scope.is_group() && !injected.group_expression_cues.is_empty() {
             let mut expr_lines: Vec<String> =
@@ -338,15 +338,14 @@ impl SocialEngine {
                     )
                 })
                 .collect();
-            tail_parts.push(format!("[triggered_lore]\n{}", lines.join("\n")));
+            tail_parts.push(xml_block("triggered_lore", &lines.join("\n")));
         }
         if let Some(glossary) = crate::memory::jargon::render_zone4_jargon_glossary(jargon_hits) {
             tail_parts.push(glossary);
         }
         if use_memory
             && let Some(facts_res) = recalled_facts
-            && let Some(facts_block) =
-                crate::memory::store::render_zone4_recalled_facts(facts_res)
+            && let Some(facts_block) = crate::memory::store::render_zone4_recalled_facts(facts_res)
         {
             tail_parts.push(facts_block);
         }
@@ -381,7 +380,7 @@ impl SocialEngine {
                 ));
             }
             if !lines.is_empty() {
-                tail_parts.push(format!("[recalled_memory]\n{}", lines.join("\n")));
+                tail_parts.push(xml_block("recalled_memory", &lines.join("\n")));
             }
         }
         for extra in extra_background_blocks {
@@ -424,7 +423,7 @@ impl SocialEngine {
                     )
                 })
                 .collect();
-            tail_parts.push(format!("[identity_warning]\n{}", lines.join("\n")));
+            tail_parts.push(xml_block("identity_warning", &lines.join("\n")));
         }
         if !injected.active_speaker_cards.is_empty() {
             let safe_cards: Vec<String> = injected
@@ -434,7 +433,7 @@ impl SocialEngine {
                 .filter(|c| !c.trim().is_empty())
                 .collect();
             if !safe_cards.is_empty() {
-                tail_parts.push(format!("[speaker_profiles]\n{}", safe_cards.join("\n")));
+                tail_parts.push(xml_block("speaker_profiles", &safe_cards.join("\n")));
             }
         }
         if let Some(target_block) = current_turn_target {
@@ -537,11 +536,7 @@ impl SocialEngine {
                 a
             })
             .unwrap_or_else(|| {
-                crate::telemetry::CallAttribution::new(
-                    "vision-read",
-                    scope.to_key(),
-                    "vision_read",
-                )
+                crate::telemetry::CallAttribution::new("vision-read", scope.to_key(), "vision_read")
             });
         let read_cancel = cancel.child_token();
         let input = GenerateTextInput {
@@ -625,8 +620,7 @@ impl SocialEngine {
                 crate::stickers::hash::decode_data_uri_bytes(&p.data_or_url)
                     .is_some_and(|raw| crate::skills::web_read::is_tall_vertical_image(&raw))
             });
-            let decouple_eyes_mouth =
-                self.vision_and_fast_use_distinct_models() || has_tall_image;
+            let decouple_eyes_mouth = self.vision_and_fast_use_distinct_models() || has_tall_image;
 
             let direct_media = if decouple_eyes_mouth {
                 let (expanded_media, did_slice_tall) =
@@ -719,11 +713,8 @@ impl SocialEngine {
             cancel: cancel.clone(),
         };
         let out = if let Some(tx) = scope.is_private().then(current_voice_stream_tx).flatten() {
-            crate::telemetry::with_call_attribution(
-                fast_attr,
-                self.llm.stream_text(fast_input, tx),
-            )
-            .await?
+            crate::telemetry::with_call_attribution(fast_attr, self.llm.stream_text(fast_input, tx))
+                .await?
         } else {
             crate::telemetry::with_call_attribution(fast_attr, self.llm.generate_text(fast_input))
                 .await?
@@ -799,9 +790,7 @@ impl SocialEngine {
             "DM direct tool loop is strictly private/* only"
         );
         let scope_cfg = self.persona_snapshot().load_scope_config(scope);
-        let tz_offset = scope_cfg
-            .timezone_offset_hours
-            .or_else(env_tz_offset_hours);
+        let tz_offset = scope_cfg.timezone_offset_hours.or_else(env_tz_offset_hours);
         let tz_spec = crate::skills::cron::format_tz_spec(scope_cfg.timezone.as_deref(), tz_offset);
         let scoped_exec = self.slow_worker.tool_executor().scoped_for_task_ctx_full(
             crate::skills::goal_has_reminder_intent(goal),
@@ -866,10 +855,12 @@ impl SocialEngine {
             })
             .await?;
         if let Some(pause) = out.pending_approval {
-            let cp_json = serde_json::to_string(&pause.checkpoint)
-                .map_err(|e| SeamError::Llm(format!("serialize DM approval checkpoint failed: {e}")))?;
-            let args_json =
-                martin_kernel::canonical_json_string(&pause.checkpoint.classification.canonical_args);
+            let cp_json = serde_json::to_string(&pause.checkpoint).map_err(|e| {
+                SeamError::Llm(format!("serialize DM approval checkpoint failed: {e}"))
+            })?;
+            let args_json = martin_kernel::canonical_json_string(
+                &pause.checkpoint.classification.canonical_args,
+            );
             let new_apr = crate::memory::store::NewPendingApproval {
                 scope: scope.clone(),
                 channel_id: channel_id.to_string(),
@@ -918,5 +909,4 @@ impl SocialEngine {
             out.tools_called,
         ))
     }
-
 }

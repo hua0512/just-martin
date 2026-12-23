@@ -1,6 +1,7 @@
 //! System 0 outbound defense, taboo/canary auditing, multi-bubble splitting, and delivery commit.
 
 use super::*;
+use crate::persona::InitiativePolicy;
 
 impl SocialEngine {
     /// Audits autonomous / WakeupBus outbound text (`ApprovalResume`, `AgentWorkflow`,
@@ -373,6 +374,70 @@ impl SocialEngine {
         Ok(true)
     }
 
+    /// The persona's "on it" emoji for a background task that started without a spoken reply.
+    pub(super) fn working_reaction(
+        &self,
+        initiative: &InitiativePolicy,
+        scope: &ActiveScope,
+        channel_id: &str,
+        trigger: &InboundEvent,
+        tempo: RoomTempoTag,
+        stance: ActorStanceTag,
+    ) -> Option<OutboundAction> {
+        let emoji = initiative.working_reaction.as_deref()?;
+        // Pokes and joins are not messages, so there is nothing to react to.
+        if trigger.kind != InboundEventKind::Message
+            || trigger.event_id.is_empty()
+            || tempo == RoomTempoTag::Somber
+            || matches!(
+                stance,
+                ActorStanceTag::Somber | ActorStanceTag::Annoyed | ActorStanceTag::Guarded
+            )
+        {
+            return None;
+        }
+        if let Some(adapter) = self.adapters.get(scope.platform())
+            && !adapter.supports_reaction(emoji)
+        {
+            tracing::warn!(
+                platform = %scope.platform(),
+                emoji,
+                "workingReaction is not available on this platform; a substitute will be shown"
+            );
+        }
+        Some(OutboundAction::Reaction {
+            scope: scope.clone(),
+            channel_id: channel_id.to_string(),
+            target_event_id: trigger.event_id.clone(),
+            emoji: emoji.to_string(),
+        })
+    }
+
+    /// How long the persona wants to wait before sending `outcome`. Zero unless `rhythmPolicy` asks
+    /// for it, and always zero for owner commands, reactions and delegated work.
+    pub fn reply_delay(&self, scope: &ActiveScope, outcome: &TurnOutcome, now_ts: i64) -> Duration {
+        if outcome.gate_action != GateAction::ReplyFast
+            || outcome.decision_provider == SLASH_PROVIDER
+            || outcome.outbound.is_none()
+        {
+            return Duration::ZERO;
+        }
+        let persona = self.persona_snapshot();
+        let rhythm = persona.effective_rhythm_policy(scope);
+        if !rhythm.may_delay_replies() {
+            return Duration::ZERO;
+        }
+        let cfg = persona.load_scope_config(scope);
+        let hour = local_hour_with_scope_tz(
+            now_ts,
+            cfg.timezone.as_deref(),
+            cfg.timezone_offset_hours
+                .or_else(env_tz_offset_hours)
+                .unwrap_or(0),
+        );
+        Duration::from_millis(rhythm.sample_reply_delay_ms(hour))
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn prepare_outbound(
         &self,
@@ -424,7 +489,8 @@ impl SocialEngine {
         if exempt_casual_length_drift {
             drift.too_long_for_casual = false;
         }
-        let corrective_hint = drift.to_corrective_hint();
+        let corrective_hint =
+            drift.to_corrective_hint(&persona.manifest.voice_policy.corrective_messages);
 
         let scope_cfg = persona.load_scope_config(scope);
         let scope_sticker_allowed = scope_cfg.sticker_enabled != Some(false);
@@ -610,7 +676,7 @@ impl SocialEngine {
         let multi_bubble_max = if preserve_markdown || tempo_tag == RoomTempoTag::Somber {
             1
         } else {
-            scope_cfg.multi_bubble_max.unwrap_or(1)
+            persona.effective_multi_bubble_max(scope)
         };
         let mut bubbles = crate::persona::split_casual_bubbles(&text, multi_bubble_max);
         let first_text = if bubbles.is_empty() {
@@ -673,18 +739,16 @@ impl SocialEngine {
             typing_delay_ms: Some(400),
             mentions: resolved_mentions,
         };
+        let rhythm = persona.effective_rhythm_policy(scope);
         let extra_outbounds: Vec<OutboundAction> = bubbles
             .into_iter()
-            .map(|b| {
-                let pause = (450 + (b.chars().count() as u64) * 35).clamp(550, 1_400);
-                OutboundAction::Text {
-                    scope: scope.clone(),
-                    channel_id: channel_id.to_string(),
-                    text: b,
-                    reply_to_event_id: None,
-                    typing_delay_ms: Some(pause),
-                    mentions: Vec::new(),
-                }
+            .map(|b| OutboundAction::Text {
+                scope: scope.clone(),
+                channel_id: channel_id.to_string(),
+                text: b,
+                reply_to_event_id: None,
+                typing_delay_ms: Some(rhythm.sample_bubble_pause_ms()),
+                mentions: Vec::new(),
             })
             .collect();
 

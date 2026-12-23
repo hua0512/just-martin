@@ -3,14 +3,22 @@ use image::codecs::jpeg::JpegEncoder;
 use image::codecs::png::{CompressionType, FilterType as PngFilterType, PngEncoder};
 use image::imageops::FilterType as ResizeFilterType;
 use image::{DynamicImage, GenericImageView, ImageReader, Limits as ImageLimits, Rgb, RgbImage};
+use std::collections::HashMap;
 use std::io::Cursor;
-use std::time::Duration;
+use std::path::PathBuf;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 use thiserror::Error;
+use tokio::io::AsyncReadExt;
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 
-const MAX_RESPONSE_BYTES: usize = 256 * 1024; // 256 KiB hard cap against OOM tarpit streams
+const MAX_RESPONSE_BYTES: usize = 512 * 1024; // 512 KiB hard cap against OOM tarpit streams
+const MAX_OBSCURA_HTML_BYTES: usize = 1024 * 1024; // 1 MiB cap on rendered HTML from local Obscura
+const MAX_REDIRECT_HOPS: usize = 4;
 const MAX_EXTRACTED_CHARS: usize = 4_000;
+const URL_CACHE_TTL: Duration = Duration::from_secs(600);
+const URL_CACHE_MAX_ENTRIES: usize = 64;
 pub const MAX_IMAGE_BYTES: usize = 4 * 1024 * 1024; // 4 MiB default target cap sent to Vision LLMs
 pub const MAX_IMAGE_DOWNLOAD_BYTES: usize = 16 * 1024 * 1024; // 16 MiB raw download ceiling before lossless-first compression
 pub const MAX_AUDIO_BYTES: usize = 10 * 1024 * 1024; // 10 MiB hard cap for optional STT audio downloads
@@ -31,6 +39,14 @@ const TALL_SLICE_MAX_COUNT: usize = 6;
 
 /// Bounds concurrent large-image transcodes so burst photo uploads stay well inside low-RAM cgroups.
 static IMAGE_TRANSCODE_SEM: Semaphore = Semaphore::const_new(2);
+
+/// Bounds concurrent local `obscura` headless V8 renders (`<= 2` processes, ~80 MiB peak RAM).
+static OBSCURA_SEM: Semaphore = Semaphore::const_new(2);
+
+/// Short-lived in-memory URL extraction cache (10 min TTL, bounded to 64 entries) so repeated
+/// group-chat mentions or quote-replies of the same URL never re-fetch or re-spawn Obscura.
+static URL_FETCH_CACHE: OnceLock<Mutex<HashMap<String, (Instant, FetchedWebPage)>>> =
+    OnceLock::new();
 
 /// Optional OpenAI/Groq Whisper-compatible Speech-to-Text endpoint configuration.
 #[derive(Debug, Clone)]
@@ -389,8 +405,8 @@ pub fn slice_tall_image_for_vision(raw_bytes: &[u8]) -> Option<Vec<(String, Stri
     let target_slice_h = orig_w.saturating_mul(2).clamp(1_200, 1_900);
     let overlap = TALL_SLICE_OVERLAP_PX.min(target_slice_h / 4);
     let stride = target_slice_h.saturating_sub(overlap).max(1);
-    let max_covered_h = target_slice_h
-        .saturating_add(stride.saturating_mul((TALL_SLICE_MAX_COUNT - 1) as u32));
+    let max_covered_h =
+        target_slice_h.saturating_add(stride.saturating_mul((TALL_SLICE_MAX_COUNT - 1) as u32));
 
     let working = if orig_h > max_covered_h {
         let scale = (max_covered_h as f64) / (orig_h as f64);
@@ -604,7 +620,13 @@ pub async fn fetch_public_bytes_sandboxed(
             .headers()
             .get(reqwest::header::CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
-            .map(|ct| ct.split(';').next().unwrap_or("").trim().to_ascii_lowercase())
+            .map(|ct| {
+                ct.split(';')
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .to_ascii_lowercase()
+            })
             .filter(|ct| !ct.is_empty());
 
         let mut buf = Vec::new();
@@ -691,36 +713,240 @@ pub fn extract_http_urls(text: &str, max_urls: usize) -> Vec<String> {
     urls
 }
 
-/// Fetches a public web URL safely through `ScopeFirewall`:
-/// 1. Validates & resolves DNS -> blocks private/loopback/CGNAT/NAT64/localhost.
-/// 2. Builds a redirect-disabled, IP-pinned `reqwest::Client` (blocks DNS rebinding & 302-to-127.0.0.1).
-/// 3. Streams body up to `MAX_RESPONSE_BYTES` and strips HTML/script/style into compact plain text.
-pub async fn fetch_public_url_sandboxed(
+/// Discovers an optional local `obscura` lightweight headless browser binary (`OBSCURA_BIN`,
+/// `/usr/local/bin/obscura`, or `PATH`). Setting `OBSCURA_BIN=off` explicitly disables Tier 2.
+pub fn find_obscura_binary() -> Option<PathBuf> {
+    if let Ok(explicit) = std::env::var("OBSCURA_BIN") {
+        let trimmed = explicit.trim();
+        if trimmed.is_empty()
+            || matches!(
+                trimmed.to_ascii_lowercase().as_str(),
+                "0" | "off" | "none" | "false" | "disabled"
+            )
+        {
+            return None;
+        }
+        let p = PathBuf::from(trimmed);
+        return p.is_file().then_some(p);
+    }
+    let std_unix = PathBuf::from("/usr/local/bin/obscura");
+    if std_unix.is_file() {
+        return Some(std_unix);
+    }
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        for name in ["obscura", "obscura.exe"] {
+            let cand = dir.join(name);
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+    None
+}
+
+fn cache_get_url(url: &str) -> Option<FetchedWebPage> {
+    let cache = URL_FETCH_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut map = cache.lock().unwrap_or_else(|e| e.into_inner());
+    let now = Instant::now();
+    if let Some((ts, page)) = map.get(url) {
+        if now.duration_since(*ts) <= URL_CACHE_TTL {
+            return Some(page.clone());
+        }
+        map.remove(url);
+    }
+    None
+}
+
+fn cache_put_url(url: &str, page: &FetchedWebPage) {
+    let cache = URL_FETCH_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut map = cache.lock().unwrap_or_else(|e| e.into_inner());
+    let now = Instant::now();
+    map.retain(|_, (ts, _)| now.duration_since(*ts) <= URL_CACHE_TTL);
+    if map.len() >= URL_CACHE_MAX_ENTRIES
+        && let Some(oldest_key) = map
+            .iter()
+            .min_by_key(|(_, (ts, _))| *ts)
+            .map(|(k, _)| k.clone())
+    {
+        map.remove(&oldest_key);
+    }
+    map.insert(url.to_string(), (now, page.clone()));
+}
+
+/// Extracts main article text from HTML via Mozilla Readability (`dom_smoothie`), falling back
+/// cleanly to [`strip_html_to_text`] when a page has no standard article container.
+pub fn extract_readable_article(url: &url::Url, html: &str) -> (String, Option<String>) {
+    if let Ok(mut readability) = dom_smoothie::Readability::new(html, Some(url.as_str()), None)
+        && let Ok(article) = readability.parse()
+    {
+        let cleaned = article
+            .text_content
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        let title = {
+            let t = article.title.trim();
+            (!t.is_empty()).then(|| t.to_string())
+        };
+        if cleaned.chars().count() >= 80 {
+            return (cleaned, title);
+        }
+    }
+    (strip_html_to_text(html), None)
+}
+
+async fn format_html_to_fetched_page(
+    firewall: &ScopeFirewall,
+    url: &url::Url,
+    raw_html: &str,
+    content_type: String,
+    mut truncated: bool,
+    oembed_budget: Duration,
+    cancel: &CancellationToken,
+) -> (FetchedWebPage, usize) {
+    let (mut body, readability_title) = extract_readable_article(url, raw_html);
+    let body_char_len = body.chars().count();
+
+    let mut card_opt = unfurl_html_metadata(url, raw_html);
+    if let Some(r_title) = readability_title {
+        match card_opt.as_mut() {
+            Some(existing) => {
+                if existing.title.is_none() {
+                    existing.title = Some(r_title);
+                }
+            }
+            None => {
+                card_opt = Some(UnfurledLinkCard {
+                    site: url.host_str().unwrap_or("Web").to_string(),
+                    title: Some(r_title),
+                    ..Default::default()
+                });
+            }
+        }
+    }
+    let needs_oembed = card_opt
+        .as_ref()
+        .is_none_or(|c| c.title.is_none() || c.author.is_none());
+    if needs_oembed
+        && oembed_endpoint_for_url(url).is_some()
+        && oembed_budget >= Duration::from_millis(500)
+        && let Ok(Some(oembed_card)) =
+            fetch_pinned_oembed_card(firewall, url, oembed_budget, cancel.clone()).await
+    {
+        match card_opt.as_mut() {
+            Some(existing) => {
+                if existing.title.is_none() {
+                    existing.title = oembed_card.title;
+                }
+                if existing.author.is_none() {
+                    existing.author = oembed_card.author;
+                }
+            }
+            None => card_opt = Some(oembed_card),
+        }
+    }
+    if let Some(card) = card_opt {
+        let header = card.format_summary();
+        if !header.is_empty() {
+            body = format!("{header}\n\n{body}");
+        }
+    } else if is_js_heavy_social_host(url) && body_char_len < 240 {
+        body = format!(
+            "[Unfurl Note] JS-heavy social link ({}); content may be partial.\n\n{body}",
+            url.host_str().unwrap_or("social")
+        );
+    }
+
+    let mut extracted: String = body.chars().take(MAX_EXTRACTED_CHARS).collect();
+    if body.chars().count() > MAX_EXTRACTED_CHARS {
+        truncated = true;
+        extracted.push_str("...[truncated]");
+    }
+    (
+        FetchedWebPage {
+            url: url.to_string(),
+            content_type,
+            text: extracted,
+            truncated,
+        },
+        body_char_len,
+    )
+}
+
+/// Tier 1 pure-Rust HTTP fetcher with safe hop-by-hop redirects (re-validating `ScopeFirewall`
+/// and IP pinning on EVERY redirect hop so `302 -> 127.0.0.1` is hard-blocked while short links
+/// like `b23.tv` / `http -> https` work cleanly) and `dom_smoothie` Readability extraction.
+async fn fetch_public_url_tier1_http(
     firewall: &ScopeFirewall,
     raw_url: &str,
     deadline: Duration,
     cancel: CancellationToken,
-) -> Result<FetchedWebPage, WebReadError> {
+) -> Result<(FetchedWebPage, usize, bool), WebReadError> {
     let fetch_fut = async {
-        // DNS resolution & IP pinning run INSIDE the timeout + cancellation guard (blocks DNS tarpit!)
-        let resolved = firewall.assert_url_safe(raw_url).await?;
-        let client = firewall.build_pinned_http_client(&resolved)?;
+        let mut current_url = raw_url.to_string();
+        let mut final_resolved = None;
+        let mut final_resp = None;
 
-        let mut resp = client
-            .get(resolved.url.clone())
-            .header(reqwest::header::USER_AGENT, "JustMartin-SafeReader/0.1")
-            .send()
-            .await
-            .map_err(|e| WebReadError::Http(e.to_string()))?;
+        for hop in 0..=MAX_REDIRECT_HOPS {
+            let resolved = firewall.assert_url_safe(&current_url).await?;
+            let client = firewall.build_pinned_http_client(&resolved)?;
+            let resp = client
+                .get(resolved.url.clone())
+                .header(
+                    reqwest::header::USER_AGENT,
+                    "Mozilla/5.0 (compatible; JustMartin-SafeReader/0.2)",
+                )
+                .header(
+                    reqwest::header::ACCEPT,
+                    "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                )
+                .header(reqwest::header::ACCEPT_LANGUAGE, "zh-CN,zh;q=0.9,en;q=0.8")
+                .send()
+                .await
+                .map_err(|e| WebReadError::Http(e.to_string()))?;
 
-        if resp.status().is_redirection() {
-            return Err(WebReadError::Security(SecurityError::SsrfBlocked(
-                "HTTP redirect blocked by Anti-SSRF policy".to_string(),
-            )));
+            if resp.status().is_redirection() {
+                if hop == MAX_REDIRECT_HOPS {
+                    return Err(WebReadError::Http("too many HTTP redirects".to_string()));
+                }
+                let loc = resp
+                    .headers()
+                    .get(reqwest::header::LOCATION)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        WebReadError::Http("HTTP redirect missing Location header".to_string())
+                    })?;
+                let next_url = resolved
+                    .url
+                    .join(loc)
+                    .map_err(|e| WebReadError::Http(format!("invalid redirect target: {e}")))?;
+                if !matches!(next_url.scheme(), "http" | "https") {
+                    return Err(WebReadError::Security(SecurityError::SsrfBlocked(format!(
+                        "redirect to unsupported scheme `{}` blocked",
+                        next_url.scheme()
+                    ))));
+                }
+                // Validate the redirect destination immediately via ScopeFirewall on next iteration.
+                current_url = next_url.to_string();
+                continue;
+            }
+            if !resp.status().is_success() {
+                return Err(WebReadError::Http(format!("HTTP {}", resp.status())));
+            }
+            final_resolved = Some(resolved);
+            final_resp = Some(resp);
+            break;
         }
-        if !resp.status().is_success() {
-            return Err(WebReadError::Http(format!("HTTP {}", resp.status())));
-        }
+
+        let resolved = final_resolved.ok_or_else(|| {
+            WebReadError::Http("redirect resolution did not complete".to_string())
+        })?;
+        let mut resp = final_resp.ok_or_else(|| {
+            WebReadError::Http("redirect resolution did not complete".to_string())
+        })?;
 
         let content_type = resp
             .headers()
@@ -758,59 +984,36 @@ pub async fn fetch_public_url_sandboxed(
         }
 
         let raw_str = String::from_utf8_lossy(&buf);
-        let plain = if content_type.contains("html") {
-            let mut body = strip_html_to_text(&raw_str);
-            let mut card_opt = unfurl_html_metadata(&resolved.url, &raw_str);
-            let needs_oembed = card_opt
-                .as_ref()
-                .is_none_or(|c| c.title.is_none() || c.author.is_none());
-            if needs_oembed && oembed_endpoint_for_url(&resolved.url).is_some() {
-                let oembed_deadline = deadline.min(Duration::from_secs(3));
-                if let Ok(Some(oembed_card)) =
-                    fetch_pinned_oembed_card(firewall, &resolved.url, oembed_deadline, cancel.clone())
-                        .await
-                {
-                    match card_opt.as_mut() {
-                        Some(existing) => {
-                            if existing.title.is_none() {
-                                existing.title = oembed_card.title;
-                            }
-                            if existing.author.is_none() {
-                                existing.author = oembed_card.author;
-                            }
-                        }
-                        None => card_opt = Some(oembed_card),
-                    }
-                }
-            }
-            if let Some(card) = card_opt {
-                let header = card.format_summary();
-                if !header.is_empty() {
-                    body = format!("{header}\n\n{body}");
-                }
-            } else if is_js_heavy_social_host(&resolved.url) && body.chars().count() < 240 {
-                body = format!(
-                    "[Unfurl Note] JS-heavy social link ({}); delegate to a user-configured Playwright/Unfurler MCP if fuller content is needed.\n\n{body}",
-                    resolved.url.host_str().unwrap_or("social")
-                );
-            }
-            body
+        if content_type.contains("html") {
+            let (page, body_chars) = format_html_to_fetched_page(
+                firewall,
+                &resolved.url,
+                &raw_str,
+                content_type,
+                truncated,
+                deadline.min(Duration::from_secs(3)),
+                &cancel,
+            )
+            .await;
+            Ok((page, body_chars, true))
         } else {
-            raw_str.into_owned()
-        };
-
-        let mut extracted: String = plain.chars().take(MAX_EXTRACTED_CHARS).collect();
-        if plain.chars().count() > MAX_EXTRACTED_CHARS {
-            truncated = true;
-            extracted.push_str("...[truncated]");
+            let body_chars = raw_str.chars().count();
+            let mut extracted: String = raw_str.chars().take(MAX_EXTRACTED_CHARS).collect();
+            if body_chars > MAX_EXTRACTED_CHARS {
+                truncated = true;
+                extracted.push_str("...[truncated]");
+            }
+            Ok((
+                FetchedWebPage {
+                    url: resolved.url.to_string(),
+                    content_type,
+                    text: extracted,
+                    truncated,
+                },
+                body_chars,
+                false,
+            ))
         }
-
-        Ok(FetchedWebPage {
-            url: resolved.url.to_string(),
-            content_type,
-            text: extracted,
-            truncated,
-        })
     };
 
     tokio::select! {
@@ -820,6 +1023,184 @@ pub async fn fetch_public_url_sandboxed(
             Err(_) => Err(WebReadError::Timeout),
         }
     }
+}
+
+/// Tier 2 local JS-rendering fallback via standalone `obscura` binary (`~30-50 MiB` Rust+V8,
+/// SSRF-protected by both `ScopeFirewall` pre-check and Obscura's default private-network block).
+async fn fetch_public_url_via_obscura(
+    firewall: &ScopeFirewall,
+    bin: &PathBuf,
+    raw_url: &str,
+    deadline: Duration,
+    cancel: CancellationToken,
+) -> Result<(FetchedWebPage, usize), WebReadError> {
+    let resolved = firewall.assert_url_safe(raw_url).await?;
+    let timeout_secs = deadline.as_secs().clamp(3, 12);
+    let fetch_fut = async {
+        let _permit = OBSCURA_SEM
+            .acquire()
+            .await
+            .map_err(|_| WebReadError::Http("obscura concurrency semaphore closed".to_string()))?;
+
+        let mut cmd = tokio::process::Command::new(bin);
+        cmd.arg("--v8-flags")
+            .arg("--max-old-space-size=256")
+            .arg("fetch")
+            .arg(resolved.url.as_str())
+            .arg("--dump")
+            .arg("html")
+            .arg("--wait-until")
+            .arg("domcontentloaded")
+            .arg("--wait")
+            .arg("2")
+            .arg("--timeout")
+            .arg(timeout_secs.to_string())
+            .arg("-q")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true);
+
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| WebReadError::Http(format!("failed to spawn obscura: {e}")))?;
+
+        let mut stdout_buf = Vec::new();
+        let mut truncated = false;
+        if let Some(stdout) = child.stdout.take() {
+            let mut limited = stdout.take((MAX_OBSCURA_HTML_BYTES + 1) as u64);
+            limited
+                .read_to_end(&mut stdout_buf)
+                .await
+                .map_err(|e| WebReadError::Http(format!("obscura stdout read failed: {e}")))?;
+            if stdout_buf.len() > MAX_OBSCURA_HTML_BYTES {
+                stdout_buf.truncate(MAX_OBSCURA_HTML_BYTES);
+                truncated = true;
+            }
+        }
+        let status = child
+            .wait()
+            .await
+            .map_err(|e| WebReadError::Http(format!("obscura wait failed: {e}")))?;
+        if !status.success() && stdout_buf.is_empty() {
+            return Err(WebReadError::Http(format!(
+                "obscura exited with status {status}"
+            )));
+        }
+        let html = String::from_utf8_lossy(&stdout_buf);
+        if html.trim().is_empty() {
+            return Err(WebReadError::Http(
+                "obscura returned empty HTML".to_string(),
+            ));
+        }
+        let (page, body_chars) = format_html_to_fetched_page(
+            firewall,
+            &resolved.url,
+            &html,
+            "text/html; renderer=obscura".to_string(),
+            truncated,
+            Duration::from_secs(0),
+            &cancel,
+        )
+        .await;
+        Ok((page, body_chars))
+    };
+
+    tokio::select! {
+        _ = cancel.cancelled() => Err(WebReadError::Cancelled),
+        res = tokio::time::timeout(deadline, fetch_fut) => match res {
+            Ok(inner) => inner,
+            Err(_) => Err(WebReadError::Timeout),
+        }
+    }
+}
+
+/// How long a quick reply waits for a linked page before answering without it.
+pub const QUICK_LINK_PATIENCE: Duration = Duration::from_millis(2_500);
+
+/// Waits up to `patience` for `work`. When it takes longer, returns `None` and leaves it running
+/// in the background, so a slow page still reaches the URL cache for the next message.
+pub async fn wait_briefly<T, F>(patience: Duration, work: F) -> Option<T>
+where
+    T: Send + 'static,
+    F: std::future::Future<Output = T> + Send + 'static,
+{
+    tokio::time::timeout(patience, tokio::spawn(work))
+        .await
+        .ok()?
+        .ok()
+}
+
+/// Fetches a public web URL safely through `ScopeFirewall` using a 2-tier self-hosted pipeline:
+/// 1. Validates & resolves DNS -> blocks private/loopback/CGNAT/NAT64/localhost (on every hop).
+/// 2. Tier 1: Fast pure-Rust HTTP (`reqwest` + IP-pinned safe 3xx redirects + `dom_smoothie`
+///    Readability + OG/JSON-LD/oEmbed unfurling, ~0 MB extra RAM).
+/// 3. Tier 2 (optional): When Tier 1 hits an HTTP block/error or JS-empty SPA shell and a local
+///    `obscura` headless browser binary is installed, renders DOM via bounded `obscura fetch`
+///    (`--dump html` -> `dom_smoothie`) with zero cloud API cost.
+pub async fn fetch_public_url_sandboxed(
+    firewall: &ScopeFirewall,
+    raw_url: &str,
+    deadline: Duration,
+    cancel: CancellationToken,
+) -> Result<FetchedWebPage, WebReadError> {
+    // Always enforce SSRF check BEFORE touching the cache!
+    let resolved = firewall.assert_url_safe(raw_url).await?;
+    let cache_key = resolved.url.to_string();
+    if let Some(hit) = cache_get_url(&cache_key) {
+        return Ok(hit);
+    }
+
+    let started = Instant::now();
+    let obscura_bin = find_obscura_binary();
+    let tier1_budget = if obscura_bin.is_some() && deadline > Duration::from_secs(6) {
+        deadline.min(Duration::from_secs(5))
+    } else {
+        deadline
+    };
+
+    let tier1_res =
+        fetch_public_url_tier1_http(firewall, raw_url, tier1_budget, cancel.clone()).await;
+
+    let should_try_obscura = match &tier1_res {
+        Ok((page, body_chars, is_html)) => {
+            *is_html
+                && (*body_chars < 240
+                    || (url::Url::parse(&page.url)
+                        .ok()
+                        .is_some_and(|u| is_js_heavy_social_host(&u))
+                        && *body_chars < 400))
+        }
+        Err(WebReadError::Security(_)) | Err(WebReadError::Cancelled) => false,
+        Err(WebReadError::UnsupportedContentType(_)) => false,
+        Err(WebReadError::Http(_)) | Err(WebReadError::Timeout) => true,
+    };
+
+    if should_try_obscura
+        && let Some(bin) = obscura_bin
+        && let Some(remaining) = deadline.checked_sub(started.elapsed())
+        && remaining >= Duration::from_secs(3)
+        && !cancel.is_cancelled()
+    {
+        tracing::debug!(
+            url = %cache_key,
+            remaining_ms = remaining.as_millis() as u64,
+            "falling back to local obscura headless renderer for URL"
+        );
+        if let Ok((obs_page, obs_chars)) =
+            fetch_public_url_via_obscura(firewall, &bin, raw_url, remaining, cancel).await
+        {
+            let tier1_chars = tier1_res.as_ref().map(|(_, c, _)| *c).unwrap_or(0);
+            if obs_chars > tier1_chars || tier1_res.is_err() {
+                cache_put_url(&cache_key, &obs_page);
+                return Ok(obs_page);
+            }
+        }
+    }
+
+    let (page, _, _) = tier1_res?;
+    cache_put_url(&cache_key, &page);
+    Ok(page)
 }
 
 /// Checks whether `lower[start..]` begins with `<tag` followed by a valid tag delimiter
@@ -1185,7 +1566,11 @@ pub async fn fetch_pinned_oembed_card(
             .as_str()
             .unwrap_or("oEmbed")
             .to_string(),
-        title: val["title"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string),
+        title: val["title"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
         author: val["author_name"]
             .as_str()
             .map(str::trim)
@@ -1195,7 +1580,11 @@ pub async fn fetch_pinned_oembed_card(
         description: None,
         identifier: None,
     };
-    Ok(if card.is_meaningful() { Some(card) } else { None })
+    Ok(if card.is_meaningful() {
+        Some(card)
+    } else {
+        None
+    })
 }
 
 fn extract_meta_tags(html: &str) -> Vec<std::collections::HashMap<String, String>> {
@@ -1519,10 +1908,12 @@ mod tests {
             PngFilterType::NoFilter,
         );
         dyn_img.write_with_encoder(fast_enc).unwrap();
-        assert!(bloated.len() > 200_000, "uncompressed PNG should be bloated");
+        assert!(
+            bloated.len() > 200_000,
+            "uncompressed PNG should be bloated"
+        );
 
-        let (out_mime, out_bytes) =
-            fit_image_bytes_to_cap(bloated, "image/png", 40_000).unwrap();
+        let (out_mime, out_bytes) = fit_image_bytes_to_cap(bloated, "image/png", 40_000).unwrap();
         assert_eq!(out_mime, "image/png");
         assert!(out_bytes.len() <= 40_000);
         let decoded = image::load_from_memory(&out_bytes).unwrap();
@@ -1552,8 +1943,7 @@ mod tests {
             .unwrap();
         assert!(raw_png.len() > 1_000_000);
 
-        let (out_mime, out_bytes) =
-            fit_image_bytes_to_cap(raw_png, "image/png", 800_000).unwrap();
+        let (out_mime, out_bytes) = fit_image_bytes_to_cap(raw_png, "image/png", 800_000).unwrap();
         assert_eq!(out_mime, "image/jpeg");
         assert!(out_bytes.len() <= 800_000);
         assert_eq!(sniff_image_mime(&out_bytes), Some("image/jpeg"));
@@ -1609,5 +1999,51 @@ mod tests {
         let huge_jpg = encode_jpeg_with_white_bg(&huge, 75).unwrap();
         let huge_slices = slice_tall_image_for_vision(&huge_jpg).expect("huge scroll must slice");
         assert_eq!(huge_slices.len(), TALL_SLICE_MAX_COUNT);
+    }
+
+    #[test]
+    fn extract_readable_article_strips_nav_and_keeps_article_body() {
+        let html = r#"<html><head><title>Test Post - Example Blog</title></head><body>
+            <header><nav><a href="/">Home</a><a href="/pricing">Pricing</a><a href="/login">Sign In</a></nav></header>
+            <article><h1>Introducing Voyager</h1>
+            <p>This is a detailed technical writeup explaining how the new autonomous agent architecture learns skills continuously across open-ended environments without manual resets.</p>
+            <p>Benchmarks demonstrate strong generalization across unseen tasks while keeping token overhead predictable and bounded for real-world deployments.</p>
+            </article>
+            <footer>Copyright 2026 Example Inc. All rights reserved.</footer>
+        </body></html>"#;
+        let url = url::Url::parse("https://example.com/blog/voyager").unwrap();
+        let (text, title) = extract_readable_article(&url, html);
+        assert!(
+            text.contains("autonomous agent architecture"),
+            "got: {text}"
+        );
+        assert!(text.contains("strong generalization"), "got: {text}");
+        assert!(
+            !text.contains("Pricing") && !text.contains("All rights reserved"),
+            "nav/footer chrome must be stripped: {text}"
+        );
+        assert!(
+            title.as_deref().unwrap_or("").contains("Test Post")
+                || title.as_deref().unwrap_or("").contains("Voyager")
+        );
+    }
+
+    #[tokio::test]
+    async fn wait_briefly_gives_up_on_time_but_lets_the_work_finish() {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let started = Instant::now();
+        let slow = wait_briefly(Duration::from_millis(40), async move {
+            tokio::time::sleep(Duration::from_millis(160)).await;
+            let _ = tx.send("cached");
+            "late"
+        })
+        .await;
+        assert_eq!(slow, None);
+        assert!(started.elapsed() < Duration::from_millis(150));
+        assert_eq!(rx.await.unwrap(), "cached");
+        assert_eq!(
+            wait_briefly(Duration::from_secs(1), async { 7 }).await,
+            Some(7)
+        );
     }
 }

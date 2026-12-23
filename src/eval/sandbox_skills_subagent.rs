@@ -31,13 +31,9 @@ use crate::core::types::{
     ActiveScope, InboundEvent, LlmTier, OutboundAction, TaskComplexity, TokenUsage, TrustTier,
 };
 use crate::harness::firewall::ScopeFirewall;
-use crate::memory::store::{
-    NewSkillTrajectory, ScopedMemoryStore, SkillOrigin, SkillStatus,
-};
+use crate::memory::store::{NewSkillTrajectory, ScopedMemoryStore, SkillOrigin, SkillStatus};
 use crate::skills::SandboxedToolExecutor;
-use crate::skills::registry::{
-    SkillDistiller, SkillDocument, SkillRegistry, parse_skill_markdown,
-};
+use crate::skills::registry::{SkillDistiller, SkillDocument, SkillRegistry, parse_skill_markdown};
 use crate::skills::sandbox::{
     LocalDockerSandboxConfig, build_docker_run_args, build_named_docker_run_args,
     build_sandbox_seam_from_config, ensure_scoped_workspace_dir, resolve_confined_workspace_path,
@@ -339,7 +335,9 @@ async fn case_sandbox_seam_isolation_export_and_camel_bridge() -> Result<String,
         }
     }
     if build_docker_run_args(&dcfg, &ws, SandboxNetworkPolicy::Bridge, "curl https://x").is_ok() {
-        return Err("docker bridge network was allowed with allow_owner_network_egress=false".into());
+        return Err(
+            "docker bridge network was allowed with allow_owner_network_egress=false".into(),
+        );
     }
     if sanitize_sandbox_rel_path("../../etc/shadow").is_ok()
         || sanitize_sandbox_rel_path(".env").is_ok()
@@ -412,7 +410,9 @@ async fn case_sandbox_seam_isolation_export_and_camel_bridge() -> Result<String,
         .iter()
         .any(|a| matches!(a, OutboundAction::Image { .. }));
     if !image_sent {
-        return Err("sandbox_export_artifact(deliver=true) did not emit OutboundAction::Image".into());
+        return Err(
+            "sandbox_export_artifact(deliver=true) did not emit OutboundAction::Image".into(),
+        );
     }
 
     // Group member attempting `network=bridge` MUST be hard-denied!
@@ -460,7 +460,10 @@ async fn case_sandbox_seam_isolation_export_and_camel_bridge() -> Result<String,
         evaluate_camel_gate(TaintFlags::UNTRUSTED_WEB, &bridge_cls, &env, true),
         CamelGateDecision::RequireApproval { .. }
     ) {
-        return Err("CaMeL failed to halt tainted sandbox_exec(bridge) even with comment-spoofed URL".into());
+        return Err(
+            "CaMeL failed to halt tainted sandbox_exec(bridge) even with comment-spoofed URL"
+                .into(),
+        );
     }
     if evaluate_camel_gate(TaintFlags::CLEAN, &bridge_cls, &env, true) != CamelGateDecision::Allow {
         return Err("CaMeL wrongly blocked clean Owner DM sandbox_exec(bridge)".into());
@@ -482,7 +485,8 @@ async fn case_sandbox_seam_isolation_export_and_camel_bridge() -> Result<String,
     Ok("Default-OFF SandboxSeam, hardened Docker argv, CSV->chart.png confined export, CaMeL bridge gate & recall purge verified".into())
 }
 
-async fn case_skill_md_progressive_disclosure_and_manual_readonly_fence() -> Result<String, String> {
+async fn case_skill_md_progressive_disclosure_and_manual_readonly_fence() -> Result<String, String>
+{
     let dir = EvalTempDir::new().map_err(|e| e.to_string())?;
     let db_path = dir.path().join("sk.db");
     let wiki_root = dir.path().join("wiki");
@@ -526,12 +530,16 @@ async fn case_skill_md_progressive_disclosure_and_manual_readonly_fence() -> Res
         4,
     );
     if matches.len() != 1 || matches[0].slug != "release-audit" {
-        return Err(format!("expected release-audit skill match, got {matches:?}"));
+        return Err(format!(
+            "expected release-audit skill match, got {matches:?}"
+        ));
     }
     let idx_block = SkillRegistry::format_progressive_index(&matches)
         .ok_or("missing formatted progressive index")?;
     if idx_block.contains(secret_body_marker) || matches[0].description.chars().count() > 160 {
-        return Err("progressive skill index leaked full body or exceeded 160-char description".into());
+        return Err(
+            "progressive skill index leaked full body or exceeded 160-char description".into(),
+        );
     }
 
     // 2. Scope/tier authorization: group Member CANNOT match or lazily `load_skill` an Owner private skill!
@@ -766,7 +774,9 @@ async fn case_memp_taint_safe_distillation_promotion_strong_to_fast_and_drift()
         .map_err(|e| e.to_string())?
         .ok_or("invoice-tally metric missing")?;
     if dm_metric.status != SkillStatus::Candidate || dm_metric.clean_validations != 1 {
-        return Err(format!("expected initial CANDIDATE with clean_validations=1, got {dm_metric:?}"));
+        return Err(format!(
+            "expected initial CANDIDATE with clean_validations=1, got {dm_metric:?}"
+        ));
     }
 
     // Tainted validation MUST fail!
@@ -789,7 +799,9 @@ async fn case_memp_taint_safe_distillation_promotion_strong_to_fast_and_drift()
             .map_err(|e| e.to_string())?
             .ok_or("standup-digest missing")?;
         if m.status == SkillStatus::Active {
-            return Err("group CANDIDATE skill illegally auto-promoted without Owner approval".into());
+            return Err(
+                "group CANDIDATE skill illegally auto-promoted without Owner approval".into(),
+            );
         }
     }
     // Explicit Owner admin approval promotes group CANDIDATE -> ACTIVE!
@@ -896,7 +908,9 @@ async fn case_memp_taint_safe_distillation_promotion_strong_to_fast_and_drift()
         .map_err(|e| e.to_string())?
         .ok_or("invoice-tally missing")?;
     if !deprecated_now || after_drift.status != SkillStatus::Deprecated {
-        return Err(format!("drift auto-deprecation failed: dep={deprecated_now} row={after_drift:?}"));
+        return Err(format!(
+            "drift auto-deprecation failed: dep={deprecated_now} row={after_drift:?}"
+        ));
     }
 
     // Verify atomic `tombstone_recall` deletes distilled skill from SQLite AND disk `SKILL.md`!
@@ -913,7 +927,9 @@ async fn case_memp_taint_safe_distillation_promotion_strong_to_fast_and_drift()
         .is_some()
         || disk_skill.exists()
     {
-        return Err("tombstone_recall failed to purge distilled skill DB row & SKILL.md file".into());
+        return Err(
+            "tombstone_recall failed to purge distilled skill DB row & SKILL.md file".into(),
+        );
     }
 
     Ok("Mem^p anti-poisoning (taint & negative-followup blocked), promotion gates, Strong->Fast routing, drift auto-deprecation & recall purge verified".into())
@@ -988,10 +1004,7 @@ async fn case_bounded_parallel_readonly_subagents_depth1_and_taint() -> Result<S
             Ok(ChatResponse::from_text("mock-sub-v1", "parent done"))
         }
 
-        async fn stream(
-            &self,
-            req: ChatRequest,
-        ) -> Result<martin_ai::ModelStream, AiError> {
+        async fn stream(&self, req: ChatRequest) -> Result<martin_ai::ModelStream, AiError> {
             let resp = self.complete(req).await?;
             Ok(martin_ai::response_to_stream(resp))
         }
@@ -1061,7 +1074,9 @@ async fn case_bounded_parallel_readonly_subagents_depth1_and_taint() -> Result<S
         )
         .await?;
     if let Some(bad) = saw_forbidden.lock().unwrap().clone() {
-        return Err(format!("child subagent exposed forbidden write/recursive tool `{bad}`"));
+        return Err(format!(
+            "child subagent exposed forbidden write/recursive tool `{bad}`"
+        ));
     }
     if peak_concurrency.load(Ordering::SeqCst) < 2 {
         return Err(format!(
@@ -1070,9 +1085,14 @@ async fn case_bounded_parallel_readonly_subagents_depth1_and_taint() -> Result<S
         ));
     }
     let parsed: serde_json::Value = serde_json::from_str(&raw_out).map_err(|e| e.to_string())?;
-    let results = parsed["results"].as_array().ok_or("missing results array")?;
+    let results = parsed["results"]
+        .as_array()
+        .ok_or("missing results array")?;
     if results.len() != 3 {
-        return Err(format!("expected 3 subagent results, got {}", results.len()));
+        return Err(format!(
+            "expected 3 subagent results, got {}",
+            results.len()
+        ));
     }
     for r in results {
         let sum = r["summary"].as_str().unwrap_or("");
@@ -1110,7 +1130,9 @@ async fn case_bounded_parallel_readonly_subagents_depth1_and_taint() -> Result<S
         .await
         .is_ok()
     {
-        return Err("depth-1 child was illegally permitted recursive depth-2 spawn_subagent".into());
+        return Err(
+            "depth-1 child was illegally permitted recursive depth-2 spawn_subagent".into(),
+        );
     }
     if child_exec
         .execute(
@@ -1174,12 +1196,18 @@ async fn case_r1_p0_security_and_lifecycle_regressions() -> Result<String, Strin
         "jm-sbx-test123",
     )?;
     if !named_args.iter().any(|a| a == "--init")
-        || !named_args.windows(2).any(|w| w[0] == "--name" && w[1] == "jm-sbx-test123")
+        || !named_args
+            .windows(2)
+            .any(|w| w[0] == "--name" && w[1] == "jm-sbx-test123")
     {
-        return Err(format!("missing --init or --name in docker args: {named_args:?}"));
+        return Err(format!(
+            "missing --init or --name in docker args: {named_args:?}"
+        ));
     }
     if named_args.iter().any(|a| a.contains(r"\\?\")) {
-        return Err(format!("Windows extended prefix leaked into docker -v mount: {named_args:?}"));
+        return Err(format!(
+            "Windows extended prefix leaked into docker -v mount: {named_args:?}"
+        ));
     }
     // Verify dangling symlink rejection when OS permits symlink creation (Unix always; Windows DevMode).
     let dangling_host_target = dir.path().join("outside-host-target-never-create.txt");
@@ -1187,10 +1215,13 @@ async fn case_r1_p0_security_and_lifecycle_regressions() -> Result<String, Strin
     #[cfg(unix)]
     let link_created = std::os::unix::fs::symlink(&dangling_host_target, &dangling_link).is_ok();
     #[cfg(windows)]
-    let link_created = std::os::windows::fs::symlink_file(&dangling_host_target, &dangling_link).is_ok();
+    let link_created =
+        std::os::windows::fs::symlink_file(&dangling_host_target, &dangling_link).is_ok();
     if link_created {
         if resolve_confined_workspace_path(&ws, "dangling.txt", false).is_ok() {
-            return Err("resolve_confined_workspace_path allowed write through dangling symlink!".into());
+            return Err(
+                "resolve_confined_workspace_path allowed write through dangling symlink!".into(),
+            );
         }
         if dangling_host_target.exists() {
             return Err("dangling symlink created host file outside sandbox!".into());
@@ -1212,8 +1243,7 @@ async fn case_r1_p0_security_and_lifecycle_regressions() -> Result<String, Strin
         .into_iter()
         .find(|d| d.name == "sandbox_exec")
         .ok_or("missing sandbox_exec def in group")?;
-    if grp_sbx_def.parameters_schema["properties"]["network"]["enum"]
-        != serde_json::json!(["none"])
+    if grp_sbx_def.parameters_schema["properties"]["network"]["enum"] != serde_json::json!(["none"])
     {
         return Err(format!(
             "group sandbox_exec schema illegally advertised bridge: {}",
@@ -1276,7 +1306,9 @@ async fn case_r1_p0_security_and_lifecycle_regressions() -> Result<String, Strin
         )
         .await?;
     if !grp_exec.has_committed_side_effects() {
-        return Err("sandbox_export_artifact(deliver=false) failed to set committed_side_effects".into());
+        return Err(
+            "sandbox_export_artifact(deliver=false) failed to set committed_side_effects".into(),
+        );
     }
     // P1-2: `spawn_subagent` rejects `< TrustTier::Member` (`TrustTier::Unknown`)!
     let unk_ctx = ToolCallContext {
@@ -1307,23 +1339,29 @@ async fn case_r1_p0_security_and_lifecycle_regressions() -> Result<String, Strin
         PathBuf::new(),
     )?;
     if parsed_lower.min_tier != TrustTier::Owner || parsed_lower.allows(&grp, TrustTier::Member) {
-        return Err(format!("lowercase min_tier: owner failed open: {:?}", parsed_lower.min_tier));
+        return Err(format!(
+            "lowercase min_tier: owner failed open: {:?}",
+            parsed_lower.min_tier
+        ));
     }
     let typo_md = "---\nname: \"Typo\"\ndescription: \"desc\"\nmin_tier: ownre\n---\n\n1. Step.\n";
     if parse_skill_markdown(typo_md, "typo-tier", SkillOrigin::Manual, PathBuf::new()).is_ok() {
         return Err("typo min_tier failed open instead of returning Err".into());
     }
-    let escaped_idx = SkillRegistry::format_progressive_index(&[crate::skills::registry::SkillSummary {
-        slug: "lower-owner".into(),
-        name: parsed_lower.name.clone(),
-        description: parsed_lower.description.clone(),
-        origin: SkillOrigin::Manual,
-        status: SkillStatus::Active,
-        match_score: 3,
-    }])
-    .ok_or("missing progressive index")?;
+    let escaped_idx =
+        SkillRegistry::format_progressive_index(&[crate::skills::registry::SkillSummary {
+            slug: "lower-owner".into(),
+            name: parsed_lower.name.clone(),
+            description: parsed_lower.description.clone(),
+            origin: SkillOrigin::Manual,
+            status: SkillStatus::Active,
+            match_score: 3,
+        }])
+        .ok_or("missing progressive index")?;
     if escaped_idx.matches("</available_skills>").count() != 1 {
-        return Err(format!("progressive index failed to XML-escape skill metadata: {escaped_idx}"));
+        return Err(format!(
+            "progressive index failed to XML-escape skill metadata: {escaped_idx}"
+        ));
     }
 
     // 4. P0-5: Cross-scope slug collision disambiguation, ACTIVE/REJECTED overwrite protection,
@@ -1373,7 +1411,10 @@ async fn case_r1_p0_security_and_lifecycle_regressions() -> Result<String, Strin
             &self,
             input: GenerateTextInput,
         ) -> Result<GenerateTextOutput, SeamError> {
-            self.seen_prompts.lock().unwrap().push(input.prompt.transient_tail);
+            self.seen_prompts
+                .lock()
+                .unwrap()
+                .push(input.prompt.transient_tail);
             let v = self.body_ver.fetch_add(1, Ordering::SeqCst);
             Ok(GenerateTextOutput {
                 text: format!(
@@ -1396,7 +1437,8 @@ async fn case_r1_p0_security_and_lifecycle_regressions() -> Result<String, Strin
         .distill_pending_once(10, CancellationToken::new())
         .await
         .map_err(|e| e.to_string())?;
-    if col_out.distilled_slugs.len() != 2 || col_out.distilled_slugs[0] == col_out.distilled_slugs[1]
+    if col_out.distilled_slugs.len() != 2
+        || col_out.distilled_slugs[0] == col_out.distilled_slugs[1]
     {
         return Err(format!(
             "cross-scope slug collision was not disambiguated 1:1 per scope: {:?}",
@@ -1424,7 +1466,10 @@ async fn case_r1_p0_security_and_lifecycle_regressions() -> Result<String, Strin
         .is_none()
         || !grp_md_path.exists()
     {
-        return Err("forged Member recall on missing event illegally purged Owner-approved group skill".into());
+        return Err(
+            "forged Member recall on missing event illegally purged Owner-approved group skill"
+                .into(),
+        );
     }
 
     // New group trajectory attempting to re-distill `shared-sop` MUST NOT overwrite approved disk body!
@@ -1584,7 +1629,10 @@ async fn case_r1_p0_security_and_lifecycle_regressions() -> Result<String, Strin
                     effective_tier: TrustTier::Owner,
                     goal: "run shared workflow cleanly".into(),
                     allowed_urls: vec![],
-                    source_event_authors: vec![(format!("ev-dm-clean-{run_idx}"), "owner_r1".into())],
+                    source_event_authors: vec![(
+                        format!("ev-dm-clean-{run_idx}"),
+                        "owner_r1".into(),
+                    )],
                     is_artifact: false,
                     complexity: TaskComplexity::FastTool,
                     media: vec![],
@@ -1628,7 +1676,9 @@ async fn case_r1_p0_security_and_lifecycle_regressions() -> Result<String, Strin
         .map_err(|e| e.to_string())?
         .ok_or("expected tainted dialogue tail")?;
     if !tainted_dlg.contains("assistant[untrusted]:") {
-        return Err(format!("untrusted wakeup reply missing assistant[untrusted] tag: {tainted_dlg}"));
+        return Err(format!(
+            "untrusted wakeup reply missing assistant[untrusted] tag: {tainted_dlg}"
+        ));
     }
     seen_taints.lock().unwrap().clear();
     let _ = worker
@@ -1708,11 +1758,6 @@ mod tests {
     #[tokio::test]
     async fn sandbox_skills_subagent_phase3_eval_suite_passes_all_cases() {
         let summary = run_sandbox_skills_subagent_eval().await.unwrap();
-        assert_eq!(
-            summary.passed,
-            summary.total,
-            "{}",
-            summary.format_report()
-        );
+        assert_eq!(summary.passed, summary.total, "{}", summary.format_report());
     }
 }

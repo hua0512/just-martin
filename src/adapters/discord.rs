@@ -997,11 +997,7 @@ impl AdapterSeam for DiscordAdapter {
             if user["bot"].as_bool() == Some(true) {
                 continue;
             }
-            let Some(uid) = user["id"]
-                .as_str()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            else {
+            let Some(uid) = user["id"].as_str().map(str::trim).filter(|s| !s.is_empty()) else {
                 continue;
             };
             let nickname = user["global_name"]
@@ -1128,7 +1124,10 @@ impl AdapterSeam for DiscordAdapter {
         )
         .await
         .map_err(|e| SeamError::Adapter(e.to_string()))?;
-        Ok(Some((mime_hdr.or_else(|| attachment.mime_type.clone()), bytes)))
+        Ok(Some((
+            mime_hdr.or_else(|| attachment.mime_type.clone()),
+            bytes,
+        )))
     }
 
     async fn set_typing(&self, channel_id: &str, _duration: Duration) -> Result<(), SeamError> {
@@ -1975,7 +1974,10 @@ mod tests {
                 let first_line = req.lines().next().unwrap_or("");
                 let (status, body) = if first_line.contains("/guilds/g-1/members") {
                     if idx >= 4 {
-                        ("403 Forbidden", json!({"message": "Missing Access"}).to_string())
+                        (
+                            "403 Forbidden",
+                            json!({"message": "Missing Access"}).to_string(),
+                        )
                     } else {
                         (
                             "200 OK",

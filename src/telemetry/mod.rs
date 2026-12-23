@@ -113,7 +113,8 @@ impl LlmUsageRecord {
         pricing: Option<&ModelPricingConfig>,
         status: &str,
     ) -> Self {
-        let attr = attr.unwrap_or_else(|| CallAttribution::new("unattributed", "global", "unknown"));
+        let attr =
+            attr.unwrap_or_else(|| CallAttribution::new("unattributed", "global", "unknown"));
         let clamped_cached = cached_tokens.min(input_tokens);
         let cache_hit_pct = if input_tokens > 0 {
             (f64::from(clamped_cached) / f64::from(input_tokens)) * 100.0
@@ -297,7 +298,11 @@ impl TelemetrySink {
                     .push_back((rec.ts, rec.input_tokens, rec.cached_tokens));
             }
         }
-        if self.tx.try_send(TelemetryMsg::Record(Box::new(rec))).is_err() {
+        if self
+            .tx
+            .try_send(TelemetryMsg::Record(Box::new(rec)))
+            .is_err()
+        {
             self.dropped_records.fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -326,12 +331,7 @@ impl TelemetrySink {
             return true;
         }
         if let Some(scope_cap) = self.budget.per_scope_daily_micro_usd()
-            && st
-                .per_scope_micro_usd
-                .get(scope)
-                .copied()
-                .unwrap_or(0)
-                >= scope_cap
+            && st.per_scope_micro_usd.get(scope).copied().unwrap_or(0) >= scope_cap
         {
             return true;
         }

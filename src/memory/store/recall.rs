@@ -508,7 +508,7 @@ impl ScopedMemoryStore {
     }
 
     fn extract_prioritized_query_terms(&self, query: &RecallQuery) -> Vec<String> {
-        let primary_clean = strip_mentions_for_query(&query.primary_text);
+        let primary_clean = strip_mentions(&query.primary_text);
         let primary_seg = self.segment_text(&primary_clean);
         let speaker_seg = if query.speaker_names.is_empty() {
             String::new()
@@ -694,14 +694,12 @@ impl ScopedMemoryStore {
             Ok(rows)
         })
     }
-
-
 }
 
 /// True when the current message is brief (`< 12` chars after stripping `@mentions`) or contains
 /// anaphoric/back-reference expressions needing recent 2–3 turn context expansion.
 pub fn should_expand_context(primary_text: &str) -> bool {
-    let cleaned = strip_mentions_for_query(primary_text);
+    let cleaned = strip_mentions(primary_text);
     let trimmed = cleaned.trim();
     if trimmed.is_empty() {
         return true;
@@ -742,7 +740,7 @@ pub fn should_expand_context(primary_text: &str) -> bool {
 
 /// Formats a bounded (`<= 300` chars) semantic query for Stage B Query Embedding.
 pub fn format_dense_recall_query(query: &RecallQuery) -> String {
-    let primary = strip_mentions_for_query(&query.primary_text);
+    let primary = strip_mentions(&query.primary_text);
     let primary_compact: String = primary.split_whitespace().collect::<Vec<_>>().join(" ");
     let speaker_prefix = query
         .speaker_names
@@ -763,8 +761,8 @@ pub fn format_dense_recall_query(query: &RecallQuery) -> String {
     }
 }
 
-
-fn strip_mentions_for_query(text: &str) -> String {
+/// Replaces every `@name` token with a space.
+pub(crate) fn strip_mentions(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let chars: Vec<char> = text.chars().collect();
     let mut i = 0usize;
@@ -1039,4 +1037,3 @@ fn build_fts_or_expr_from_terms(terms: &[String]) -> String {
         .collect::<Vec<_>>()
         .join(" OR ")
 }
-

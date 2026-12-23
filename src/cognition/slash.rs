@@ -29,9 +29,8 @@ pub enum SlashCommand {
 
 /// Callback hook allowing Phase 2+ runtime approval handlers to resolve `/approve` and `/reject`
 /// cleanly through System 0 slash commands without circular coupling.
-pub type ApprovalSlashHandler = Arc<
-    dyn Fn(&ActiveScope, &str, bool, &str) -> Result<String, String> + Send + Sync,
->;
+pub type ApprovalSlashHandler =
+    Arc<dyn Fn(&ActiveScope, &str, bool, &str) -> Result<String, String> + Send + Sync>;
 
 /// Parses a single-line slash command from trimmed inbound text (optionally prefixed with `@bot`).
 pub fn parse_slash_command(raw: &str) -> Option<SlashCommand> {
@@ -122,7 +121,10 @@ impl SocialEngine {
         };
 
         // `/approve` and `/reject` are strictly locked to verified Owner in `private/*` DMs!
-        if matches!(cmd, SlashCommand::Approve { .. } | SlashCommand::Reject { .. }) {
+        if matches!(
+            cmd,
+            SlashCommand::Approve { .. } | SlashCommand::Reject { .. }
+        ) {
             if !scope.is_private() || effective_tier != TrustTier::Owner {
                 tracing::warn!(
                     scope = %scope,
@@ -198,10 +200,9 @@ impl SocialEngine {
             SlashCommand::Status => {
                 let mem = Arc::clone(&self.memory);
                 let sc = scope.clone();
-                let mute_until = tokio::task::spawn_blocking(move || {
-                    mem.get_scope_mute_until(&sc, now_ts)
-                })
-                .await??;
+                let mute_until =
+                    tokio::task::spawn_blocking(move || mem.get_scope_mute_until(&sc, now_ts))
+                        .await??;
                 let mute_str = match mute_until {
                     Some(until) => {
                         let rem_min = ((until - now_ts).max(0) + 59_999) / 60_000;
@@ -299,20 +300,23 @@ impl SocialEngine {
                         ),
                     }
                 } else {
-                    "[model] Dynamic role switching requires a configured RoleLlmRouter.".to_string()
+                    "[model] Dynamic role switching requires a configured RoleLlmRouter."
+                        .to_string()
                 }
             }
             SlashCommand::Dream => {
                 if !persist_events {
                     "[dream] Skipped in replay mode.".to_string()
                 } else {
-                    let runner = DreamingRunner::new(
-                        Arc::clone(&self.memory),
-                        Arc::clone(&self.llm),
-                    )
-                    .with_persona(Some(self.persona_snapshot()))
-                    .with_telemetry(self.telemetry());
-                    match runner.run_once(Some(std::slice::from_ref(scope)), cancel).await {
+                    let runner =
+                        DreamingRunner::new(Arc::clone(&self.memory), Arc::clone(&self.llm))
+                            .with_persona(Some(self.persona_snapshot()))
+                            .with_proactive_default(crate::bootstrap::proactive_enabled_from_env())
+                            .with_telemetry(self.telemetry());
+                    match runner
+                        .run_once(Some(std::slice::from_ref(scope)), cancel)
+                        .await
+                    {
                         Ok(out) => format!(
                             "[dream] Completed for {} (updated={}, jargon+={}, cas_conflicts={})",
                             scope.to_key(),

@@ -72,7 +72,7 @@ pub fn builtin_skills() -> Vec<SkillDescriptor> {
         },
         SkillDescriptor {
             id: "update_self_status",
-            summary: "OWNER-DM-only update to Martin's public cross-scope self/INDEX.md status card",
+            summary: "OWNER-DM-only update to the bot's own public cross-scope self/INDEX.md status card",
         },
     ]
 }
@@ -392,7 +392,10 @@ impl SandboxedToolExecutor {
     }
 
     pub fn current_skills(&self) -> crate::skills::registry::SkillRegistry {
-        self.skills.read().unwrap_or_else(|e| e.into_inner()).clone()
+        self.skills
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     pub fn with_llm_seam(mut self, llm: Option<Arc<dyn crate::core::seams::LlmSeam>>) -> Self {
@@ -648,7 +651,7 @@ impl SandboxedToolExecutor {
         let mut specs = vec![
             ToolSpec {
                 name: "web_read".to_string(),
-                description: "Fetch and extract plain text from a public HTTP/HTTPS URL (Anti-SSRF sandboxed).".to_string(),
+                description: "Fetch and extract plain text from a public HTTP/HTTPS URL (Anti-SSRF sandboxed). Only use URLs that appear in the conversation or came back from web_search or an earlier read; never guess or recall a URL from memory.".to_string(),
                 parameters_schema: serde_json::json!({
                     "type": "object",
                     "properties": {
@@ -689,7 +692,7 @@ impl SandboxedToolExecutor {
         if include_reminder {
             specs.push(ToolSpec {
                 name: "schedule_reminder".to_string(),
-                description: "Schedule a one-shot (`delay_seconds`) OR recurring 5-field cron (`cron_expr`, e.g. \"0 20 * * 5\" for Fridays at 20:00 local time) reminder in this exact chat scope. Provide exactly ONE of `delay_seconds` or `cron_expr`.".to_string(),
+                description: "Schedule a one-shot (`delay_seconds`) OR recurring 5-field cron (`cron_expr`, e.g. \"0 20 * * 5\" for Fridays at 20:00 local time) reminder in this exact chat scope. Provide exactly ONE of `delay_seconds` or `cron_expr`. A reminder only posts fixed text at a set time; for a recurring task that has to look something up, use schedule_workflow when it is available. Check list_reminders first so you do not create a duplicate.".to_string(),
                 parameters_schema: serde_json::json!({
                     "type": "object",
                     "properties": {
@@ -1170,7 +1173,8 @@ impl SandboxedToolExecutor {
 
                 let (mime_hint, bytes) = if let Some(pair) = fetched_via_adapter {
                     pair
-                } else if let Some(url) = att.url.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                } else if let Some(url) =
+                    att.url.as_deref().map(str::trim).filter(|s| !s.is_empty())
                 {
                     if !(url.starts_with("http://") || url.starts_with("https://")) {
                         return Err(
@@ -1255,30 +1259,31 @@ impl SandboxedToolExecutor {
                 let mime_store = extracted.mime_type.clone();
                 let text_store = extracted.text.clone();
                 let trunc_store = extracted.truncated;
-                let recalled_mid_flight = tokio::task::spawn_blocking(move || -> Result<bool, String> {
-                    if mem_store
-                        .is_event_recalled(&scope_store, &eid_store)
-                        .map_err(|e| e.to_string())?
-                    {
-                        return Ok(true);
-                    }
-                    mem_store
-                        .store_attachment_text_cache(
-                            &scope_store,
-                            &eid_store,
-                            &sha_store,
-                            uid_store.as_deref(),
-                            &name_store,
-                            &mime_store,
-                            &text_store,
-                            trunc_store,
-                            now,
-                        )
-                        .map_err(|e| e.to_string())?;
-                    Ok(false)
-                })
-                .await
-                .map_err(|e| format!("join error: {e}"))??;
+                let recalled_mid_flight =
+                    tokio::task::spawn_blocking(move || -> Result<bool, String> {
+                        if mem_store
+                            .is_event_recalled(&scope_store, &eid_store)
+                            .map_err(|e| e.to_string())?
+                        {
+                            return Ok(true);
+                        }
+                        mem_store
+                            .store_attachment_text_cache(
+                                &scope_store,
+                                &eid_store,
+                                &sha_store,
+                                uid_store.as_deref(),
+                                &name_store,
+                                &mime_store,
+                                &text_store,
+                                trunc_store,
+                                now,
+                            )
+                            .map_err(|e| e.to_string())?;
+                        Ok(false)
+                    })
+                    .await
+                    .map_err(|e| format!("join error: {e}"))??;
 
                 if recalled_mid_flight {
                     return Err("attachment message was recalled during download".to_string());
@@ -1332,8 +1337,7 @@ impl SandboxedToolExecutor {
                     None => default_tz_spec.to_string(),
                 };
                 let now = now_ms();
-                let max_horizon_secs =
-                    i64::from(limits.reminder_max_horizon_days) * 86_400;
+                let max_horizon_secs = i64::from(limits.reminder_max_horizon_days) * 86_400;
                 let (schedule_kind, run_at, max_fires, expires_at) = if let Some(delay) = delay_opt
                 {
                     if !(MIN_REMINDER_DELAY_SECS..=max_horizon_secs).contains(&delay) {
@@ -1376,9 +1380,8 @@ impl SandboxedToolExecutor {
                 // - In group chats, default to mentioning the requester so due reminders ping them cleanly.
                 // - `Member` may only mention self; `Trusted+` may mention up to `outbound_max_mentions`
                 //   validated actors known to belong to this scope.
-                let requested_mentions: Option<Vec<String>> = arguments["mention_actor_ids"]
-                    .as_array()
-                    .map(|arr| {
+                let requested_mentions: Option<Vec<String>> =
+                    arguments["mention_actor_ids"].as_array().map(|arr| {
                         arr.iter()
                             .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()))
                             .map(str::to_string)
@@ -1462,9 +1465,8 @@ impl SandboxedToolExecutor {
                                 ));
                             }
                         }
-                        let display_name = mem
-                            .resolve_actor_display_name(&scope, &aid)
-                            .unwrap_or(None);
+                        let display_name =
+                            mem.resolve_actor_display_name(&scope, &aid).unwrap_or(None);
                         mention_targets.push(MentionTarget {
                             actor_id: aid,
                             display_name,
@@ -1666,7 +1668,11 @@ impl SandboxedToolExecutor {
                 let next_local = cron::format_local_datetime(updated.run_at, &updated.tz_spec);
                 Ok(format!(
                     "Updated reminder `{}` (kind={}, max_fires={}, next={}): {}",
-                    updated.short_id, updated.schedule_kind, updated.max_fires, next_local, updated.goal
+                    updated.short_id,
+                    updated.schedule_kind,
+                    updated.max_fires,
+                    next_local,
+                    updated.goal
                 ))
             }
             other => Err(format!("unknown tool `{other}`")),
@@ -1747,7 +1753,7 @@ impl ToolExecutor for TaskScopedToolExecutor {
         {
             specs.push(ToolSpec {
                 name: "update_self_status".to_string(),
-                description: "Update Martin's public cross-scope self/INDEX.md status card when the Owner explicitly asks to publish public status or profile updates (never include private/DM secrets).".to_string(),
+                description: "Update your own public cross-scope self/INDEX.md status card when the Owner explicitly asks to publish public status or profile updates (never include private/DM secrets).".to_string(),
                 parameters_schema: serde_json::json!({
                     "type": "object",
                     "properties": {
@@ -1774,7 +1780,7 @@ impl ToolExecutor for TaskScopedToolExecutor {
         {
             specs.push(ToolSpec {
                 name: "schedule_workflow".to_string(),
-                description: "Schedule a recurring autonomous agent workflow on a 5-field cron schedule (Owner DM: full workflow with pre-committed allowed_sinks; Group Trusted: read-only digest only). Supports deliver_if_changed hash dedup.".to_string(),
+                description: "Schedule a recurring autonomous agent workflow on a 5-field cron schedule (Owner DM: full workflow with pre-committed allowed_sinks; Group Trusted: read-only digest only). Supports deliver_if_changed hash dedup. A workflow runs tools on every firing; to just post fixed text at a set time, use schedule_reminder. Check list_workflows first so you do not create a duplicate.".to_string(),
                 parameters_schema: serde_json::json!({
                     "type": "object",
                     "properties": {
@@ -1790,7 +1796,8 @@ impl ToolExecutor for TaskScopedToolExecutor {
             });
             specs.push(ToolSpec {
                 name: "list_workflows".to_string(),
-                description: "List scheduled autonomous agent workflows in the active scope.".to_string(),
+                description: "List scheduled autonomous agent workflows in the active scope."
+                    .to_string(),
                 parameters_schema: serde_json::json!({ "type": "object", "properties": {} }),
             });
             specs.push(ToolSpec {
@@ -1808,7 +1815,7 @@ impl ToolExecutor for TaskScopedToolExecutor {
         if !self.read_only_mode && effective_tier >= TrustTier::Member {
             specs.push(ToolSpec {
                 name: "publish_html_artifact".to_string(),
-                description: "Publish an interactive sandboxed HTML report/dashboard artifact strictly scoped to this chat (rendered inside a zero-escape WebUI iframe).".to_string(),
+                description: "Publish an interactive sandboxed HTML report/dashboard artifact strictly scoped to this chat (rendered inside a zero-escape WebUI iframe). Write one self-contained HTML file: set an explicit `body` background with dark values under `@media (prefers-color-scheme: dark)`, keep the layout responsive with no horizontal scrolling on a phone, and wrap any `localStorage` use in try/catch. In chat, describe it in one sentence instead of pasting HTML. Never build phishing, impersonation or fake receipt pages.".to_string(),
                 parameters_schema: serde_json::json!({
                     "type": "object",
                     "properties": {
@@ -1912,7 +1919,7 @@ impl ToolExecutor for TaskScopedToolExecutor {
             if self.subagent_depth == 0 && self.inner.llm.is_some() {
                 specs.push(ToolSpec {
                     name: "spawn_subagent".to_string(),
-                    description: "Launch up to 3 bounded parallel read-only subagents (strict depth == 1) on the unified AgentLoopRunner to research independent sub-questions simultaneously, returning <= 1500 char JSON summaries.".to_string(),
+                    description: "Launch up to 3 bounded parallel read-only subagents (strict depth == 1) on the unified AgentLoopRunner to research independent sub-questions simultaneously, returning <= 1500 char JSON summaries. Subagents start cold and are expensive: do one- or two-step lookups yourself with parallel tool calls, and use this only for separate branches that each need several steps.".to_string(),
                     parameters_schema: serde_json::json!({
                         "type": "object",
                         "properties": {
@@ -2053,12 +2060,16 @@ impl ToolExecutor for TaskScopedToolExecutor {
         }
 
         match tool_name {
-            "web_read" | "web_search" | "web_fetch" => {
-                ToolCallClassification::read_only(tool_name, arguments.clone(), TaintFlags::UNTRUSTED_WEB)
-            }
-            "read_attachment" => {
-                ToolCallClassification::read_only(tool_name, arguments.clone(), TaintFlags::UNTRUSTED_FILE)
-            }
+            "web_read" | "web_search" | "web_fetch" => ToolCallClassification::read_only(
+                tool_name,
+                arguments.clone(),
+                TaintFlags::UNTRUSTED_WEB,
+            ),
+            "read_attachment" => ToolCallClassification::read_only(
+                tool_name,
+                arguments.clone(),
+                TaintFlags::UNTRUSTED_FILE,
+            ),
             "memory_recall" => {
                 let obs = if ctx.active_scope.is_group() {
                     TaintFlags::UNTRUSTED_MEMORY
@@ -2071,9 +2082,11 @@ impl ToolExecutor for TaskScopedToolExecutor {
             | "spawn_subagent" => {
                 ToolCallClassification::read_only(tool_name, arguments.clone(), TaintFlags::CLEAN)
             }
-            "sandbox_read_file" => {
-                ToolCallClassification::read_only(tool_name, arguments.clone(), TaintFlags::UNTRUSTED_FILE)
-            }
+            "sandbox_read_file" => ToolCallClassification::read_only(
+                tool_name,
+                arguments.clone(),
+                TaintFlags::UNTRUSTED_FILE,
+            ),
             "sandbox_exec" => {
                 let net = arguments["network"].as_str().unwrap_or("none");
                 if net == "bridge"
@@ -2142,7 +2155,8 @@ impl ToolExecutor for TaskScopedToolExecutor {
                                 lower
                             } else if lower.contains('@') {
                                 format!("email:{lower}")
-                            } else if lower.starts_with("http://") || lower.starts_with("https://") {
+                            } else if lower.starts_with("http://") || lower.starts_with("https://")
+                            {
                                 let after = lower
                                     .strip_prefix("https://")
                                     .or_else(|| lower.strip_prefix("http://"))
@@ -2214,7 +2228,12 @@ impl ToolExecutor for TaskScopedToolExecutor {
         if tool_name == "spawn_subagent" {
             let json_slice = output
                 .find('{')
-                .and_then(|s| output.rfind('}').filter(|&e| e >= s).map(|e| &output[s..=e]))
+                .and_then(|s| {
+                    output
+                        .rfind('}')
+                        .filter(|&e| e >= s)
+                        .map(|e| &output[s..=e])
+                })
                 .unwrap_or(output);
             if let Ok(val) = serde_json::from_str::<serde_json::Value>(json_slice)
                 && let Some(bits) = val["unionTaintBits"].as_u64()
@@ -2728,40 +2747,43 @@ impl TaskScopedToolExecutor {
                 })
                 .to_string();
 
-                let job = tokio::task::spawn_blocking(move || -> Result<crate::memory::store::WakeupJobRow, String> {
-                    let active = mem
-                        .count_active_workflows(&scope)
-                        .map_err(|e| e.to_string())?;
-                    if active >= max_per_scope {
-                        return Err(format!(
-                            "workflow limit ({max_per_scope}) reached for scope `{scope_key}`"
-                        ));
-                    }
-                    mem.insert_wakeup_job(
-                        &crate::memory::store::NewWakeupJob {
-                            kind: crate::memory::store::WakeupJobKind::AgentWorkflow,
-                            scope: scope_key,
-                            channel_id,
-                            requester_id,
-                            effective_tier,
-                            schedule_kind: "cron".to_string(),
-                            cron_expr: Some(cron_expr),
-                            tz_spec,
-                            run_at: first_run,
-                            payload_json: payload,
-                            source_event_ids: source_ids,
-                            deliver_if_changed,
-                            max_fires,
-                        },
-                        now,
-                    )
-                    .map_err(|e| e.to_string())
-                })
+                let job = tokio::task::spawn_blocking(
+                    move || -> Result<crate::memory::store::WakeupJobRow, String> {
+                        let active = mem
+                            .count_active_workflows(&scope)
+                            .map_err(|e| e.to_string())?;
+                        if active >= max_per_scope {
+                            return Err(format!(
+                                "workflow limit ({max_per_scope}) reached for scope `{scope_key}`"
+                            ));
+                        }
+                        mem.insert_wakeup_job(
+                            &crate::memory::store::NewWakeupJob {
+                                kind: crate::memory::store::WakeupJobKind::AgentWorkflow,
+                                scope: scope_key,
+                                channel_id,
+                                requester_id,
+                                effective_tier,
+                                schedule_kind: "cron".to_string(),
+                                cron_expr: Some(cron_expr),
+                                tz_spec,
+                                run_at: first_run,
+                                payload_json: payload,
+                                source_event_ids: source_ids,
+                                deliver_if_changed,
+                                max_fires,
+                            },
+                            now,
+                        )
+                        .map_err(|e| e.to_string())
+                    },
+                )
                 .await
                 .map_err(|e| format!("join error: {e}"))??;
 
                 self.committed_side_effects.store(true, Ordering::SeqCst);
-                let next_str = crate::skills::cron::format_local_datetime(job.run_at, &self.tz_spec);
+                let next_str =
+                    crate::skills::cron::format_local_datetime(job.run_at, &self.tz_spec);
                 let receipt = format!(
                     "Scheduled AgentWorkflow `{}` (short_id={}, cron=`{}`, next={next_str}, deliver_if_changed={}, read_only={}).",
                     job.job_id,
@@ -2829,10 +2851,11 @@ impl TaskScopedToolExecutor {
                     .to_string();
                 let mem = Arc::clone(&self.inner.memory);
                 let scope = ctx.active_scope.clone();
-                let ok = tokio::task::spawn_blocking(move || mem.cancel_wakeup_job(&scope, &id, now))
-                    .await
-                    .map_err(|e| format!("join error: {e}"))?
-                    .map_err(|e| e.to_string())?;
+                let ok =
+                    tokio::task::spawn_blocking(move || mem.cancel_wakeup_job(&scope, &id, now))
+                        .await
+                        .map_err(|e| format!("join error: {e}"))?
+                        .map_err(|e| e.to_string())?;
                 if ok {
                     self.committed_side_effects.store(true, Ordering::SeqCst);
                     let receipt = "Cancelled scheduled AgentWorkflow.".to_string();
@@ -2876,7 +2899,9 @@ impl TaskScopedToolExecutor {
                 .map_err(|e| e.to_string())?;
 
                 let Some(art) = created else {
-                    return Err("artifact creation aborted because a source event was recalled".to_string());
+                    return Err(
+                        "artifact creation aborted because a source event was recalled".to_string(),
+                    );
                 };
                 self.committed_side_effects.store(true, Ordering::SeqCst);
                 // RFC-0005 §4.4: NEVER emit dead 127.0.0.1 loopback URLs in chat!
@@ -2887,7 +2912,9 @@ impl TaskScopedToolExecutor {
                     .as_deref()
                     .map(|base| format!("{base}/a/{}", art.slug));
                 let receipt = match public_url {
-                    Some(ref url) => format!("Published artifact `{}` ({}): {url}", art.title, art.slug),
+                    Some(ref url) => {
+                        format!("Published artifact `{}` ({}): {url}", art.title, art.slug)
+                    }
                     None => format!(
                         "Published artifact `{}` (slug: {}, viewable in local WebUI; no public webuiPublicBaseUrl configured)",
                         art.title, art.slug
@@ -2907,7 +2934,10 @@ impl TaskScopedToolExecutor {
             }
             "send_voice_note" => {
                 let Some(tts) = self.inner.current_tts() else {
-                    return Err("send_voice_note unavailable: opt-in roles.tts is not configured".to_string());
+                    return Err(
+                        "send_voice_note unavailable: opt-in roles.tts is not configured"
+                            .to_string(),
+                    );
                 };
                 let text = arguments["text"]
                     .as_str()
@@ -2918,7 +2948,9 @@ impl TaskScopedToolExecutor {
                     .take(1_000)
                     .collect::<String>();
                 if contains_outbound_secret_or_canary(&text) {
-                    return Err("send_voice_note blocked: text failed secret/canary audit".to_string());
+                    return Err(
+                        "send_voice_note blocked: text failed secret/canary audit".to_string()
+                    );
                 }
                 let voice = arguments["voice"]
                     .as_str()
@@ -2953,14 +2985,16 @@ impl TaskScopedToolExecutor {
                 let mem_rc = Arc::clone(&self.inner.memory);
                 let sc_rc = ctx.active_scope.clone();
                 let src_rc = ctx.source_event_ids.clone();
-                let recalled = tokio::task::spawn_blocking(move || -> Result<bool, crate::memory::store::MemoryError> {
-                    for eid in &src_rc {
-                        if mem_rc.is_event_recalled(&sc_rc, eid)? {
-                            return Ok(true);
+                let recalled = tokio::task::spawn_blocking(
+                    move || -> Result<bool, crate::memory::store::MemoryError> {
+                        for eid in &src_rc {
+                            if mem_rc.is_event_recalled(&sc_rc, eid)? {
+                                return Ok(true);
+                            }
                         }
-                    }
-                    Ok(false)
-                })
+                        Ok(false)
+                    },
+                )
                 .await
                 .map_err(|e| format!("join error: {e}"))?
                 .map_err(|e| e.to_string())?;
@@ -3010,10 +3044,7 @@ impl TaskScopedToolExecutor {
                 .to_string())
             }
             "send_scoped_media" => {
-                let kind_str = arguments["kind"]
-                    .as_str()
-                    .map(str::trim)
-                    .unwrap_or("");
+                let kind_str = arguments["kind"].as_str().map(str::trim).unwrap_or("");
                 let (art_kind, max_bytes) = match kind_str {
                     "image" => (
                         crate::memory::store::ArtifactKind::Image,
@@ -3036,8 +3067,13 @@ impl TaskScopedToolExecutor {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .map(|s| s.chars().take(400).collect::<String>());
-                if caption.as_deref().is_some_and(contains_outbound_secret_or_canary) {
-                    return Err("send_scoped_media blocked: caption failed secret/canary audit".to_string());
+                if caption
+                    .as_deref()
+                    .is_some_and(contains_outbound_secret_or_canary)
+                {
+                    return Err(
+                        "send_scoped_media blocked: caption failed secret/canary audit".to_string(),
+                    );
                 }
 
                 // Verify strict path confinement + magic bytes + size cap + recall before send!
@@ -3047,26 +3083,30 @@ impl TaskScopedToolExecutor {
                 let mem_rc = Arc::clone(&self.inner.memory);
                 let sc_rc = ctx.active_scope.clone();
                 let src_rc = ctx.source_event_ids.clone();
-                let (mime_type, size_bytes) = tokio::task::spawn_blocking(move || -> Result<(String, usize), String> {
-                    for eid in &src_rc {
-                        if mem_rc
-                            .is_event_recalled(&sc_rc, eid)
-                            .map_err(|e| e.to_string())?
-                        {
-                            return Err("send_scoped_media aborted: a source event was recalled".to_string());
+                let (mime_type, size_bytes) =
+                    tokio::task::spawn_blocking(move || -> Result<(String, usize), String> {
+                        for eid in &src_rc {
+                            if mem_rc
+                                .is_event_recalled(&sc_rc, eid)
+                                .map_err(|e| e.to_string())?
+                            {
+                                return Err(
+                                    "send_scoped_media aborted: a source event was recalled"
+                                        .to_string(),
+                                );
+                            }
                         }
-                    }
-                    let (bytes, mime) = crate::memory::store::read_confined_outbound_bytes(
-                        &fp_check,
-                        &[artifacts_root],
-                        &sk,
-                        art_kind,
-                        max_bytes,
-                    )?;
-                    Ok((mime, bytes.len()))
-                })
-                .await
-                .map_err(|e| format!("join error: {e}"))??;
+                        let (bytes, mime) = crate::memory::store::read_confined_outbound_bytes(
+                            &fp_check,
+                            &[artifacts_root],
+                            &sk,
+                            art_kind,
+                            max_bytes,
+                        )?;
+                        Ok((mime, bytes.len()))
+                    })
+                    .await
+                    .map_err(|e| format!("join error: {e}"))??;
 
                 let Some(adapter) = self
                     .inner
@@ -3115,7 +3155,8 @@ impl TaskScopedToolExecutor {
                     .send_with_receipt(action)
                     .await
                     .map_err(|e| format!("scoped media delivery failed: {e}"))?;
-                let receipt = format!("Sent confined {kind_str} ({mime_type}, {size_bytes} bytes).");
+                let receipt =
+                    format!("Sent confined {kind_str} ({mime_type}, {size_bytes} bytes).");
                 self.committed_receipts
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
@@ -3176,7 +3217,9 @@ impl TaskScopedToolExecutor {
                     return Err("sandbox_exec denied inside read-only subagent".to_string());
                 }
                 let Some(sandbox) = self.inner.current_sandbox() else {
-                    return Err("sandbox_exec unavailable: SandboxSeam is disabled by default".to_string());
+                    return Err(
+                        "sandbox_exec unavailable: SandboxSeam is disabled by default".to_string(),
+                    );
                 };
                 let command = arguments["command"]
                     .as_str()
@@ -3201,7 +3244,10 @@ impl TaskScopedToolExecutor {
                     other => return Err(format!("unsupported sandbox network policy `{other}`")),
                 };
                 let timeout = Duration::from_secs(
-                    arguments["timeout_secs"].as_u64().unwrap_or(30).clamp(1, 120),
+                    arguments["timeout_secs"]
+                        .as_u64()
+                        .unwrap_or(30)
+                        .clamp(1, 120),
                 );
                 if network == crate::core::seams::SandboxNetworkPolicy::Bridge {
                     self.committed_side_effects.store(true, Ordering::SeqCst);
@@ -3241,7 +3287,9 @@ impl TaskScopedToolExecutor {
                     return Err("sandbox_write_file denied inside read-only subagent".to_string());
                 }
                 let Some(sandbox) = self.inner.current_sandbox() else {
-                    return Err("sandbox_write_file unavailable: SandboxSeam is disabled".to_string());
+                    return Err(
+                        "sandbox_write_file unavailable: SandboxSeam is disabled".to_string()
+                    );
                 };
                 let path = arguments["path"]
                     .as_str()
@@ -3272,7 +3320,9 @@ impl TaskScopedToolExecutor {
                     return Err("sandbox_read_file denied inside read-only subagent".to_string());
                 }
                 let Some(sandbox) = self.inner.current_sandbox() else {
-                    return Err("sandbox_read_file unavailable: SandboxSeam is disabled".to_string());
+                    return Err(
+                        "sandbox_read_file unavailable: SandboxSeam is disabled".to_string()
+                    );
                 };
                 let path = arguments["path"]
                     .as_str()
@@ -3291,10 +3341,14 @@ impl TaskScopedToolExecutor {
             }
             "sandbox_export_artifact" => {
                 if self.subagent_depth >= 1 {
-                    return Err("sandbox_export_artifact denied inside read-only subagent".to_string());
+                    return Err(
+                        "sandbox_export_artifact denied inside read-only subagent".to_string()
+                    );
                 }
                 let Some(sandbox) = self.inner.current_sandbox() else {
-                    return Err("sandbox_export_artifact unavailable: SandboxSeam is disabled".to_string());
+                    return Err(
+                        "sandbox_export_artifact unavailable: SandboxSeam is disabled".to_string(),
+                    );
                 };
                 let rel_path = arguments["path"]
                     .as_str()
@@ -3318,8 +3372,14 @@ impl TaskScopedToolExecutor {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .map(|s| s.chars().take(400).collect::<String>());
-                if caption.as_deref().is_some_and(contains_outbound_secret_or_canary) {
-                    return Err("sandbox_export_artifact blocked: caption failed secret/canary audit".to_string());
+                if caption
+                    .as_deref()
+                    .is_some_and(contains_outbound_secret_or_canary)
+                {
+                    return Err(
+                        "sandbox_export_artifact blocked: caption failed secret/canary audit"
+                            .to_string(),
+                    );
                 }
                 let deliver = arguments["deliver"].as_bool().unwrap_or(false);
                 let title = arguments["title"]
@@ -3432,7 +3492,8 @@ impl TaskScopedToolExecutor {
     ) -> Result<String, String> {
         if self.subagent_depth >= 1 || self.read_only_mode {
             return Err(
-                "spawn_subagent denied: strict depth == 1 fence blocks nested subagents".to_string(),
+                "spawn_subagent denied: strict depth == 1 fence blocks nested subagents"
+                    .to_string(),
             );
         }
         let Some(llm) = self.inner.llm.as_ref().map(Arc::clone) else {
@@ -3485,11 +3546,10 @@ impl TaskScopedToolExecutor {
             let srcs_c = ctx.source_event_ids.clone();
             let req_c = ctx.requester_id.clone();
             let tier_c = ctx.effective_tier;
-            let scope_cap_c = self.inner.firewall.authorize_scope(
-                scope_c.clone(),
-                &req_c,
-                tier_c,
-            );
+            let scope_cap_c = self
+                .inner
+                .firewall
+                .authorize_scope(scope_c.clone(), &req_c, tier_c);
             let depth_c = ctx.search_depth;
             let sub_attr = crate::telemetry::CallAttribution::new(
                 parent_attr
@@ -3814,12 +3874,12 @@ mod tests {
                 .iter()
                 .any(|d| d.name == "update_self_status")
         );
-        assert!(
-            dm_exec
-                .definitions(TrustTier::Owner)
-                .iter()
-                .any(|d| d.name == "update_self_status")
-        );
+        let owner_tools = dm_exec.definitions(TrustTier::Owner);
+        assert!(owner_tools.iter().any(|d| d.name == "update_self_status"));
+        // The engine never names the bot itself: that name belongs to the persona.
+        for tool in &owner_tools {
+            assert!(!tool.description.contains("Martin"), "{}", tool.name);
+        }
         let dm_owner_ctx = ToolCallContext {
             active_scope: dm,
             channel_id: "owner-1".into(),

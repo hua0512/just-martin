@@ -466,7 +466,10 @@ impl SocialEngine {
                                             .clone()
                                             .unwrap_or_else(|| item.sha256.clone()),
                                         mime_type: item.mime_type.clone(),
-                                        data_or_url: format!("data:{};base64,{b64}", item.mime_type),
+                                        data_or_url: format!(
+                                            "data:{};base64,{b64}",
+                                            item.mime_type
+                                        ),
                                     }
                                 })
                             })
@@ -665,6 +668,27 @@ impl SocialEngine {
                             limits.reply_forward_snippet_max_chars
                         ))
                     ));
+                    if !ev.is_automatic_forward() {
+                        for u in extract_http_urls(qt, 2) {
+                            if trusted_urls.len() < 2 && !trusted_urls.contains(&u) {
+                                trusted_urls.push(u);
+                            }
+                        }
+                    }
+                }
+                if !ev.is_automatic_forward() {
+                    for a in &rc.media {
+                        if a.kind == AttachmentKind::Link
+                            && let Some(u) = a
+                                .url
+                                .as_deref()
+                                .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
+                            && trusted_urls.len() < 2
+                            && !trusted_urls.iter().any(|existing| existing == u)
+                        {
+                            trusted_urls.push(u.to_string());
+                        }
+                    }
                 }
                 // Quoted media resolution (OpenClaw #22079 / Hermes #37970):
                 // check in-RAM `recent_media_cache` FIRST (0 HTTP downloads on repeated quotes,
@@ -812,13 +836,14 @@ impl SocialEngine {
                 if matches!(a.kind, AttachmentKind::Voice | AttachmentKind::Audio)
                     && let Some(tx) = a.summary.as_deref().filter(|s| !s.trim().is_empty())
                 {
-                    slow_goal_parts.push(format!("[voice_transcript]: {tx}"));
+                    slow_goal_parts.push(format!(
+                        "<voice_transcript trust=\"untrusted\">{}</voice_transcript>",
+                        escape_xml_text(tx)
+                    ));
                 }
                 if a.kind == AttachmentKind::Link {
                     slow_goal_parts.push(a.render_placeholder());
                     if !ev.is_automatic_forward()
-                        && (scope.is_private()
-                            || ev.text.as_deref().is_some_and(|t| !t.trim().is_empty()))
                         && let Some(u) = a
                             .url
                             .as_deref()

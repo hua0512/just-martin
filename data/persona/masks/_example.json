@@ -10,5 +10,15 @@
     "forbiddenSlopPrefixes": [],
     "forbiddenSlopSubstrings": [],
     "extraReinforceRule": "本群偏技术实操，结论先行。"
+  },
+  "initiativePolicy": {
+    "socialPosture": "lively",
+    "memoryRecallMode": "associative",
+    "workingReaction": "👀",
+    "voiceWorkflows": true,
+    "proactive": {
+      "enabled": false,
+      "modes": ["idle_checkin"]
+    }
   }
 }

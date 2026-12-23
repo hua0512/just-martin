@@ -113,13 +113,10 @@ impl OpenAiCompatibleLlm {
             LlmTier::Fast | LlmTier::FastTools => Duration::from_secs(30),
             LlmTier::Strong | LlmTier::Vision | LlmTier::Dreaming => Duration::from_secs(90),
         };
-        let mut ai_cfg = OpenAiModelConfig::new(
-            cfg.endpoint.clone(),
-            cfg.api_key.clone(),
-            cfg.model.clone(),
-        )
-        .with_temperature(cfg.temperature)
-        .with_timeout(cfg.timeout.unwrap_or(default_timeout));
+        let mut ai_cfg =
+            OpenAiModelConfig::new(cfg.endpoint.clone(), cfg.api_key.clone(), cfg.model.clone())
+                .with_temperature(cfg.temperature)
+                .with_timeout(cfg.timeout.unwrap_or(default_timeout));
         ai_cfg.extra_headers = cfg.extra_headers.clone();
         ai_cfg.extra_body = cfg.extra_body.clone();
         Arc::new(OpenAiChatModel::new(ai_cfg))
@@ -334,13 +331,15 @@ impl LlmSeam for MockFastLlm {
                 "exact_anchors": ["v1.54.1", "https://tokio.rs"]
             })
             .to_string()
-        } else if input.prompt.transient_tail.contains("[worker_conclusion]") {
+        } else if input.prompt.transient_tail.contains("<worker_conclusion>") {
             let anchors = input
                 .prompt
                 .transient_tail
                 .lines()
-                .find(|l| l.starts_with("[exact_anchors]:"))
-                .map(|l| l.trim_start_matches("[exact_anchors]:").trim())
+                .find_map(|l| {
+                    l.strip_prefix("<exact_anchors>")?
+                        .strip_suffix("</exact_anchors>")
+                })
                 .unwrap_or("");
             if anchors.is_empty() {
                 "刚帮你查了一圈，结论已经核实好了。".to_string()
@@ -351,7 +350,7 @@ impl LlmSeam for MockFastLlm {
             "抱抱，这种事确实很难受，我在呢，想聊或者想静静都可以。".to_string()
         } else if last_user.contains("记住") || last_user.contains("过敏") {
             "记下了，放心吧不会忘的。".to_string()
-        } else if input.prompt.transient_tail.contains("[recalled_memory]") {
+        } else if input.prompt.transient_tail.contains("<recalled_memory>") {
             "刚翻了下印象，之前好像提过这事儿，你要我再细看下吗？".to_string()
         } else {
             "哈哈确实，我也刚刷到这事。".to_string()

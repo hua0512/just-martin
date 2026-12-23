@@ -64,10 +64,7 @@ impl Default for WebUiConfig {
 impl WebUiConfig {
     /// Builds [`WebUiConfig`] from environment variables (`JUST_MARTIN_WEBUI_*`), applying optional
     /// CLI bind override and mode label.
-    pub fn from_env(
-        cli_bind: Option<&str>,
-        mode_label: impl Into<String>,
-    ) -> Result<Self, String> {
+    pub fn from_env(cli_bind: Option<&str>, mode_label: impl Into<String>) -> Result<Self, String> {
         let bind_raw = cli_bind
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -135,9 +132,8 @@ impl WebUiConfig {
 }
 
 fn env_flag_true(name: &str) -> bool {
-    env_non_empty(name).is_some_and(|v| {
-        matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on")
-    })
+    env_non_empty(name)
+        .is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
 }
 
 /// Service provided by [`WebConsolePlugin`] after binding its TCP listener so callers & tests
@@ -210,16 +206,21 @@ impl Plugin for WebConsolePlugin {
             Arc::new(PersonaRegistry::load_or_fallback(&dir, DEFAULT_PERSONA))
         });
 
-        let listener = TcpListener::bind(self.config.bind_addr).await.map_err(|e| {
-            PluginError::InstallFailed {
+        let listener = TcpListener::bind(self.config.bind_addr)
+            .await
+            .map_err(|e| PluginError::InstallFailed {
                 plugin: self.id(),
-                message: format!("failed to bind WebUI listener on {}: {e}", self.config.bind_addr),
-            }
-        })?;
-        let bound_addr = listener.local_addr().map_err(|e| PluginError::InstallFailed {
-            plugin: self.id(),
-            message: format!("failed to resolve WebUI local_addr: {e}"),
-        })?;
+                message: format!(
+                    "failed to bind WebUI listener on {}: {e}",
+                    self.config.bind_addr
+                ),
+            })?;
+        let bound_addr = listener
+            .local_addr()
+            .map_err(|e| PluginError::InstallFailed {
+                plugin: self.id(),
+                message: format!("failed to resolve WebUI local_addr: {e}"),
+            })?;
 
         let auth = Arc::new(WebAuthState::new(
             &resolved_token,
@@ -272,18 +273,19 @@ impl Plugin for WebConsolePlugin {
             token_was_generated: was_generated,
         });
 
-        ctx.effects().spawn_daemon("webui.http", move |cancel: CancellationToken| async move {
-            let service = router.into_make_service_with_connect_info::<SocketAddr>();
-            if let Err(err) = axum::serve(listener, service)
-                .with_graceful_shutdown(async move {
-                    cancel.cancelled().await;
-                    webui_shutdown.cancel();
-                })
-                .await
-            {
-                tracing::warn!(error = %err, "WebUI HTTP server exited with error");
-            }
-        });
+        ctx.effects()
+            .spawn_daemon("webui.http", move |cancel: CancellationToken| async move {
+                let service = router.into_make_service_with_connect_info::<SocketAddr>();
+                if let Err(err) = axum::serve(listener, service)
+                    .with_graceful_shutdown(async move {
+                        cancel.cancelled().await;
+                        webui_shutdown.cancel();
+                    })
+                    .await
+                {
+                    tracing::warn!(error = %err, "WebUI HTTP server exited with error");
+                }
+            });
 
         Ok(())
     }

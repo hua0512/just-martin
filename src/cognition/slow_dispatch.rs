@@ -256,7 +256,8 @@ impl SocialEngine {
                             );
                         if !bridge_ok {
                             candidate_reply.to_string()
-                        } else if candidate_reply.contains('\n') || candidate_reply.contains("```") {
+                        } else if candidate_reply.contains('\n') || candidate_reply.contains("```")
+                        {
                             format!("{safe_bridge}\n{candidate_reply}")
                         } else {
                             format!("{safe_bridge} {candidate_reply}")
@@ -380,128 +381,126 @@ impl SocialEngine {
 
         let (mut raw_output_text, preserve_markdown, artifact_placeholder, total_usage) =
             match worker_out {
-            SlowTaskOutput::DirectArtifact {
-                content,
-                compact_summary,
-                usage,
-            } => (content, true, Some(compact_summary), usage),
-            SlowTaskOutput::PendingApproval {
-                short_id,
-                tool_name,
-                reason,
-                usage,
-                ..
-            } => {
-                // Immediately release SlowSlotGuard upon return (zero Slow-Slot DoS while awaiting Owner!).
-                let notice = if pending.scope.is_private()
-                    && pending.primary_tier == TrustTier::Owner
-                {
-                    format!(
-                        "Action `{tool_name}` requires your approval (id `{short_id}`): {reason}\nReply `/approve {short_id}` or `/reject {short_id}` (or resolve in WebUI)."
+                SlowTaskOutput::DirectArtifact {
+                    content,
+                    compact_summary,
+                    usage,
+                } => (content, true, Some(compact_summary), usage),
+                SlowTaskOutput::PendingApproval {
+                    short_id,
+                    tool_name,
+                    reason,
+                    usage,
+                    ..
+                } => {
+                    // Immediately release SlowSlotGuard upon return (zero Slow-Slot DoS while awaiting Owner!).
+                    let notice = if pending.scope.is_private()
+                        && pending.primary_tier == TrustTier::Owner
+                    {
+                        format!(
+                            "Action `{tool_name}` requires your approval (id `{short_id}`): {reason}\nReply `/approve {short_id}` or `/reject {short_id}` (or resolve in WebUI)."
+                        )
+                    } else {
+                        format!(
+                            "This external action (`{tool_name}`) requires Owner approval in private DM or WebUI (ref `{short_id}`)."
+                        )
+                    };
+                    (notice, true, None, usage)
+                }
+                SlowTaskOutput::FoldedTask { folded, usage } => {
+                    let mem4 = Arc::clone(&self.memory);
+                    let scope_c = pending.scope.clone();
+                    let as_of = pending.as_of_seq;
+                    let scope_cfg_slow = self.persona_snapshot().load_scope_config(&pending.scope);
+                    let tz_offset = scope_cfg_slow
+                        .timezone_offset_hours
+                        .or_else(env_tz_offset_hours);
+                    let slow_eff_limits = self.effective_content_limits(&pending.scope);
+                    let time_gap_secs = slow_eff_limits.time_gap_divider_secs;
+                    let zone3_cap = slow_eff_limits.zone3_step_cap;
+                    let zone3_fmt = slow_eff_limits.zone3_format;
+                    let fold_now = host_now_ms();
+                    let resolved_epoch = self
+                        .resolve_active_zone3_epoch(
+                            &pending.scope,
+                            LlmTier::Fast,
+                            &slow_eff_limits,
+                            as_of,
+                            tz_offset,
+                            fold_now,
+                        )
+                        .await?;
+                    let anchor_ov = resolved_epoch
+                        .anchor_seq
+                        .map(|seq| (seq, resolved_epoch.initial_day_marker.clone()));
+                    let mut fresh_turns = tokio::task::spawn_blocking(move || {
+                        mem4.load_zone3_transcript_turns_from_anchor(
+                            &scope_c,
+                            zone3_cap,
+                            anchor_ov.as_ref().map(|(s, d)| (*s, d.as_deref())),
+                            as_of,
+                            tz_offset,
+                            time_gap_secs,
+                            zone3_fmt,
+                        )
+                    })
+                    .await??;
+                    append_unpersisted_block(
+                        &mut fresh_turns,
+                        pending.unpersisted_frame_block.as_deref(),
+                    );
+
+                    let mut anchor_note =
+                        xml_block("worker_conclusion", &escape_xml_text(&folded.conclusion));
+                    if !folded.exact_anchors.is_empty() {
+                        let safe_anchors: Vec<String> = folded
+                            .exact_anchors
+                            .iter()
+                            .map(|a| escape_xml_text(a))
+                            .collect();
+                        anchor_note.push_str(&format!(
+                            "\n<exact_anchors>{}</exact_anchors>",
+                            safe_anchors.join(" | ")
+                        ));
+                    }
+                    pending.tail_parts.push(anchor_note);
+                    let voiced_prompt = FourZonePrompt {
+                        static_prefix: pending.zone1_prefix.clone(),
+                        low_freq_memory_block: pending.low_freq_memory_block.clone(),
+                        transcript_turns: fresh_turns,
+                        transient_tail: pending.tail_parts.join("\n\n"),
+                    };
+                    let fold_attr = crate::telemetry::CallAttribution::new(
+                        pending.task_input.task_id.clone(),
+                        pending.scope.to_key(),
+                        "voice_fold",
                     )
-                } else {
-                    format!(
-                        "This external action (`{tool_name}`) requires Owner approval in private DM or WebUI (ref `{short_id}`)."
-                    )
-                };
-                (notice, true, None, usage)
-            }
-            SlowTaskOutput::FoldedTask { folded, usage } => {
-                let mem4 = Arc::clone(&self.memory);
-                let scope_c = pending.scope.clone();
-                let as_of = pending.as_of_seq;
-                let scope_cfg_slow = self.persona_snapshot().load_scope_config(&pending.scope);
-                let tz_offset = scope_cfg_slow
-                    .timezone_offset_hours
-                    .or_else(env_tz_offset_hours);
-                let slow_eff_limits = self.effective_content_limits(&pending.scope);
-                let time_gap_secs = slow_eff_limits.time_gap_divider_secs;
-                let zone3_cap = slow_eff_limits.zone3_step_cap;
-                let zone3_fmt = slow_eff_limits.zone3_format;
-                let fold_now = host_now_ms();
-                let resolved_epoch = self
-                    .resolve_active_zone3_epoch(
-                        &pending.scope,
-                        LlmTier::Fast,
-                        &slow_eff_limits,
-                        as_of,
-                        tz_offset,
-                        fold_now,
+                    .with_gate_action(pending.gate_action.as_str());
+                    let out = crate::telemetry::with_call_attribution(
+                        fold_attr,
+                        self.llm.generate_text(GenerateTextInput {
+                            tier: LlmTier::Fast,
+                            prompt: voiced_prompt,
+                            max_tokens: self.voiced_max_output_tokens,
+                            media: Vec::new(),
+                            cancel: cancel.clone(),
+                        }),
                     )
                     .await?;
-                let anchor_ov = resolved_epoch
-                    .anchor_seq
-                    .map(|seq| (seq, resolved_epoch.initial_day_marker.clone()));
-                let mut fresh_turns = tokio::task::spawn_blocking(move || {
-                    mem4.load_zone3_transcript_turns_from_anchor(
-                        &scope_c,
-                        zone3_cap,
-                        anchor_ov
-                            .as_ref()
-                            .map(|(s, d)| (*s, d.as_deref())),
-                        as_of,
-                        tz_offset,
-                        time_gap_secs,
-                        zone3_fmt,
-                    )
-                })
-                .await??;
-                append_unpersisted_block(
-                    &mut fresh_turns,
-                    pending.unpersisted_frame_block.as_deref(),
-                );
-
-                let mut anchor_note =
-                    format!("[worker_conclusion]\n{}", escape_xml_text(&folded.conclusion));
-                if !folded.exact_anchors.is_empty() {
-                    let safe_anchors: Vec<String> = folded
-                        .exact_anchors
-                        .iter()
-                        .map(|a| escape_xml_text(a))
-                        .collect();
-                    anchor_note.push_str(&format!(
-                        "\n[exact_anchors]: {}",
-                        safe_anchors.join(" | ")
-                    ));
+                    if pending.persist_events {
+                        self.commit_zone3_epoch(&pending.scope, &resolved_epoch, fold_now);
+                    }
+                    // Hard Security & Loop Fence (RFC-0005 §2.2): `<delegate>...</delegate>` is STRICTLY
+                    // strip-only on `voice_fold` and NEVER re-enqueued (prevents VoiceFast -> SlowWorker loops).
+                    let safe_folded_text = voice::strip_delegate_tags(&out.text);
+                    let merged_usage = TokenUsage {
+                        input_tokens: usage.input_tokens + out.usage.input_tokens,
+                        cached_tokens: usage.cached_tokens + out.usage.cached_tokens,
+                        output_tokens: usage.output_tokens + out.usage.output_tokens,
+                    };
+                    (safe_folded_text, false, None, merged_usage)
                 }
-                pending.tail_parts.push(anchor_note);
-                let voiced_prompt = FourZonePrompt {
-                    static_prefix: pending.zone1_prefix.clone(),
-                    low_freq_memory_block: pending.low_freq_memory_block.clone(),
-                    transcript_turns: fresh_turns,
-                    transient_tail: pending.tail_parts.join("\n\n"),
-                };
-                let fold_attr = crate::telemetry::CallAttribution::new(
-                    pending.task_input.task_id.clone(),
-                    pending.scope.to_key(),
-                    "voice_fold",
-                )
-                .with_gate_action(pending.gate_action.as_str());
-                let out = crate::telemetry::with_call_attribution(
-                    fold_attr,
-                    self.llm.generate_text(GenerateTextInput {
-                        tier: LlmTier::Fast,
-                        prompt: voiced_prompt,
-                        max_tokens: self.voiced_max_output_tokens,
-                        media: Vec::new(),
-                        cancel: cancel.clone(),
-                    }),
-                )
-                .await?;
-                if pending.persist_events {
-                    self.commit_zone3_epoch(&pending.scope, &resolved_epoch, fold_now);
-                }
-                // Hard Security & Loop Fence (RFC-0005 §2.2): `<delegate>...</delegate>` is STRICTLY
-                // strip-only on `voice_fold` and NEVER re-enqueued (prevents VoiceFast -> SlowWorker loops).
-                let safe_folded_text = voice::strip_delegate_tags(&out.text);
-                let merged_usage = TokenUsage {
-                    input_tokens: usage.input_tokens + out.usage.input_tokens,
-                    cached_tokens: usage.cached_tokens + out.usage.cached_tokens,
-                    output_tokens: usage.output_tokens + out.usage.output_tokens,
-                };
-                (safe_folded_text, false, None, merged_usage)
-            }
-        };
+            };
 
         if cancel.is_cancelled() {
             return Err(Box::new(SeamError::Cancelled));

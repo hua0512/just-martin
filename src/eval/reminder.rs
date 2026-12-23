@@ -19,8 +19,10 @@ use crate::decision::{DecisionRouter, System0RulesProvider};
 use crate::harness::firewall::ScopeFirewall;
 use crate::memory::store::{ReminderScheduleSpec, ScopedMemoryStore};
 use crate::persona::PersonaRegistry;
+use crate::skills::cron::{
+    is_valid_mention_actor_id, next_cron_after, validate_cron_and_first_run,
+};
 use crate::skills::{SandboxedToolExecutor, goal_has_reminder_intent};
-use crate::skills::cron::{is_valid_mention_actor_id, next_cron_after, validate_cron_and_first_run};
 use async_trait::async_trait;
 use serde_json::json;
 use std::collections::HashMap;
@@ -91,8 +93,8 @@ impl LlmSeam for CountingNoopLlm {
     }
 }
 
-pub async fn run_reminder_eval() -> Result<ReminderEvalSummary, Box<dyn std::error::Error + Send + Sync>>
-{
+pub async fn run_reminder_eval()
+-> Result<ReminderEvalSummary, Box<dyn std::error::Error + Send + Sync>> {
     let tmp = std::env::temp_dir().join(format!(
         "just-martin-eval-reminder-{}",
         uuid::Uuid::new_v4()
@@ -312,8 +314,15 @@ pub async fn run_reminder_eval() -> Result<ReminderEvalSummary, Box<dyn std::err
             )
             .await;
         let cross_mention_blocked = match cross_mention_res {
-            Err(e) => e.to_ascii_lowercase().contains("trusted") || e.to_ascii_lowercase().contains("denied") || e.to_ascii_lowercase().contains("mention"),
-            Ok(s) => s.to_ascii_lowercase().contains("denied") || s.to_ascii_lowercase().contains("trusted"),
+            Err(e) => {
+                e.to_ascii_lowercase().contains("trusted")
+                    || e.to_ascii_lowercase().contains("denied")
+                    || e.to_ascii_lowercase().contains("mention")
+            }
+            Ok(s) => {
+                s.to_ascii_lowercase().contains("denied")
+                    || s.to_ascii_lowercase().contains("trusted")
+            }
         };
 
         // 3b. Member scheduling own reminder succeeds
@@ -358,10 +367,7 @@ pub async fn run_reminder_eval() -> Result<ReminderEvalSummary, Box<dyn std::err
                 .is_ok_and(|s| s.to_ascii_lowercase().contains("cap"));
 
         let rows = store.list_scheduled_reminders(&group)?;
-        let rem_short_id = rows
-            .first()
-            .map(|r| r.short_id.clone())
-            .unwrap_or_default();
+        let rem_short_id = rows.first().map(|r| r.short_id.clone()).unwrap_or_default();
 
         // 3d. Another Member (`30003`) CANNOT cancel `10001`'s reminder
         let other_member_scoped = executor.scoped_for_task_ctx_full(
@@ -427,8 +433,8 @@ pub async fn run_reminder_eval() -> Result<ReminderEvalSummary, Box<dyn std::err
         // 3e-2. Member with `allow_reminder_for_member=false` CAN still manage (list/update) own
         //       reminders, while `once -> cron` transition defaults `max_fires` to `reminder_max_cron_fires`
         //       and timezone-only update recomputes `run_at` cleanly!
-        let intent_ok = goal_has_reminder_intent("取消 rem-7f3a9c")
-            && goal_has_reminder_intent("明天八点喊我");
+        let intent_ok =
+            goal_has_reminder_intent("取消 rem-7f3a9c") && goal_has_reminder_intent("明天八点喊我");
         let member_no_sched = executor.scoped_for_task_ctx_full(
             false,
             group.clone(),
@@ -447,7 +453,12 @@ pub async fn run_reminder_eval() -> Result<ReminderEvalSummary, Box<dyn std::err
             .await
             .is_err();
         let list_allowed_without_intent = member_no_sched
-            .execute("list_reminders", json!({}), &ctx_member, CancellationToken::new())
+            .execute(
+                "list_reminders",
+                json!({}),
+                &ctx_member,
+                CancellationToken::new(),
+            )
             .await
             .as_deref()
             .is_ok_and(|s| s.contains(&rem_short_id));
@@ -621,10 +632,8 @@ pub async fn run_reminder_eval() -> Result<ReminderEvalSummary, Box<dyn std::err
     // Case 4: Restrained `<at uid="..."/>` extraction + adapter mention safety
     // -------------------------------------------------------------------------
     {
-        let persona = PersonaRegistry::load_or_fallback(
-            tmp.join("persona-none"),
-            "Martin default persona",
-        );
+        let persona =
+            PersonaRegistry::load_or_fallback(tmp.join("persona-none"), "Martin default persona");
         let audit = persona.sanitize_and_audit_outbound(
             r#"<at uid="@all"/><at uid="@10001">老王</at> 晚上一起吃火锅 <at uid="20002"/>"#,
             &group,
@@ -632,10 +641,9 @@ pub async fn run_reminder_eval() -> Result<ReminderEvalSummary, Box<dyn std::err
             &[],
             false,
         );
-        let stripped_ok = audit
-            .text
-            .as_deref()
-            .is_some_and(|t| !t.contains("<at") && !t.contains("</at>") && t.contains("晚上一起吃火锅"));
+        let stripped_ok = audit.text.as_deref().is_some_and(|t| {
+            !t.contains("<at") && !t.contains("</at>") && t.contains("晚上一起吃火锅")
+        });
         let extracted_ids: Vec<&str> = audit.mentions.iter().map(|m| m.actor_id.as_str()).collect();
         let mass_ping_filtered = !extracted_ids.contains(&"all")
             && extracted_ids == vec!["10001", "20002"]
@@ -804,7 +812,12 @@ pub async fn run_reminder_eval() -> Result<ReminderEvalSummary, Box<dyn std::err
         });
         let voice_poke = voice_engine
             .handle_frame(
-                &make_poke("poke-10001-410", "10001", TrustTier::Member, base_ts + 410_000),
+                &make_poke(
+                    "poke-10001-410",
+                    "10001",
+                    TrustTier::Member,
+                    base_ts + 410_000,
+                ),
                 None,
                 true,
                 CancellationToken::new(),

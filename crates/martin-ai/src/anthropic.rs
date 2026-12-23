@@ -132,14 +132,16 @@ pub fn build_anthropic_payload(
                             cache_control,
                         } => {
                             let obj_opt = match source {
-                                MediaSource::Base64 { media_type, data } => Some(serde_json::json!({
-                                    "type": "image",
-                                    "source": {
-                                        "type": "base64",
-                                        "media_type": media_type,
-                                        "data": data,
-                                    }
-                                })),
+                                MediaSource::Base64 { media_type, data } => {
+                                    Some(serde_json::json!({
+                                        "type": "image",
+                                        "source": {
+                                            "type": "base64",
+                                            "media_type": media_type,
+                                            "data": data,
+                                        }
+                                    }))
+                                }
                                 MediaSource::Url { url } if url.starts_with("https://") => {
                                     Some(serde_json::json!({
                                         "type": "image",
@@ -230,7 +232,10 @@ pub fn build_anthropic_payload(
         }
     }
 
-    if wire_msgs.first().is_some_and(|(role, _)| role == "assistant") {
+    if wire_msgs
+        .first()
+        .is_some_and(|(role, _)| role == "assistant")
+    {
         wire_msgs.insert(
             0,
             (
@@ -703,8 +708,7 @@ impl ChatModel for AnthropicChatModel {
             }
             let truncated_by_length = stop_reason.as_deref() == Some("max_tokens");
             for (idx, id, name, args_raw) in completed_tool_blocks {
-                let arguments =
-                    crate::stream::parse_tool_arguments(&args_raw, truncated_by_length);
+                let arguments = crate::stream::parse_tool_arguments(&args_raw, truncated_by_length);
                 let _ = tx
                     .send(Ok(StreamEvent::ToolCallEnd {
                         index: idx,

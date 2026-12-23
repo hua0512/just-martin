@@ -1188,10 +1188,9 @@ impl AdapterSeam for TelegramAdapter {
         message_id: &str,
         new_text: &str,
     ) -> Result<(), SeamError> {
-        let msg_id = message_id
-            .trim()
-            .parse::<i64>()
-            .map_err(|_| SeamError::Adapter(format!("invalid Telegram message_id `{message_id}`")))?;
+        let msg_id = message_id.trim().parse::<i64>().map_err(|_| {
+            SeamError::Adapter(format!("invalid Telegram message_id `{message_id}`"))
+        })?;
         let clipped: String = new_text.chars().take(4_096).collect();
         if clipped.trim().is_empty() {
             return Ok(());
@@ -1212,7 +1211,10 @@ impl AdapterSeam for TelegramAdapter {
         }
         let status = resp.status();
         let body = resp.text().await.unwrap_or_default();
-        if body.to_ascii_lowercase().contains("message is not modified") {
+        if body
+            .to_ascii_lowercase()
+            .contains("message is not modified")
+        {
             return Ok(());
         }
         Err(SeamError::Adapter(format!(
@@ -1232,12 +1234,13 @@ impl AdapterSeam for TelegramAdapter {
             .json(&serde_json::json!({ "chat_id": parse_tg_id(channel_id) }))
             .send()
             .await
-            .map_err(|e| SeamError::Adapter(format!("Telegram getChatAdministrators failed: {e}")))?;
+            .map_err(|e| {
+                SeamError::Adapter(format!("Telegram getChatAdministrators failed: {e}"))
+            })?;
         let status = resp.status();
-        let body: serde_json::Value = resp
-            .json()
-            .await
-            .map_err(|e| SeamError::Adapter(format!("Telegram getChatAdministrators parse failed: {e}")))?;
+        let body: serde_json::Value = resp.json().await.map_err(|e| {
+            SeamError::Adapter(format!("Telegram getChatAdministrators parse failed: {e}"))
+        })?;
         if !status.is_success() || body["ok"].as_bool() != Some(true) {
             return Err(SeamError::Adapter(format!(
                 "Telegram getChatAdministrators error (HTTP {}): {}",

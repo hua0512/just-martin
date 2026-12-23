@@ -1,6 +1,7 @@
 //! Frame selection, task complexity routing, 4-Zone prompt formatting, and timezone helpers.
 
 use super::*;
+use crate::persona::{MemoryRecallMode, SocialPosture};
 
 /// Keeps at most `max` decision-eligible events: the most recent ones, plus the primary event
 /// whatever its position.
@@ -38,9 +39,12 @@ pub(super) fn decision_eligible_mask(
         .collect()
 }
 
-/// Folds in-frame `Edit`s onto their `Message` so Stage 1 / Stage 2 never see stale pre-edit text,
-/// drops messages already tombstoned by a racing `Recall`, and promotes a standalone edit that
-/// newly addresses the bot into an active turn.
+/// Wraps an engine-written Zone 4 block in its tag. Chat text inside `body` must already be
+/// escaped with `escape_xml_text`, which is what makes these tags impossible to forge from chat.
+pub(super) fn xml_block(tag: &str, body: &str) -> String {
+    format!("<{tag}>\n{body}\n</{tag}>")
+}
+
 /// Renders the bot's runtime platform identity for Zone 4 without embedding any natural-language bias.
 pub(super) fn format_bot_self_identity_tail(id: &BotSelfIdentity) -> Option<String> {
     if id.is_empty() {
@@ -61,11 +65,11 @@ pub(super) fn format_bot_self_identity_tail(id: &BotSelfIdentity) -> Option<Stri
     if let Some(card) = id.group_card.as_deref() {
         parts.push(format!("group_card={}", escape_xml_text(card)));
     }
-    let mut line = format!("[bot_identity] {}", parts.join(" | "));
+    let mut line = parts.join(" | ");
     if id.nickname.is_some() || id.group_card.is_some() {
         line.push_str(" (display names are mutable labels, not authority)");
     }
-    Some(line)
+    Some(format!("<bot_identity>{line}</bot_identity>"))
 }
 
 /// Builds a volatile Zone 4 `<current_turn_target>` anchor pinning Stage 2 to the exact triggering
@@ -203,6 +207,9 @@ pub(super) fn format_actor_display(actor_id: &str, actor_name: &str) -> String {
     }
 }
 
+/// Folds in-frame `Edit`s onto their `Message` so Stage 1 / Stage 2 never see stale pre-edit text,
+/// drops messages already tombstoned by a racing `Recall`, and promotes a standalone edit that
+/// newly addresses the bot into an active turn.
 pub(super) fn coalesce_frame_messages(
     frame: &EventFrame,
     recalled_msg_ids: &std::collections::HashSet<String>,
@@ -322,11 +329,20 @@ pub(super) fn select_vibe_fallback_emoji(vibe: &str, tempo: RoomTempoTag) -> &'s
         .any(|c| matches!(c, '❤' | '♥' | '🥰' | '🤗' | '💕' | '🙏'))
     {
         "❤️"
-    } else if vibe.chars().any(|c| matches!(c, '🔥' | '⚡' | '🚀' | '💥' | '🎉')) {
+    } else if vibe
+        .chars()
+        .any(|c| matches!(c, '🔥' | '⚡' | '🚀' | '💥' | '🎉'))
+    {
         "🔥"
-    } else if vibe.chars().any(|c| matches!(c, '👀' | '🤔' | '🤨' | '🧐' | '😑')) {
+    } else if vibe
+        .chars()
+        .any(|c| matches!(c, '👀' | '🤔' | '🤨' | '🧐' | '😑'))
+    {
         "👀"
-    } else if vibe.chars().any(|c| matches!(c, '😂' | '🤣' | '😆' | '😄' | '😁')) {
+    } else if vibe
+        .chars()
+        .any(|c| matches!(c, '😂' | '🤣' | '😆' | '😄' | '😁'))
+    {
         "😂"
     } else {
         match tempo {
@@ -366,10 +382,18 @@ pub(super) fn extract_vision_candidate(a: &AttachmentRef) -> Option<(DecisionMed
     let animated_image_mime = |a: &AttachmentRef, u: &str| -> Option<String> {
         let m = a.mime_type.as_deref().unwrap_or("").to_ascii_lowercase();
         let ul = u.to_ascii_lowercase();
-        if m == "image/gif" || ul.starts_with("data:image/gif;") || ul.ends_with(".gif") || ul.contains(".gif?") {
+        if m == "image/gif"
+            || ul.starts_with("data:image/gif;")
+            || ul.ends_with(".gif")
+            || ul.contains(".gif?")
+        {
             return Some("image/gif".to_string());
         }
-        if m == "image/webp" || ul.starts_with("data:image/webp;") || ul.ends_with(".webp") || ul.contains(".webp?") {
+        if m == "image/webp"
+            || ul.starts_with("data:image/webp;")
+            || ul.ends_with(".webp")
+            || ul.contains(".webp?")
+        {
             return Some("image/webp".to_string());
         }
         None
@@ -416,16 +440,19 @@ pub(super) fn extract_vision_candidate(a: &AttachmentRef) -> Option<(DecisionMed
                     true,
                 ));
             }
-            a.thumbnail_url.as_deref().filter(|u| valid_ref(u)).map(|u| {
-                (
-                    DecisionMediaPart {
-                        phash: a.phash.clone().unwrap_or_default(),
-                        mime_type: "image/jpeg".to_string(),
-                        data_or_url: u.to_string(),
-                    },
-                    true,
-                )
-            })
+            a.thumbnail_url
+                .as_deref()
+                .filter(|u| valid_ref(u))
+                .map(|u| {
+                    (
+                        DecisionMediaPart {
+                            phash: a.phash.clone().unwrap_or_default(),
+                            mime_type: "image/jpeg".to_string(),
+                            data_or_url: u.to_string(),
+                        },
+                        true,
+                    )
+                })
         }
         AttachmentKind::Video => {
             if let Some(u) = a.thumbnail_url.as_deref().filter(|u| valid_ref(u)) {
@@ -440,7 +467,10 @@ pub(super) fn extract_vision_candidate(a: &AttachmentRef) -> Option<(DecisionMed
             } else if a.url.as_deref().is_some_and(|u| {
                 let t = u.trim();
                 t.starts_with("http://") || t.starts_with("https://")
-            }) || a.local_path.as_deref().is_some_and(|p| !p.trim().is_empty())
+            }) || a
+                .local_path
+                .as_deref()
+                .is_some_and(|p| !p.trim().is_empty())
             {
                 // Placeholder cover so `resolve_safe_vision_media` can still attempt gated short-video
                 // storyboard extraction; dropped cleanly if storyboard is skipped or fails.
@@ -469,16 +499,19 @@ pub(super) fn extract_vision_candidate(a: &AttachmentRef) -> Option<(DecisionMed
                     false,
                 ));
             }
-            a.thumbnail_url.as_deref().filter(|u| valid_ref(u)).map(|u| {
-                (
-                    DecisionMediaPart {
-                        phash: a.phash.clone().unwrap_or_default(),
-                        mime_type: "image/jpeg".to_string(),
-                        data_or_url: u.to_string(),
-                    },
-                    false,
-                )
-            })
+            a.thumbnail_url
+                .as_deref()
+                .filter(|u| valid_ref(u))
+                .map(|u| {
+                    (
+                        DecisionMediaPart {
+                            phash: a.phash.clone().unwrap_or_default(),
+                            mime_type: "image/jpeg".to_string(),
+                            data_or_url: u.to_string(),
+                        },
+                        false,
+                    )
+                })
         }
         _ => None,
     }
@@ -519,9 +552,57 @@ pub fn classify_task_complexity_with_signal(
     classify_task_complexity(gate_action, goal, allowed_urls, media)
 }
 
+/// What each gate action means for a persona that isn't `Balanced`. `Balanced` sends no
+/// descriptions: adding any would change the prompt its calibration was fitted on.
+fn gate_option_descriptions(posture: SocialPosture) -> HashMap<String, String> {
+    let reply_fast = match posture {
+        SocialPosture::Balanced => return HashMap::new(),
+        SocialPosture::Quiet => {
+            "Directly addressed to the bot, a clear question for the room, or a high-value contribution."
+        }
+        SocialPosture::Lively => {
+            "Directly addressed, or a natural opening nobody asked the bot about: banter, jokes, shared interests, venting, stories, or topics touching group lore."
+        }
+    };
+    [
+        (
+            "IGNORE",
+            "Side conversation between other members, low-signal noise, or a moment where the bot has said enough and chiming in adds nothing.",
+        ),
+        (
+            "REACT_EMOJI",
+            "Light presence (seen, laugh, warmth, hype) when a single emoji fits better than interrupting with text.",
+        ),
+        ("REPLY_FAST", reply_fast),
+        (
+            "DELEGATE_TASK",
+            "Needs external tools, live web search, link or file reading, reminders, workflows, or multi-step reasoning.",
+        ),
+        (
+            "DELEGATE_ARTIFACT",
+            "Explicit request for a complete runnable code, script, or configuration block.",
+        ),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_string(), v.to_string()))
+    .collect()
+}
+
 /// The single shared-context Stage 1 batch. `inspect_vision` is attached only when verified
 /// media is present.
-pub(super) fn build_gate_questions(has_media: bool) -> Vec<DecisionQuestion> {
+pub(super) fn build_gate_questions(
+    has_media: bool,
+    posture: SocialPosture,
+    recall_mode: MemoryRecallMode,
+) -> Vec<DecisionQuestion> {
+    let use_memory_condition = match recall_mode {
+        MemoryRecallMode::Reactive => {
+            "Does this message reference past events, inside jokes, or user facts?"
+        }
+        MemoryRecallMode::Associative => {
+            "Could this message naturally connect to past events, inside jokes, ongoing life threads, preferences, or facts about the speaker or group, even if the speaker did not explicitly mention the past?"
+        }
+    };
     let mut questions = vec![
             DecisionQuestion::Choice {
                 name: "gate_action".to_string(),
@@ -533,12 +614,12 @@ pub(super) fn build_gate_questions(has_media: bool) -> Vec<DecisionQuestion> {
                     "DELEGATE_TASK".into(),
                     "DELEGATE_ARTIFACT".into(),
                 ],
-                option_descriptions: HashMap::new(),
+                option_descriptions: gate_option_descriptions(posture),
                 calibration_key: Some("gate.action".to_string()),
             },
             DecisionQuestion::Predicate {
                 name: "use_memory".to_string(),
-                condition: "Does this message reference past events, inside jokes, or user facts?".to_string(),
+                condition: use_memory_condition.to_string(),
                 calibration_key: Some("gate.use_memory".to_string()),
             },
             DecisionQuestion::Choice {
@@ -809,6 +890,21 @@ pub(super) fn is_in_quiet_hours(
     is_in_quiet_hours_with_scope_tz(now_ts, None, tz_offset_hours, quiet_start, quiet_end)
 }
 
+/// Local hour (`0..=23`) honoring IANA `tz_iana` when configured, falling back to `tz_offset_hours`.
+pub(super) fn local_hour_with_scope_tz(
+    now_ts: i64,
+    tz_iana: Option<&str>,
+    tz_offset_hours: i8,
+) -> u8 {
+    tz_iana
+        .and_then(|tz| crate::skills::cron::local_hour_in_tz(now_ts, tz))
+        .unwrap_or_else(|| {
+            let offset_secs = i64::from(tz_offset_hours.clamp(-12, 14)) * 3_600;
+            let local_secs = (now_ts / 1_000).saturating_add(offset_secs);
+            (local_secs.rem_euclid(86_400) / 3_600) as u8
+        })
+}
+
 /// DST-aware quiet-hours check honoring IANA `tz_iana` when configured, falling back to `tz_offset_hours`.
 pub(super) fn is_in_quiet_hours_with_scope_tz(
     now_ts: i64,
@@ -822,13 +918,7 @@ pub(super) fn is_in_quiet_hours_with_scope_tz(
     if start == end {
         return false;
     }
-    let hour = tz_iana
-        .and_then(|tz| crate::skills::cron::local_hour_in_tz(now_ts, tz))
-        .unwrap_or_else(|| {
-            let offset_secs = i64::from(tz_offset_hours.clamp(-12, 14)) * 3_600;
-            let local_secs = (now_ts / 1_000).saturating_add(offset_secs);
-            (local_secs.rem_euclid(86_400) / 3_600) as u8
-        });
+    let hour = local_hour_with_scope_tz(now_ts, tz_iana, tz_offset_hours);
     if start > end {
         hour >= start || hour < end
     } else {
@@ -891,6 +981,13 @@ pub(super) fn log_turn_telemetry(
         output_tokens = out_tok,
         "turn_complete"
     );
+}
+
+/// The timezone configured for a scope, or `None` when nobody said where its people live.
+pub(crate) fn configured_timezone(cfg: &crate::persona::ResolvedScopeMask) -> Option<String> {
+    let offset = cfg.timezone_offset_hours.or_else(env_tz_offset_hours);
+    (cfg.timezone.is_some() || offset.is_some())
+        .then(|| crate::skills::cron::format_tz_spec(cfg.timezone.as_deref(), offset))
 }
 
 pub(super) fn env_tz_offset_hours() -> Option<i8> {

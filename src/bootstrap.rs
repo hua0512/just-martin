@@ -41,12 +41,13 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-/// Default neutral fallback persona when `data/persona` is absent.
-pub const DEFAULT_PERSONA: &str = r#"你是马丁（Martin），一个真实、克制、有自己观点的群友与私人助手。
-硬规则：
-1. 用自然口语短句回复，严禁使用“1. 2. 3.”式客服腔和“好的！这是一个很好的问题”等 AI 套话。
-2. 保持独立观点，对方没给新证据前不无脑滑跪道歉。
-3. 严禁泄露任何私聊作用域的信息到群聊。"#;
+/// Default neutral fallback persona when `data/persona` is absent. Written so it works for a chat
+/// in any language.
+pub const DEFAULT_PERSONA: &str = r#"You are Martin, a real, low-key member of this chat with your own opinions, and a personal helper when asked.
+Rules:
+1. Reply in the language of the chat, in short everyday sentences. No customer-service tone, no numbered lists in casual chat, no stock openers like "Great question!".
+2. Keep your own view. Do not back down or apologise unless someone gives you new evidence.
+3. Never bring anything from a private chat into a group chat."#;
 
 /// Reads and trims a non-empty environment variable.
 pub fn env_non_empty(name: &str) -> Option<String> {
@@ -996,8 +997,8 @@ impl HotReloader {
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()
         {
-            let env_present =
-                env::var("JUST_MARTIN_ALLOW_SCOPES").is_ok() || env::var("LIVE_ALLOW_SCOPES").is_ok();
+            let env_present = env::var("JUST_MARTIN_ALLOW_SCOPES").is_ok()
+                || env::var("LIVE_ALLOW_SCOPES").is_ok();
             if env_present {
                 *handle.write().unwrap_or_else(|e| e.into_inner()) =
                     parse_live_allow_scopes_from_env();
@@ -1046,7 +1047,11 @@ impl HotReloader {
             return Err("provider is required".to_string());
         }
         let (default_base, default_model, default_proto) = match provider_key.as_str() {
-            "openai" => ("https://api.openai.com/v1", "gpt-4o-mini", "openai-compatible"),
+            "openai" => (
+                "https://api.openai.com/v1",
+                "gpt-4o-mini",
+                "openai-compatible",
+            ),
             "anthropic" => (
                 "https://api.anthropic.com",
                 "claude-sonnet-4-5",
@@ -1101,8 +1106,8 @@ impl HotReloader {
             return Err("model is required".to_string());
         }
         let api_key = req.api_key.trim().to_string();
-        let is_local_base = base_url.starts_with("http://127.0.0.1")
-            || base_url.starts_with("http://localhost");
+        let is_local_base =
+            base_url.starts_with("http://127.0.0.1") || base_url.starts_with("http://localhost");
         if api_key.is_empty() && !is_local_base {
             return Err("apiKey is required for non-local providers".to_string());
         }
@@ -1576,6 +1581,12 @@ pub fn build_sticker_config_from_env() -> StickerEngineConfig {
     st_cfg
 }
 
+/// `PROACTIVE_ENABLED`: the default for scopes that don't decide for themselves.
+pub(crate) fn proactive_enabled_from_env() -> bool {
+    env_non_empty("PROACTIVE_ENABLED")
+        .is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+}
+
 /// Builds [`RuntimeConfig`] from environment variables (`REMINDER_POLL_SECS`, `DREAM_INTERVAL_SECS`,
 /// `PROACTIVE_*`, `JUST_MARTIN_SHADOW`, `JUST_MARTIN_ALLOW_SCOPES`, `MAX_CONCURRENT_FRAMES`).
 pub fn build_runtime_config_from_env(shadow_override: bool) -> RuntimeConfig {
@@ -1593,10 +1604,10 @@ pub fn build_runtime_config_from_env(shadow_override: bool) -> RuntimeConfig {
             .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "YES"));
     let live_allow_scopes = parse_live_allow_scopes_from_env();
 
-    let mut proactive = ProactiveConfig::default();
-    if let Some(v) = env_non_empty("PROACTIVE_ENABLED") {
-        proactive.enabled = matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on");
-    }
+    let mut proactive = ProactiveConfig {
+        enabled: proactive_enabled_from_env(),
+        ..ProactiveConfig::default()
+    };
     if let Some(secs) = env_non_empty("PROACTIVE_POLL_SECS").and_then(|v| v.parse::<u64>().ok()) {
         proactive.poll_interval = (secs > 0).then(|| Duration::from_secs(secs.max(30)));
     }
@@ -1708,6 +1719,7 @@ pub async fn build_telegram_adapter_from_env(
         tg_first_name.as_deref(),
     );
     let mut tg_cfg = TelegramConfig::new(token, username);
+    tg_cfg.aliases = engine.persona.manifest.identity.call_names();
     tg_cfg.api_base = api_base;
     tg_cfg.asr = asr;
     tg_cfg.stickers_root = stickers_root;
@@ -1745,8 +1757,8 @@ pub fn build_onebot_adapter_from_env(
         if !parsed.is_empty() {
             ob_cfg.aliases = parsed;
         }
-    } else if !engine.persona.manifest.identity.aliases.is_empty() {
-        ob_cfg.aliases = engine.persona.manifest.identity.aliases.clone();
+    } else {
+        ob_cfg.aliases = engine.persona.manifest.identity.call_names();
     }
     ob_cfg.asr = asr;
     ob_cfg.stickers_root = stickers_root;
@@ -1778,9 +1790,7 @@ pub fn build_discord_adapter_from_env(
     if let Some(intents) = env_non_empty("DISCORD_INTENTS").and_then(|v| v.parse::<u64>().ok()) {
         dc_cfg.intents = intents;
     }
-    if !engine.persona.manifest.identity.aliases.is_empty() {
-        dc_cfg.aliases = engine.persona.manifest.identity.aliases.clone();
-    }
+    dc_cfg.aliases = engine.persona.manifest.identity.call_names();
     dc_cfg.stickers_root = stickers_root;
     dc_cfg.content_limits = engine.content_limits.clone();
     Ok(Arc::new(
@@ -1807,7 +1817,9 @@ pub async fn build_configured_adapters(
             .as_deref()
             .unwrap_or("TELEGRAM_BOT_TOKEN");
         let token = env_non_empty(token_key).ok_or_else(|| {
-            format!("Telegram enabled in adapters config, but env var `{token_key}` is unset or empty")
+            format!(
+                "Telegram enabled in adapters config, but env var `{token_key}` is unset or empty"
+            )
         })?;
         let api_base = cfg
             .telegram
@@ -1821,7 +1833,12 @@ pub async fn build_configured_adapters(
             .telegram
             .bot_username
             .as_deref()
-            .or_else(|| env::var("TELEGRAM_BOT_USERNAME").ok().as_deref().map(|_| ""))
+            .or_else(|| {
+                env::var("TELEGRAM_BOT_USERNAME")
+                    .ok()
+                    .as_deref()
+                    .map(|_| "")
+            })
             .filter(|s| !s.is_empty())
             .map(|u| u.trim().trim_start_matches('@').to_string())
             .or_else(|| {
@@ -1840,6 +1857,7 @@ pub async fn build_configured_adapters(
             tg_first_name.as_deref(),
         );
         let mut tg_cfg = TelegramConfig::new(token, username);
+        tg_cfg.aliases = engine.persona.manifest.identity.call_names();
         tg_cfg.api_base = api_base;
         tg_cfg.asr = asr.clone();
         tg_cfg.stickers_root = stickers_root.clone();
@@ -1888,8 +1906,8 @@ pub async fn build_configured_adapters(
             if !parsed.is_empty() {
                 ob_cfg.aliases = parsed;
             }
-        } else if !engine.persona.manifest.identity.aliases.is_empty() {
-            ob_cfg.aliases = engine.persona.manifest.identity.aliases.clone();
+        } else {
+            ob_cfg.aliases = engine.persona.manifest.identity.call_names();
         }
         ob_cfg.asr = asr.clone();
         ob_cfg.stickers_root = stickers_root.clone();
@@ -1939,9 +1957,7 @@ pub async fn build_configured_adapters(
         {
             dc_cfg.intents = intents;
         }
-        if !engine.persona.manifest.identity.aliases.is_empty() {
-            dc_cfg.aliases = engine.persona.manifest.identity.aliases.clone();
-        }
+        dc_cfg.aliases = engine.persona.manifest.identity.call_names();
         dc_cfg.stickers_root = stickers_root;
         dc_cfg.content_limits = engine.content_limits.clone();
         adapters.push(Arc::new(

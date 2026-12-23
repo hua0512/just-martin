@@ -117,7 +117,7 @@ pub async fn run_local_sim(
             .claim_due_reminders_for_platform(now_ms(), Some("local-sim"))
         {
             for rem in due_reminders {
-                let raw_text = format!("提醒一下：{}", rem.goal);
+                let raw_text = engine.persona_snapshot().format_reminder(&rem.goal);
                 let audit = engine.persona.sanitize_and_audit_outbound(
                     &raw_text,
                     &rem.scope,
@@ -127,7 +127,7 @@ pub async fn run_local_sim(
                 );
                 let ts = now_ms();
                 if let Some(safe_text) = audit.text {
-                    println!("  [REMINDER -> {}] Martin: {safe_text}", rem.scope);
+                    println!("  [REMINDER -> {}] {safe_text}", rem.scope);
                     let next_run = if rem.schedule_kind == "cron"
                         && rem.fire_count.saturating_add(1) < rem.max_fires
                     {
@@ -281,7 +281,9 @@ pub async fn run_local_sim(
             continue;
         }
         if line == "/dream" {
-            let runner = DreamingRunner::new(Arc::clone(&engine.memory), Arc::clone(&engine.llm));
+            let runner = DreamingRunner::new(Arc::clone(&engine.memory), Arc::clone(&engine.llm))
+                .with_persona(Some(engine.persona_snapshot()))
+                .with_proactive_default(crate::bootstrap::proactive_enabled_from_env());
             let out = runner.run_once(None, CancellationToken::new()).await?;
             println!(
                 "-> Dreaming {} complete: scopes_updated={}, cas_conflicts={}, archived={}",

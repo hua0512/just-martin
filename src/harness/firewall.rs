@@ -452,7 +452,9 @@ pub fn format_time_gap_divider(
             format!("{d}d{h}h")
         }
     };
-    Some(format!("<time_gap>{label} since previous message</time_gap>"))
+    Some(format!(
+        "<time_gap>{label} since previous message</time_gap>"
+    ))
 }
 
 /// Renders a single message's structured XML tag for Zone 3 / replay prompts, isolating:

@@ -280,10 +280,7 @@ impl ScopedMemoryStore {
                         .and_then(|s| ActiveScope::try_from(s.to_string()).ok())
                         .is_some_and(|sc| self.firewall.is_verified_owner_private_scope(&sc));
                     if !valid {
-                        return Err(MemoryError::InvalidEvidenceRef(
-                            seq,
-                            target_scope.to_key(),
-                        ));
+                        return Err(MemoryError::InvalidEvidenceRef(seq, target_scope.to_key()));
                     }
                 }
             }
@@ -412,11 +409,8 @@ impl ScopedMemoryStore {
         )?;
         let owner_canonical_summary = if is_owner_dm {
             let mut parts = Vec::new();
-            let canon_idx = self.read_wiki_text(
-                &MemoryScope::OwnerCanonical,
-                WikiFilename::Index,
-                as_of_seq,
-            )?;
+            let canon_idx =
+                self.read_wiki_text(&MemoryScope::OwnerCanonical, WikiFilename::Index, as_of_seq)?;
             if !canon_idx.trim().is_empty() {
                 parts.push(canon_idx.trim().to_string());
             }
@@ -607,7 +601,6 @@ impl ScopedMemoryStore {
         })
     }
 
-
     /// Lists up to `limit` unembedded `wiki_chunks` for the given `model_fingerprint` under a short read lock.
     pub fn list_unembedded_wiki_chunks(
         &self,
@@ -715,7 +708,6 @@ impl ScopedMemoryStore {
         )?;
         Ok(count.max(0) as usize)
     }
-
 
     pub(super) fn invalidate_mtime_cache(&self, path: &Path) {
         self.mtime_cache
@@ -1214,7 +1206,6 @@ pub fn format_wiki_embed_text(heading: &str, raw_excerpt: &str) -> String {
     }
 }
 
-
 /// Fixed-point case-insensitive stripper removing ALL `<!-- pin -->` and `<!-- /pin -->` markers
 /// so nested payloads like `<!<!-- pin --><!-- /pin -->-- pin -->` can NEVER reassemble a pin tag.
 fn strip_pin_markers_fixed_point(s: &str) -> String {
@@ -1331,4 +1322,3 @@ pub fn extract_ev_refs(md: &str) -> Vec<i64> {
     }
     out
 }
-

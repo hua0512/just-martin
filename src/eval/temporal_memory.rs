@@ -203,13 +203,29 @@ fn case_bi_temporal_update_and_premise_check() -> Result<String, String> {
 
     let s1 = store
         .append_inbound_event(
-            &mk_msg(&group, "m1", "u_wang", "老王", TrustTier::Member, "我住在深圳", t_2025),
+            &mk_msg(
+                &group,
+                "m1",
+                "u_wang",
+                "老王",
+                TrustTier::Member,
+                "我住在深圳",
+                t_2025,
+            ),
             0.9,
         )
         .map_err(|e| e.to_string())?;
     let s2 = store
         .append_inbound_event(
-            &mk_msg(&group, "m2", "u_wang", "老王", TrustTier::Member, "我刚搬去西班牙定居了", t_2026),
+            &mk_msg(
+                &group,
+                "m2",
+                "u_wang",
+                "老王",
+                TrustTier::Member,
+                "我刚搬去西班牙定居了",
+                t_2026,
+            ),
             0.9,
         )
         .map_err(|e| e.to_string())?;
@@ -305,7 +321,8 @@ fn case_bi_temporal_update_and_premise_check() -> Result<String, String> {
         .map_err(|e| e.to_string())?;
     let rendered = render_zone4_recalled_facts(&premise).unwrap_or_default();
     if !rendered.contains("[CURRENT_SELF_VERIFIED] @u_wang lives_in: Spain")
-        || !rendered.contains("[OUTDATED_SUPERSEDED_BY: Spain (2026-08)] @u_wang lives_in: Shenzhen")
+        || !rendered
+            .contains("[OUTDATED_SUPERSEDED_BY: Spain (2026-08)] @u_wang lives_in: Shenzhen")
     {
         return Err(format!("premise-check badges mismatch:\n{rendered}"));
     }
@@ -329,10 +346,16 @@ fn case_bi_temporal_update_and_premise_check() -> Result<String, String> {
         || replay.facts[0].fact.object_value != "Shenzhen"
         || replay.facts[0].fact.status != "ACTIVE"
     {
-        return Err(format!("as_of_seq replay time-travel leak: {:?}", replay.facts));
+        return Err(format!(
+            "as_of_seq replay time-travel leak: {:?}",
+            replay.facts
+        ));
     }
 
-    Ok("Shenzhen->Spain superseded cleanly; premise-check badges & as_of_seq replay verified".into())
+    Ok(
+        "Shenzhen->Spain superseded cleanly; premise-check badges & as_of_seq replay verified"
+            .into(),
+    )
 }
 
 fn case_sybil_proof_quorum_and_forward_exclusion() -> Result<String, String> {
@@ -344,19 +367,43 @@ fn case_sybil_proof_quorum_and_forward_exclusion() -> Result<String, String> {
 
     let s1 = store
         .append_inbound_event(
-            &mk_msg(&group, "g1", "u_gossip", "八卦王", TrustTier::Member, "老王欠了十万块", t0),
+            &mk_msg(
+                &group,
+                "g1",
+                "u_gossip",
+                "八卦王",
+                TrustTier::Member,
+                "老王欠了十万块",
+                t0,
+            ),
             0.5,
         )
         .map_err(|e| e.to_string())?;
     let s2 = store
         .append_inbound_event(
-            &mk_msg(&group, "g2", "u_gossip", "八卦王", TrustTier::Member, "真的，老王欠了十万块", t0 + 1000),
+            &mk_msg(
+                &group,
+                "g2",
+                "u_gossip",
+                "八卦王",
+                TrustTier::Member,
+                "真的，老王欠了十万块",
+                t0 + 1000,
+            ),
             0.5,
         )
         .map_err(|e| e.to_string())?;
     let s3 = store
         .append_inbound_event(
-            &mk_msg(&group, "g3", "u_gossip", "八卦王", TrustTier::Member, "我再说一遍老王欠了十万块", t0 + 2000),
+            &mk_msg(
+                &group,
+                "g3",
+                "u_gossip",
+                "八卦王",
+                TrustTier::Member,
+                "我再说一遍老王欠了十万块",
+                t0 + 2000,
+            ),
             0.5,
         )
         .map_err(|e| e.to_string())?;
@@ -382,7 +429,15 @@ fn case_sybil_proof_quorum_and_forward_exclusion() -> Result<String, String> {
 
     let s_corrob = store
         .append_inbound_event(
-            &mk_msg(&group, "g4", "u_witness", "目击者", TrustTier::Member, "确实，老王欠了十万块", t0 + 3000),
+            &mk_msg(
+                &group,
+                "g4",
+                "u_witness",
+                "目击者",
+                TrustTier::Member,
+                "确实，老王欠了十万块",
+                t0 + 3000,
+            ),
             0.5,
         )
         .map_err(|e| e.to_string())?;
@@ -404,7 +459,13 @@ fn case_sybil_proof_quorum_and_forward_exclusion() -> Result<String, String> {
         confidence: 0.7,
     };
     store
-        .apply_fact_ops_batch(&group, &[op_repeat(s1), op_repeat(s2), op_repeat(s3)], &[], &[], t0 + 2100)
+        .apply_fact_ops_batch(
+            &group,
+            &[op_repeat(s1), op_repeat(s2), op_repeat(s3)],
+            &[],
+            &[],
+            t0 + 2100,
+        )
         .map_err(|e| e.to_string())?;
 
     let facts = store
@@ -449,7 +510,9 @@ fn case_sybil_proof_quorum_and_forward_exclusion() -> Result<String, String> {
         .find(|f| f.subject_entity == "@u_li")
         .ok_or("missing forwarded mars fact")?;
     if mars.status != "CONTESTED" || mars.has_trusted_authority {
-        return Err(format!("forwarded Owner message promoted illegally: {mars:?}"));
+        return Err(format!(
+            "forwarded Owner message promoted illegally: {mars:?}"
+        ));
     }
 
     // Policy & zero-width obfuscated forbiddenTerms must be dropped before insert!
@@ -494,7 +557,9 @@ fn case_sybil_proof_quorum_and_forward_exclusion() -> Result<String, String> {
         )
         .map_err(|e| e.to_string())?;
     if pol_sum.dropped_policy != 2 {
-        return Err(format!("policy filter missed injection/forbidden fact: {pol_sum:?}"));
+        return Err(format!(
+            "policy filter missed injection/forbidden fact: {pol_sum:?}"
+        ));
     }
 
     // 2nd distinct speaker corroboration promotes `debt_rumor` -> ACTIVE!
@@ -506,7 +571,9 @@ fn case_sybil_proof_quorum_and_forward_exclusion() -> Result<String, String> {
         .map_err(|e| e.to_string())?
         .ok_or("rumor disappeared")?;
     if rumor_after.status != "ACTIVE" || rumor_after.distinct_actors != 2 {
-        return Err(format!("2-speaker corroboration failed to promote: {rumor_after:?}"));
+        return Err(format!(
+            "2-speaker corroboration failed to promote: {rumor_after:?}"
+        ));
     }
 
     Ok("Sybil 3x repeat blocked; forwarded Owner blocked; policy/forbidden filtered; 2nd speaker promoted".into())
@@ -522,13 +589,46 @@ fn case_transitive_recall_relink_and_embedding_purge() -> Result<String, String>
     let t3 = parse_iso_to_epoch_ms("2026-08-01", false)?;
 
     let s1 = store
-        .append_inbound_event(&mk_msg(&group, "r1", "u_wang", "Wang", TrustTier::Member, "live in Shenzhen", t1), 0.9)
+        .append_inbound_event(
+            &mk_msg(
+                &group,
+                "r1",
+                "u_wang",
+                "Wang",
+                TrustTier::Member,
+                "live in Shenzhen",
+                t1,
+            ),
+            0.9,
+        )
         .map_err(|e| e.to_string())?;
     let s2 = store
-        .append_inbound_event(&mk_msg(&group, "r2", "u_wang", "Wang", TrustTier::Member, "moved to Tokyo", t2), 0.9)
+        .append_inbound_event(
+            &mk_msg(
+                &group,
+                "r2",
+                "u_wang",
+                "Wang",
+                TrustTier::Member,
+                "moved to Tokyo",
+                t2,
+            ),
+            0.9,
+        )
         .map_err(|e| e.to_string())?;
     let s3 = store
-        .append_inbound_event(&mk_msg(&group, "r3", "u_wang", "Wang", TrustTier::Member, "moved to Spain", t3), 0.9)
+        .append_inbound_event(
+            &mk_msg(
+                &group,
+                "r3",
+                "u_wang",
+                "Wang",
+                TrustTier::Member,
+                "moved to Spain",
+                t3,
+            ),
+            0.9,
+        )
         .map_err(|e| e.to_string())?;
 
     let add_city = |city: &str, ts: i64, seq: i64| -> Result<(), String> {
@@ -564,15 +664,29 @@ fn case_transitive_recall_relink_and_embedding_purge() -> Result<String, String>
     let all = store
         .list_memory_facts(Some(&group.to_key()), None, 20)
         .map_err(|e| e.to_string())?;
-    let f1 = all.iter().find(|f| f.object_value == "Shenzhen").ok_or("missing f1")?.clone();
-    let f2 = all.iter().find(|f| f.object_value == "Tokyo").ok_or("missing f2")?.clone();
-    let f3 = all.iter().find(|f| f.object_value == "Spain").ok_or("missing f3")?.clone();
+    let f1 = all
+        .iter()
+        .find(|f| f.object_value == "Shenzhen")
+        .ok_or("missing f1")?
+        .clone();
+    let f2 = all
+        .iter()
+        .find(|f| f.object_value == "Tokyo")
+        .ok_or("missing f2")?
+        .clone();
+    let f3 = all
+        .iter()
+        .find(|f| f.object_value == "Spain")
+        .ok_or("missing f3")?
+        .clone();
 
     if f1.superseded_by.as_deref() != Some(f2.fact_id.as_str())
         || f2.superseded_by.as_deref() != Some(f3.fact_id.as_str())
         || f3.status != "ACTIVE"
     {
-        return Err(format!("initial f1->f2->f3 chain broken: {f1:?} {f2:?} {f3:?}"));
+        return Err(format!(
+            "initial f1->f2->f3 chain broken: {f1:?} {f2:?} {f3:?}"
+        ));
     }
 
     // Attach Stage B embeddings to f3 (ACTIVE); verify recall purges it atomically.
@@ -585,7 +699,11 @@ fn case_transitive_recall_relink_and_embedding_purge() -> Result<String, String>
             t3,
         )
         .map_err(|e| e.to_string())?;
-    if store.count_fact_embeddings(&group, Some(&f3.fact_id)).map_err(|e| e.to_string())? != 1 {
+    if store
+        .count_fact_embeddings(&group, Some(&f3.fact_id))
+        .map_err(|e| e.to_string())?
+        != 1
+    {
         return Err("failed to seed f3 embedding".into());
     }
 
@@ -597,39 +715,82 @@ fn case_transitive_recall_relink_and_embedding_purge() -> Result<String, String>
     if store.fact_generation() <= gen_before {
         return Err("fact_gen did not increment on recall".into());
     }
-    let f1_mid = store.get_memory_fact(&f1.fact_id).map_err(|e| e.to_string())?.unwrap();
-    let f2_mid = store.get_memory_fact(&f2.fact_id).map_err(|e| e.to_string())?.unwrap();
-    let f3_mid = store.get_memory_fact(&f3.fact_id).map_err(|e| e.to_string())?.unwrap();
+    let f1_mid = store
+        .get_memory_fact(&f1.fact_id)
+        .map_err(|e| e.to_string())?
+        .unwrap();
+    let f2_mid = store
+        .get_memory_fact(&f2.fact_id)
+        .map_err(|e| e.to_string())?
+        .unwrap();
+    let f3_mid = store
+        .get_memory_fact(&f3.fact_id)
+        .map_err(|e| e.to_string())?
+        .unwrap();
     if f2_mid.status != "REVOKED"
         || f1_mid.superseded_by.as_deref() != Some(f3.fact_id.as_str())
         || f1_mid.valid_to_ms != Some(t3)
         || f3_mid.status != "ACTIVE"
     {
-        return Err(format!("mid-chain relink failed: f1={f1_mid:?} f2={f2_mid:?} f3={f3_mid:?}"));
+        return Err(format!(
+            "mid-chain relink failed: f1={f1_mid:?} f2={f2_mid:?} f3={f3_mid:?}"
+        ));
     }
 
     // 2. Recall f3 (head): f3 -> REVOKED + embedding purged, f1 restored to ACTIVE (valid_to = None, superseded_by = None)!
     store
         .tombstone_recall(&group, "r3", "u_wang", TrustTier::Member, t3 + 2000)
         .map_err(|e| e.to_string())?;
-    let f1_end = store.get_memory_fact(&f1.fact_id).map_err(|e| e.to_string())?.unwrap();
-    let f3_end = store.get_memory_fact(&f3.fact_id).map_err(|e| e.to_string())?.unwrap();
-    let emb_left = store.count_fact_embeddings(&group, Some(&f3.fact_id)).map_err(|e| e.to_string())?;
+    let f1_end = store
+        .get_memory_fact(&f1.fact_id)
+        .map_err(|e| e.to_string())?
+        .unwrap();
+    let f3_end = store
+        .get_memory_fact(&f3.fact_id)
+        .map_err(|e| e.to_string())?
+        .unwrap();
+    let emb_left = store
+        .count_fact_embeddings(&group, Some(&f3.fact_id))
+        .map_err(|e| e.to_string())?;
     if f3_end.status != "REVOKED"
         || emb_left != 0
         || f1_end.status != "ACTIVE"
         || f1_end.valid_to_ms.is_some()
         || f1_end.superseded_by.is_some()
     {
-        return Err(format!("head recall restoration failed: f1={f1_end:?} f3={f3_end:?} emb={emb_left}"));
+        return Err(format!(
+            "head recall restoration failed: f1={f1_end:?} f3={f3_end:?} emb={emb_left}"
+        ));
     }
 
     // 3. Corroboration-loss demotion: 2-speaker fact supersedes f1; recalling 1 speaker demotes it to CONTESTED and restores f1!
     let sc1 = store
-        .append_inbound_event(&mk_msg(&group, "c1", "u_a", "A", TrustTier::Member, "Wang moved to Berlin", t3 + 3000), 0.5)
+        .append_inbound_event(
+            &mk_msg(
+                &group,
+                "c1",
+                "u_a",
+                "A",
+                TrustTier::Member,
+                "Wang moved to Berlin",
+                t3 + 3000,
+            ),
+            0.5,
+        )
         .map_err(|e| e.to_string())?;
     let sc2 = store
-        .append_inbound_event(&mk_msg(&group, "c2", "u_b", "B", TrustTier::Member, "Yes Wang is in Berlin", t3 + 4000), 0.5)
+        .append_inbound_event(
+            &mk_msg(
+                &group,
+                "c2",
+                "u_b",
+                "B",
+                TrustTier::Member,
+                "Yes Wang is in Berlin",
+                t3 + 4000,
+            ),
+            0.5,
+        )
         .map_err(|e| e.to_string())?;
     store
         .apply_fact_ops_batch(
@@ -663,10 +824,18 @@ fn case_transitive_recall_relink_and_embedding_purge() -> Result<String, String>
     store
         .tombstone_recall(&group, "c2", "u_b", TrustTier::Member, t3 + 5000)
         .map_err(|e| e.to_string())?;
-    let berlin_after = store.get_memory_fact(&berlin.fact_id).map_err(|e| e.to_string())?.unwrap();
-    let f1_restored = store.get_memory_fact(&f1.fact_id).map_err(|e| e.to_string())?.unwrap();
+    let berlin_after = store
+        .get_memory_fact(&berlin.fact_id)
+        .map_err(|e| e.to_string())?
+        .unwrap();
+    let f1_restored = store
+        .get_memory_fact(&f1.fact_id)
+        .map_err(|e| e.to_string())?
+        .unwrap();
     if berlin_after.status != "CONTESTED" || f1_restored.status != "ACTIVE" {
-        return Err(format!("corroboration-loss rollback failed: berlin={berlin_after:?} f1={f1_restored:?}"));
+        return Err(format!(
+            "corroboration-loss rollback failed: berlin={berlin_after:?} f1={f1_restored:?}"
+        ));
     }
 
     Ok("f1->f2->f3 mid relink, head restore, embedding purge, fact_gen bump, & quorum-loss rollback verified".into())
@@ -683,13 +852,29 @@ async fn case_dreaming_two_pass_and_inflight_recall_guard() -> Result<String, St
 
     let seq_live = store
         .append_inbound_event(
-            &mk_msg(&group, "dlive", "u_wang", "老王", TrustTier::Member, "记住我对花生过敏", t0),
+            &mk_msg(
+                &group,
+                "dlive",
+                "u_wang",
+                "老王",
+                TrustTier::Member,
+                "记住我对花生过敏",
+                t0,
+            ),
             1.0,
         )
         .map_err(|e| e.to_string())?;
     let seq_recalled = store
         .append_inbound_event(
-            &mk_msg(&group, "drec", "u_wang", "老王", TrustTier::Member, "顺便我的秘密代号是猎鹰", t0 + 1000),
+            &mk_msg(
+                &group,
+                "drec",
+                "u_wang",
+                "老王",
+                TrustTier::Member,
+                "顺便我的秘密代号是猎鹰",
+                t0 + 1000,
+            ),
             1.0,
         )
         .map_err(|e| e.to_string())?;
@@ -797,7 +982,9 @@ async fn case_dreaming_two_pass_and_inflight_recall_guard() -> Result<String, St
         .list_memory_facts(Some(&group.to_key()), None, 20)
         .map_err(|e| e.to_string())?;
     if stored.len() != 1 || stored[0].object_value != "peanuts" {
-        return Err(format!("in-flight recalled fact leaked into memory_facts: {stored:?}"));
+        return Err(format!(
+            "in-flight recalled fact leaked into memory_facts: {stored:?}"
+        ));
     }
 
     Ok("2-pass Dreaming committed live fact & dropped in-flight recalled fact atomically".into())
@@ -812,19 +999,43 @@ fn case_entity_canonicalization_2hop_cte_and_rrf() -> Result<String, String> {
 
     let s1 = store
         .append_inbound_event(
-            &mk_msg(&group, "e1", "u_wang", "老王", TrustTier::Owner, "I lead Project Alpha", t0),
+            &mk_msg(
+                &group,
+                "e1",
+                "u_wang",
+                "老王",
+                TrustTier::Owner,
+                "I lead Project Alpha",
+                t0,
+            ),
             0.9,
         )
         .map_err(|e| e.to_string())?;
     let s2 = store
         .append_inbound_event(
-            &mk_msg(&group, "e2", "u_wang", "老王", TrustTier::Owner, "Project Alpha is written in Rust 2024", t0 + 1000),
+            &mk_msg(
+                &group,
+                "e2",
+                "u_wang",
+                "老王",
+                TrustTier::Owner,
+                "Project Alpha is written in Rust 2024",
+                t0 + 1000,
+            ),
             0.9,
         )
         .map_err(|e| e.to_string())?;
     let s_sem = store
         .append_inbound_event(
-            &mk_msg(&group, "e3", "u_wang", "老王", TrustTier::Owner, "Favorite beverage is oolong tea", t0 + 2000),
+            &mk_msg(
+                &group,
+                "e3",
+                "u_wang",
+                "老王",
+                TrustTier::Owner,
+                "Favorite beverage is oolong tea",
+                t0 + 2000,
+            ),
             0.9,
         )
         .map_err(|e| e.to_string())?;
@@ -925,8 +1136,14 @@ fn case_entity_canonicalization_2hop_cte_and_rrf() -> Result<String, String> {
         )
         .map_err(|e| e.to_string())?;
     let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
-    let has_hop1 = res.facts.iter().any(|f| f.fact.object_value == "Project Alpha" && f.hop == 1);
-    let has_hop2 = res.facts.iter().any(|f| f.fact.object_value == "Rust 2024" && f.hop == 2);
+    let has_hop1 = res
+        .facts
+        .iter()
+        .any(|f| f.fact.object_value == "Project Alpha" && f.hop == 1);
+    let has_hop2 = res
+        .facts
+        .iter()
+        .any(|f| f.fact.object_value == "Rust 2024" && f.hop == 2);
     if !has_hop1 || !has_hop2 {
         return Err(format!("2-hop CTE missed hop1/hop2: {:?}", res.facts));
     }
@@ -943,7 +1160,12 @@ fn case_entity_canonicalization_2hop_cte_and_rrf() -> Result<String, String> {
     store
         .upsert_fact_embeddings_cas(
             "unit-fp:64",
-            &[(group.to_key(), drink_fact.fact_id.clone(), String::new(), quantize_unit_i8(&vec_f))],
+            &[(
+                group.to_key(),
+                drink_fact.fact_id.clone(),
+                String::new(),
+                quantize_unit_i8(&vec_f),
+            )],
             t0 + 3500,
         )
         .map_err(|e| e.to_string())?;
@@ -965,8 +1187,15 @@ fn case_entity_canonicalization_2hop_cte_and_rrf() -> Result<String, String> {
             },
         )
         .map_err(|e| e.to_string())?;
-    if !dense_res.facts.iter().any(|f| f.fact.fact_id == drink_fact.fact_id) {
-        return Err(format!("Stage B dense i8 cosine missed semantic fact: {:?}", dense_res.facts));
+    if !dense_res
+        .facts
+        .iter()
+        .any(|f| f.fact.fact_id == drink_fact.fact_id)
+    {
+        return Err(format!(
+            "Stage B dense i8 cosine missed semantic fact: {:?}",
+            dense_res.facts
+        ));
     }
 
     Ok(format!(
@@ -985,10 +1214,32 @@ async fn case_epistemic_badges_abstention_and_memory_recall_tool() -> Result<Str
     let t_2026 = parse_iso_to_epoch_ms("2026-08-01", false)?;
 
     let s1 = store
-        .append_inbound_event(&mk_msg(&group, "tm1", "u_wang", "老王", TrustTier::Member, "我住在深圳", t_2025), 0.9)
+        .append_inbound_event(
+            &mk_msg(
+                &group,
+                "tm1",
+                "u_wang",
+                "老王",
+                TrustTier::Member,
+                "我住在深圳",
+                t_2025,
+            ),
+            0.9,
+        )
         .map_err(|e| e.to_string())?;
     let s2 = store
-        .append_inbound_event(&mk_msg(&group, "tm2", "u_wang", "老王", TrustTier::Member, "我搬去西班牙了", t_2026), 0.9)
+        .append_inbound_event(
+            &mk_msg(
+                &group,
+                "tm2",
+                "u_wang",
+                "老王",
+                TrustTier::Member,
+                "我搬去西班牙了",
+                t_2026,
+            ),
+            0.9,
+        )
         .map_err(|e| e.to_string())?;
     store
         .apply_fact_ops_batch(
@@ -1071,23 +1322,34 @@ async fn case_epistemic_badges_abstention_and_memory_recall_tool() -> Result<Str
         events: vec![q_ev],
     };
     let _ = engine
-        .handle_frame_dispatch(&frame1, DispatchOptions::inline(None, true), CancellationToken::new())
+        .handle_frame_dispatch(
+            &frame1,
+            DispatchOptions::inline(None, true),
+            CancellationToken::new(),
+        )
         .await
         .map_err(|e| e.to_string())?;
     let prompts1 = capture.take();
-    let tail1 = prompts1.first().map(|p| p.transient_tail.as_str()).unwrap_or("");
+    let tail1 = prompts1
+        .first()
+        .map(|p| p.transient_tail.as_str())
+        .unwrap_or("");
     if !tail1.contains("<recalled_facts temporal_scope=\"historical\">")
         || !tail1.contains("[CURRENT_SELF_VERIFIED] @u_wang lives_in: Spain")
         || !tail1.contains("[OUTDATED_SUPERSEDED_BY: Spain (2026-08)] @u_wang lives_in: Shenzhen")
     {
-        return Err(format!("Zone 4 epistemic badges missing in Stage 2 prompt:\n{tail1}"));
+        return Err(format!(
+            "Zone 4 epistemic badges missing in Stage 2 prompt:\n{tail1}"
+        ));
     }
 
     let traces = store
         .list_turn_traces(Some(&group.to_key()), 10)
         .map_err(|e| e.to_string())?;
     if traces.is_empty() || traces[0].fact_hits.is_empty() {
-        return Err(format!("turn_traces.fact_hits was not populated: {traces:?}"));
+        return Err(format!(
+            "turn_traces.fact_hits was not populated: {traces:?}"
+        ));
     }
 
     // 2. End-to-end SocialEngine abstention badge for unrecorded allergy!
@@ -1111,11 +1373,18 @@ async fn case_epistemic_badges_abstention_and_memory_recall_tool() -> Result<Str
         events: vec![q_ev2],
     };
     let _ = engine
-        .handle_frame_dispatch(&frame2, DispatchOptions::inline(None, true), CancellationToken::new())
+        .handle_frame_dispatch(
+            &frame2,
+            DispatchOptions::inline(None, true),
+            CancellationToken::new(),
+        )
         .await
         .map_err(|e| e.to_string())?;
     let prompts2 = capture.take();
-    let tail2 = prompts2.first().map(|p| p.transient_tail.as_str()).unwrap_or("");
+    let tail2 = prompts2
+        .first()
+        .map(|p| p.transient_tail.as_str())
+        .unwrap_or("");
     if !tail2.contains("[NO_RECORDED_FACT_FOR: allergic_to]") {
         return Err(format!("missing abstention badge in Zone 4:\n{tail2}"));
     }
@@ -1166,10 +1435,32 @@ async fn case_webui_facts_api_and_pinned_lock_protection() -> Result<String, Str
     let t0 = now_ms();
 
     let s1 = store
-        .append_inbound_event(&mk_msg(&group, "wf1", "u_gossip", "Gossip", TrustTier::Member, "Wang moved to Paris", t0), 0.5)
+        .append_inbound_event(
+            &mk_msg(
+                &group,
+                "wf1",
+                "u_gossip",
+                "Gossip",
+                TrustTier::Member,
+                "Wang moved to Paris",
+                t0,
+            ),
+            0.5,
+        )
         .map_err(|e| e.to_string())?;
     let s2 = store
-        .append_inbound_event(&mk_msg(&group, "wf2", "u_wang", "Wang", TrustTier::Member, "Actually I moved to Rome", t0 + 1000), 0.9)
+        .append_inbound_event(
+            &mk_msg(
+                &group,
+                "wf2",
+                "u_wang",
+                "Wang",
+                TrustTier::Member,
+                "Actually I moved to Rome",
+                t0 + 1000,
+            ),
+            0.9,
+        )
         .map_err(|e| e.to_string())?;
 
     // Single third-party gossip starts as CONTESTED.
@@ -1238,9 +1529,14 @@ async fn case_webui_facts_api_and_pinned_lock_protection() -> Result<String, Str
             t0 + 1000,
         )
         .map_err(|e| e.to_string())?;
-    let paris_still = store.get_memory_fact(&paris_id).map_err(|e| e.to_string())?.unwrap();
+    let paris_still = store
+        .get_memory_fact(&paris_id)
+        .map_err(|e| e.to_string())?
+        .unwrap();
     if paris_still.status != "ACTIVE" || !paris_still.is_pinned || conflict_sum.contested != 1 {
-        return Err(format!("pinned fact was auto-superseded: paris={paris_still:?} sum={conflict_sum:?}"));
+        return Err(format!(
+            "pinned fact was auto-superseded: paris={paris_still:?} sum={conflict_sum:?}"
+        ));
     }
 
     // Operator explicit Supersede replaces pinned Paris -> Madrid cleanly.
@@ -1302,7 +1598,10 @@ async fn case_webui_facts_api_and_pinned_lock_protection() -> Result<String, Str
 
         let client = reqwest::Client::new();
         let get_resp = client
-            .get(format!("{base}/api/v1/read/facts?scope={}&status=ACTIVE", group.to_key()))
+            .get(format!(
+                "{base}/api/v1/read/facts?scope={}&status=ACTIVE",
+                group.to_key()
+            ))
             .header("Authorization", format!("Bearer {token}"))
             .send()
             .await
@@ -1310,11 +1609,17 @@ async fn case_webui_facts_api_and_pinned_lock_protection() -> Result<String, Str
         if !get_resp.status().is_success() {
             shutdown.cancel();
             let _ = srv_handle.await;
-            return Err(format!("GET /api/v1/read/facts status={}", get_resp.status()));
+            return Err(format!(
+                "GET /api/v1/read/facts status={}",
+                get_resp.status()
+            ));
         }
         let get_json: serde_json::Value = get_resp.json().await.map_err(|e| e.to_string())?;
         let facts_arr = get_json["facts"].as_array().ok_or("missing facts array")?;
-        if !facts_arr.iter().any(|f| f["factId"].as_str() == Some(madrid_id.as_str())) {
+        if !facts_arr
+            .iter()
+            .any(|f| f["factId"].as_str() == Some(madrid_id.as_str()))
+        {
             shutdown.cancel();
             let _ = srv_handle.await;
             return Err(format!("GET /api/v1/read/facts missed Madrid: {get_json}"));
@@ -1332,14 +1637,22 @@ async fn case_webui_facts_api_and_pinned_lock_protection() -> Result<String, Str
         if !post_resp.status().is_success() {
             shutdown.cancel();
             let _ = srv_handle.await;
-            return Err(format!("POST /api/v1/admin/facts action status={}", post_resp.status()));
+            return Err(format!(
+                "POST /api/v1/admin/facts action status={}",
+                post_resp.status()
+            ));
         }
         shutdown.cancel();
         let _ = srv_handle.await;
 
-        let madrid_after = store.get_memory_fact(&madrid_id).map_err(|e| e.to_string())?.unwrap();
+        let madrid_after = store
+            .get_memory_fact(&madrid_id)
+            .map_err(|e| e.to_string())?
+            .unwrap();
         if madrid_after.status != "REVOKED" {
-            return Err(format!("HTTP revoke did not update status: {madrid_after:?}"));
+            return Err(format!(
+                "HTTP revoke did not update status: {madrid_after:?}"
+            ));
         }
     }
     #[cfg(not(feature = "webui"))]
@@ -1368,19 +1681,43 @@ async fn case_r1_p0_security_and_temporal_invariants() -> Result<String, String>
     // === P0-1: entity_aliases actor-hijack guard, evidence grounding, recall cascade & REVOKED redaction ===
     let s_owner = store
         .append_inbound_event(
-            &mk_msg(&group, "p01-o", "u_owner", "Owner", TrustTier::Owner, "Project-X uses Rust", t_2026),
+            &mk_msg(
+                &group,
+                "p01-o",
+                "u_owner",
+                "Owner",
+                TrustTier::Owner,
+                "Project-X uses Rust",
+                t_2026,
+            ),
             0.9,
         )
         .map_err(|e| e.to_string())?;
     let s_alias = store
         .append_inbound_event(
-            &mk_msg(&group, "p01-a", "u_alice", "Alice", TrustTier::Member, "PX means Project-X", t_2026 + 500),
+            &mk_msg(
+                &group,
+                "p01-a",
+                "u_alice",
+                "Alice",
+                TrustTier::Member,
+                "PX means Project-X",
+                t_2026 + 500,
+            ),
             0.9,
         )
         .map_err(|e| e.to_string())?;
     let s_secret = store
         .append_inbound_event(
-            &mk_msg(&group, "p01-s", "u_alice", "Alice", TrustTier::Member, "My secret PIN is 998877", t_2026 + 1000),
+            &mk_msg(
+                &group,
+                "p01-s",
+                "u_alice",
+                "Alice",
+                TrustTier::Member,
+                "My secret PIN is 998877",
+                t_2026 + 1000,
+            ),
             0.9,
         )
         .map_err(|e| e.to_string())?;
@@ -1475,10 +1812,18 @@ async fn case_r1_p0_security_and_temporal_invariants() -> Result<String, String>
     let all_p01 = store
         .list_memory_facts(Some(&group.to_key()), None, 20)
         .map_err(|e| e.to_string())?;
-    let stack_f = all_p01.iter().find(|f| f.predicate == "stack").ok_or("missing stack fact")?;
-    let px_f = all_p01.iter().find(|f| f.predicate == "codename").ok_or("missing codename fact")?;
+    let stack_f = all_p01
+        .iter()
+        .find(|f| f.predicate == "stack")
+        .ok_or("missing stack fact")?;
+    let px_f = all_p01
+        .iter()
+        .find(|f| f.predicate == "codename")
+        .ok_or("missing codename fact")?;
     if stack_f.subject_entity == "@u_owner" || px_f.subject_entity != "entity:project_x" {
-        return Err(format!("P0-1 alias guard failed: stack={stack_f:?} px={px_f:?}"));
+        return Err(format!(
+            "P0-1 alias guard failed: stack={stack_f:?} px={px_f:?}"
+        ));
     }
 
     // Recalling `p01-a` MUST cascade-delete `PX` alias; recalling `p01-s` MUST redact secret_pin plaintext!
@@ -1496,7 +1841,9 @@ async fn case_r1_p0_security_and_temporal_invariants() -> Result<String, String>
         .find(|f| f.predicate == "secret_pin")
         .ok_or("missing REVOKED secret_pin row")?;
     if sec_row.object_value != "[REDACTED_BY_RECALL]" || sec_row.object_entity.is_some() {
-        return Err(format!("P0-1 recalled plaintext leaked in REVOKED row: {sec_row:?}"));
+        return Err(format!(
+            "P0-1 recalled plaintext leaked in REVOKED row: {sec_row:?}"
+        ));
     }
     // Verify `PX` alias no longer resolves to `entity:project_x` after `p01-a` recall.
     store
@@ -1529,22 +1876,68 @@ async fn case_r1_p0_security_and_temporal_invariants() -> Result<String, String>
         .find(|f| f.predicate == "post_recall_check")
         .ok_or("missing post_recall_check")?;
     if post_px.subject_entity == "entity:project_x" {
-        return Err(format!("P0-1 recalled entity_alias survived tombstone_recall: {post_px:?}"));
+        return Err(format!(
+            "P0-1 recalled entity_alias survived tombstone_recall: {post_px:?}"
+        ));
     }
 
     // === P0-2: SUPERSEDED quorum-loss demotion + relink without inverted windows ===
     let g2 = ActiveScope::group("qq", "1098").map_err(|e| e.to_string())?;
     let sq1 = store
-        .append_inbound_event(&mk_msg(&g2, "q1", "u_bob", "Bob", TrustTier::Member, "Bob in NYC", t_2024), 0.9)
+        .append_inbound_event(
+            &mk_msg(
+                &g2,
+                "q1",
+                "u_bob",
+                "Bob",
+                TrustTier::Member,
+                "Bob in NYC",
+                t_2024,
+            ),
+            0.9,
+        )
         .map_err(|e| e.to_string())?;
     let sq2a = store
-        .append_inbound_event(&mk_msg(&g2, "q2a", "u_c1", "C1", TrustTier::Member, "Bob moved to Oslo", t_2025), 0.7)
+        .append_inbound_event(
+            &mk_msg(
+                &g2,
+                "q2a",
+                "u_c1",
+                "C1",
+                TrustTier::Member,
+                "Bob moved to Oslo",
+                t_2025,
+            ),
+            0.7,
+        )
         .map_err(|e| e.to_string())?;
     let sq2b = store
-        .append_inbound_event(&mk_msg(&g2, "q2b", "u_c2", "C2", TrustTier::Member, "Confirmed Bob in Oslo", t_2025 + 1000), 0.7)
+        .append_inbound_event(
+            &mk_msg(
+                &g2,
+                "q2b",
+                "u_c2",
+                "C2",
+                TrustTier::Member,
+                "Confirmed Bob in Oslo",
+                t_2025 + 1000,
+            ),
+            0.7,
+        )
         .map_err(|e| e.to_string())?;
     let sq3 = store
-        .append_inbound_event(&mk_msg(&g2, "q3", "u_bob", "Bob", TrustTier::Member, "I moved to Lisbon", t_2026), 0.9)
+        .append_inbound_event(
+            &mk_msg(
+                &g2,
+                "q3",
+                "u_bob",
+                "Bob",
+                TrustTier::Member,
+                "I moved to Lisbon",
+                t_2026,
+            ),
+            0.9,
+        )
         .map_err(|e| e.to_string())?;
     let mk_live = |val: &str, vfrom: i64, seqs: Vec<i64>| FactOpInput {
         op: FactOpKind::Assert,
@@ -1561,9 +1954,27 @@ async fn case_r1_p0_security_and_temporal_invariants() -> Result<String, String>
         evidence_event_ids: vec![],
         confidence: 0.9,
     };
-    store.apply_fact_ops_batch(&g2, &[mk_live("NYC", t_2024, vec![sq1])], &[], &[], t_2024).map_err(|e| e.to_string())?;
-    store.apply_fact_ops_batch(&g2, &[mk_live("Oslo", t_2025, vec![sq2a, sq2b])], &[], &[], t_2025 + 1000).map_err(|e| e.to_string())?;
-    store.apply_fact_ops_batch(&g2, &[mk_live("Lisbon", t_2026, vec![sq3])], &[], &[], t_2026).map_err(|e| e.to_string())?;
+    store
+        .apply_fact_ops_batch(&g2, &[mk_live("NYC", t_2024, vec![sq1])], &[], &[], t_2024)
+        .map_err(|e| e.to_string())?;
+    store
+        .apply_fact_ops_batch(
+            &g2,
+            &[mk_live("Oslo", t_2025, vec![sq2a, sq2b])],
+            &[],
+            &[],
+            t_2025 + 1000,
+        )
+        .map_err(|e| e.to_string())?;
+    store
+        .apply_fact_ops_batch(
+            &g2,
+            &[mk_live("Lisbon", t_2026, vec![sq3])],
+            &[],
+            &[],
+            t_2026,
+        )
+        .map_err(|e| e.to_string())?;
 
     // P1-1 check BEFORE recall: replay at `as_of_seq = Some(sq2a)` must see Oslo as CONTESTED (only 1 speaker by sq2a)!
     let replay_q2a = store
@@ -1588,44 +1999,106 @@ async fn case_r1_p0_security_and_temporal_invariants() -> Result<String, String>
         .find(|r| r.fact.object_value == "Oslo")
         .ok_or("P1-1 replay missed Oslo")?;
     if oslo_replay.fact.status != "CONTESTED" || oslo_replay.fact.evidence_seqs != vec![sq2a] {
-        return Err(format!("P1-1 as_of_seq leaked future corroboration: {:?}", oslo_replay.fact));
+        return Err(format!(
+            "P1-1 as_of_seq leaked future corroboration: {:?}",
+            oslo_replay.fact
+        ));
     }
 
-    let g2_facts = store.list_memory_facts(Some(&g2.to_key()), None, 10).map_err(|e| e.to_string())?;
-    let nyc_id = g2_facts.iter().find(|f| f.object_value == "NYC").unwrap().fact_id.clone();
-    let oslo_id = g2_facts.iter().find(|f| f.object_value == "Oslo").unwrap().fact_id.clone();
-    let lisbon_id = g2_facts.iter().find(|f| f.object_value == "Lisbon").unwrap().fact_id.clone();
+    let g2_facts = store
+        .list_memory_facts(Some(&g2.to_key()), None, 10)
+        .map_err(|e| e.to_string())?;
+    let nyc_id = g2_facts
+        .iter()
+        .find(|f| f.object_value == "NYC")
+        .unwrap()
+        .fact_id
+        .clone();
+    let oslo_id = g2_facts
+        .iter()
+        .find(|f| f.object_value == "Oslo")
+        .unwrap()
+        .fact_id
+        .clone();
+    let lisbon_id = g2_facts
+        .iter()
+        .find(|f| f.object_value == "Lisbon")
+        .unwrap()
+        .fact_id
+        .clone();
 
     // Recall 1 corroborator (`q2b`) of SUPERSEDED `Oslo` -> `Oslo` becomes CONTESTED (cleared links), `NYC` relinks -> `Lisbon`!
-    store.tombstone_recall(&g2, "q2b", "u_c2", TrustTier::Member, t_2026 + 1000).map_err(|e| e.to_string())?;
-    let nyc_m = store.get_memory_fact(&nyc_id).map_err(|e| e.to_string())?.unwrap();
-    let oslo_m = store.get_memory_fact(&oslo_id).map_err(|e| e.to_string())?.unwrap();
+    store
+        .tombstone_recall(&g2, "q2b", "u_c2", TrustTier::Member, t_2026 + 1000)
+        .map_err(|e| e.to_string())?;
+    let nyc_m = store
+        .get_memory_fact(&nyc_id)
+        .map_err(|e| e.to_string())?
+        .unwrap();
+    let oslo_m = store
+        .get_memory_fact(&oslo_id)
+        .map_err(|e| e.to_string())?
+        .unwrap();
     if oslo_m.status != "CONTESTED"
         || oslo_m.superseded_by.is_some()
         || oslo_m.valid_to_ms.is_some()
         || nyc_m.superseded_by.as_deref() != Some(lisbon_id.as_str())
     {
-        return Err(format!("P0-2 SUPERSEDED quorum-loss failed: nyc={nyc_m:?} oslo={oslo_m:?}"));
+        return Err(format!(
+            "P0-2 SUPERSEDED quorum-loss failed: nyc={nyc_m:?} oslo={oslo_m:?}"
+        ));
     }
     // Now recall `Lisbon` (`q3`) -> `NYC` restored to ACTIVE, `Oslo` stays CONTESTED with NO inverted window!
-    store.tombstone_recall(&g2, "q3", "u_bob", TrustTier::Member, t_2026 + 2000).map_err(|e| e.to_string())?;
-    let nyc_e = store.get_memory_fact(&nyc_id).map_err(|e| e.to_string())?.unwrap();
-    let oslo_e = store.get_memory_fact(&oslo_id).map_err(|e| e.to_string())?.unwrap();
+    store
+        .tombstone_recall(&g2, "q3", "u_bob", TrustTier::Member, t_2026 + 2000)
+        .map_err(|e| e.to_string())?;
+    let nyc_e = store
+        .get_memory_fact(&nyc_id)
+        .map_err(|e| e.to_string())?
+        .unwrap();
+    let oslo_e = store
+        .get_memory_fact(&oslo_id)
+        .map_err(|e| e.to_string())?
+        .unwrap();
     if nyc_e.status != "ACTIVE"
         || oslo_e.status != "CONTESTED"
         || oslo_e.superseded_by.is_some()
         || oslo_e.valid_to_ms.is_some()
     {
-        return Err(format!("P0-2 post-head recall inverted window: nyc={nyc_e:?} oslo={oslo_e:?}"));
+        return Err(format!(
+            "P0-2 post-head recall inverted window: nyc={nyc_e:?} oslo={oslo_e:?}"
+        ));
     }
 
     // === P0-3: Closed historical & out-of-order older ASSERT never clobbers newer ACTIVE fact ===
     let g3 = ActiveScope::group("qq", "1097").map_err(|e| e.to_string())?;
     let s_spain = store
-        .append_inbound_event(&mk_msg(&g3, "h1", "u_wang", "Wang", TrustTier::Member, "I live in Spain since Aug 2026", t_2026), 0.9)
+        .append_inbound_event(
+            &mk_msg(
+                &g3,
+                "h1",
+                "u_wang",
+                "Wang",
+                TrustTier::Member,
+                "I live in Spain since Aug 2026",
+                t_2026,
+            ),
+            0.9,
+        )
         .map_err(|e| e.to_string())?;
     let s_old = store
-        .append_inbound_event(&mk_msg(&g3, "h2", "u_wang", "Wang", TrustTier::Member, "Back in 2023-2025 I lived in London and in 2024 Berlin", t_2026 + 500), 0.9)
+        .append_inbound_event(
+            &mk_msg(
+                &g3,
+                "h2",
+                "u_wang",
+                "Wang",
+                TrustTier::Member,
+                "Back in 2023-2025 I lived in London and in 2024 Berlin",
+                t_2026 + 500,
+            ),
+            0.9,
+        )
         .map_err(|e| e.to_string())?;
     store
         .apply_fact_ops_batch(
@@ -1682,25 +2155,51 @@ async fn case_r1_p0_security_and_temporal_invariants() -> Result<String, String>
             t_2026 + 600,
         )
         .map_err(|e| e.to_string())?;
-    let g3_facts = store.list_memory_facts(Some(&g3.to_key()), None, 10).map_err(|e| e.to_string())?;
-    let spain = g3_facts.iter().find(|f| f.object_value == "Spain").ok_or("missing Spain")?;
-    let london = g3_facts.iter().find(|f| f.object_value == "London").ok_or("missing London")?;
-    let berlin = g3_facts.iter().find(|f| f.object_value == "Berlin").ok_or("missing Berlin")?;
+    let g3_facts = store
+        .list_memory_facts(Some(&g3.to_key()), None, 10)
+        .map_err(|e| e.to_string())?;
+    let spain = g3_facts
+        .iter()
+        .find(|f| f.object_value == "Spain")
+        .ok_or("missing Spain")?;
+    let london = g3_facts
+        .iter()
+        .find(|f| f.object_value == "London")
+        .ok_or("missing London")?;
+    let berlin = g3_facts
+        .iter()
+        .find(|f| f.object_value == "Berlin")
+        .ok_or("missing Berlin")?;
     if spain.status != "ACTIVE"
         || spain.valid_to_ms.is_some()
         || london.status != "SUPERSEDED"
         || london.valid_to_ms != Some(t_2025)
         || berlin.status != "SUPERSEDED"
         || berlin.superseded_by.as_deref() != Some(spain.fact_id.as_str())
-        || berlin.valid_to_ms.is_none_or(|vto| vto < berlin.valid_from_ms)
+        || berlin
+            .valid_to_ms
+            .is_none_or(|vto| vto < berlin.valid_from_ms)
     {
-        return Err(format!("P0-3 chronological guard failed: spain={spain:?} london={london:?} berlin={berlin:?}"));
+        return Err(format!(
+            "P0-3 chronological guard failed: spain={spain:?} london={london:?} berlin={berlin:?}"
+        ));
     }
 
     // === P0-4: Embedding backlog drain past 32 ACTIVE facts ===
     let g4 = ActiveScope::group("qq", "1096").map_err(|e| e.to_string())?;
     let s_bulk = store
-        .append_inbound_event(&mk_msg(&g4, "b1", "u_owner", "Owner", TrustTier::Owner, "bulk facts", t_2026), 0.9)
+        .append_inbound_event(
+            &mk_msg(
+                &g4,
+                "b1",
+                "u_owner",
+                "Owner",
+                TrustTier::Owner,
+                "bulk facts",
+                t_2026,
+            ),
+            0.9,
+        )
         .map_err(|e| e.to_string())?;
     let bulk_ops: Vec<FactOpInput> = (0..40)
         .map(|i| FactOpInput {
@@ -1719,31 +2218,70 @@ async fn case_r1_p0_security_and_temporal_invariants() -> Result<String, String>
             confidence: 0.9,
         })
         .collect();
-    store.apply_fact_ops_batch(&g4, &bulk_ops, &[], &[], t_2026 + 100).map_err(|e| e.to_string())?;
+    store
+        .apply_fact_ops_batch(&g4, &bulk_ops, &[], &[], t_2026 + 100)
+        .map_err(|e| e.to_string())?;
     let q_vec = quantize_unit_i8(&vec![1.0 / 8.0f32; 64]);
     let mut drained = 0usize;
     for _ in 0..20 {
-        let batch = store.list_unembedded_active_facts("drain-fp:64", 16).map_err(|e| e.to_string())?;
+        let batch = store
+            .list_unembedded_active_facts("drain-fp:64", 16)
+            .map_err(|e| e.to_string())?;
         if batch.is_empty() {
             break;
         }
         let rows: Vec<_> = batch
             .iter()
-            .map(|p| (p.scope.clone(), p.fact_id.clone(), p.source_sha256.clone(), q_vec.clone()))
+            .map(|p| {
+                (
+                    p.scope.clone(),
+                    p.fact_id.clone(),
+                    p.source_sha256.clone(),
+                    q_vec.clone(),
+                )
+            })
             .collect();
-        drained += store.upsert_fact_embeddings_cas("drain-fp:64", &rows, t_2026 + 200).map_err(|e| e.to_string())?;
+        drained += store
+            .upsert_fact_embeddings_cas("drain-fp:64", &rows, t_2026 + 200)
+            .map_err(|e| e.to_string())?;
     }
-    let total_g4_emb = store.count_fact_embeddings(&g4, None).map_err(|e| e.to_string())?;
+    let total_g4_emb = store
+        .count_fact_embeddings(&g4, None)
+        .map_err(|e| e.to_string())?;
     if total_g4_emb < 40 || drained < 40 {
-        return Err(format!("P0-4 embedding pagination starved backlog: drained={drained} g4_emb={total_g4_emb}"));
+        return Err(format!(
+            "P0-4 embedding pagination starved backlog: drained={drained} g4_emb={total_g4_emb}"
+        ));
     }
 
     // === P0-5 & P1-2: Predicate family matching, entity-scoped abstention, historical suppression & memory_recall include_historical=false ===
     let s_fav = store
-        .append_inbound_event(&mk_msg(&g3, "h3", "u_wang", "Wang", TrustTier::Member, "My favorite drink is matcha", t_2026 + 700), 0.9)
+        .append_inbound_event(
+            &mk_msg(
+                &g3,
+                "h3",
+                "u_wang",
+                "Wang",
+                TrustTier::Member,
+                "My favorite drink is matcha",
+                t_2026 + 700,
+            ),
+            0.9,
+        )
         .map_err(|e| e.to_string())?;
     let s_alice_allergy = store
-        .append_inbound_event(&mk_msg(&g3, "h4", "u_alice", "Alice", TrustTier::Member, "I am allergic to dust", t_2026 + 800), 0.9)
+        .append_inbound_event(
+            &mk_msg(
+                &g3,
+                "h4",
+                "u_alice",
+                "Alice",
+                TrustTier::Member,
+                "I am allergic to dust",
+                t_2026 + 800,
+            ),
+            0.9,
+        )
         .map_err(|e| e.to_string())?;
     store
         .apply_fact_ops_batch(
@@ -1801,7 +2339,9 @@ async fn case_r1_p0_security_and_temporal_invariants() -> Result<String, String>
         )
         .map_err(|e| e.to_string())?;
     if fav_q.missing_predicate_hint.is_some() {
-        return Err(format!("P0-5 false-positive abstention for favorite_drink: {fav_q:?}"));
+        return Err(format!(
+            "P0-5 false-positive abstention for favorite_drink: {fav_q:?}"
+        ));
     }
 
     // (b) Alice has her own `allergic_to` fact, yet asks about `@u_wang` who has none -> MUST emit `[NO_RECORDED_FACT_FOR: allergic_to]`!
@@ -1819,7 +2359,9 @@ async fn case_r1_p0_security_and_temporal_invariants() -> Result<String, String>
         )
         .map_err(|e| e.to_string())?;
     if allergy_q.missing_predicate_hint.as_deref() != Some("allergic_to") {
-        return Err(format!("P0-5 speaker's own fact suppressed target abstention: {allergy_q:?}"));
+        return Err(format!(
+            "P0-5 speaker's own fact suppressed target abstention: {allergy_q:?}"
+        ));
     }
 
     // (c) Bounded historical query (`before_ms = 2025-12-31`) returns SUPERSEDED London/Berlin -> NO false abstention!
@@ -1839,7 +2381,9 @@ async fn case_r1_p0_security_and_temporal_invariants() -> Result<String, String>
         )
         .map_err(|e| e.to_string())?;
     if hist_q.facts.is_empty() || hist_q.missing_predicate_hint.is_some() {
-        return Err(format!("P0-5 bounded historical query emitted false abstention: {hist_q:?}"));
+        return Err(format!(
+            "P0-5 bounded historical query emitted false abstention: {hist_q:?}"
+        ));
     }
 
     // (d) P1-2: `memory_recall` with `after_iso`/`before_iso` and explicit `include_historical: false` excludes SUPERSEDED rows!
@@ -1867,7 +2411,9 @@ async fn case_r1_p0_security_and_temporal_invariants() -> Result<String, String>
         )
         .await?;
     if no_hist_out.contains("London") || no_hist_out.contains("Berlin") {
-        return Err(format!("P1-2 memory_recall leaked SUPERSEDED when include_historical=false:\n{no_hist_out}"));
+        return Err(format!(
+            "P1-2 memory_recall leaked SUPERSEDED when include_historical=false:\n{no_hist_out}"
+        ));
     }
 
     Ok("All R1 P0-1..P0-5 & P1-1/P1-2 security, quorum, chronological, pagination & abstention invariants verified".into())
@@ -1880,11 +2426,6 @@ mod tests {
     #[tokio::test]
     async fn temporal_memory_phase1_eval_suite_passes_all_cases() {
         let summary = run_temporal_memory_eval().await.unwrap();
-        assert_eq!(
-            summary.passed,
-            summary.total,
-            "{}",
-            summary.format_report()
-        );
+        assert_eq!(summary.passed, summary.total, "{}", summary.format_report());
     }
 }

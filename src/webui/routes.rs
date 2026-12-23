@@ -10,7 +10,9 @@
 use crate::bootstrap::{HotReloader, SingleKeySetupRequest, env_non_empty};
 use crate::cognition::{DispatchOptions, RoleLlmRouter, SocialEngine};
 use crate::config::{ContentLimits, ModelQuirksConfig, TelemetryBudgetConfig};
-use crate::core::types::{ActiveScope, EventFrame, InboundEvent, InboundEventKind, OutboundAction, TrustTier};
+use crate::core::types::{
+    ActiveScope, EventFrame, InboundEvent, InboundEventKind, OutboundAction, TrustTier,
+};
 use crate::memory::read_pool::WebReadPool;
 use crate::memory::store::ScopedMemoryStore;
 use crate::persona::PersonaRegistry;
@@ -20,6 +22,7 @@ use crate::webui::auth::{
     peer_ip_label, require_auth_middleware, require_csrf_middleware, security_envelope_middleware,
     set_cookie_header,
 };
+use axum::Router;
 use axum::body::Body;
 use axum::extract::{Path, Query, State};
 use axum::http::header::CONTENT_TYPE;
@@ -28,7 +31,6 @@ use axum::middleware;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Json, Response};
 use axum::routing::{get, post};
-use axum::Router;
 use futures_util::stream::Stream;
 use martin_agent::{AgentEvent, EventBus};
 use serde::{Deserialize, Serialize};
@@ -108,7 +110,10 @@ pub fn build_router_with_webhooks(
         .route("/api/v1/read/overview", get(handle_overview))
         .route("/api/v1/read/usage", get(handle_usage))
         .route("/api/v1/read/scopes", get(handle_scopes))
-        .route("/api/v1/read/scopes/{stem}/events", get(handle_scope_events))
+        .route(
+            "/api/v1/read/scopes/{stem}/events",
+            get(handle_scope_events),
+        )
         .route("/api/v1/read/reminders", get(handle_reminders))
         .route("/api/v1/read/gate/report", get(handle_gate_report))
         .route("/api/v1/read/gate/samples", get(handle_gate_samples))
@@ -126,7 +131,10 @@ pub fn build_router_with_webhooks(
         .route("/api/v1/read/skills/{slug}", get(handle_skill_get))
         .route("/api/v1/read/expressions", get(handle_expressions_list))
         .route("/api/v1/read/config/safe", get(handle_safe_config))
-        .route("/api/v1/read/persona/readonly", get(handle_persona_readonly))
+        .route(
+            "/api/v1/read/persona/readonly",
+            get(handle_persona_readonly),
+        )
         .route("/api/v1/read/traces", get(handle_read_traces))
         .route("/api/v1/read/webchat/history", get(handle_webchat_history))
         .route("/api/v1/read/setup/status", get(handle_setup_status))
@@ -174,7 +182,10 @@ pub fn build_router_with_webhooks(
             "/api/v1/admin/setup/configure",
             post(handle_admin_setup_configure),
         )
-        .route("/api/v1/admin/webchat/send", post(handle_admin_webchat_send))
+        .route(
+            "/api/v1/admin/webchat/send",
+            post(handle_admin_webchat_send),
+        )
         .layer(middleware::from_fn_with_state(
             Arc::clone(&auth_state),
             require_csrf_middleware,
@@ -250,10 +261,7 @@ struct LoginRequest {
     token: String,
 }
 
-async fn handle_login(
-    State(state): State<Arc<WebAppState>>,
-    req: Request<Body>,
-) -> Response {
+async fn handle_login(State(state): State<Arc<WebAppState>>, req: Request<Body>) -> Response {
     let peer = peer_ip_label(&req);
     let is_https = state.auth.allow_remote
         && req
@@ -274,7 +282,10 @@ async fn handle_login(
         Err(_) => return err_json(StatusCode::BAD_REQUEST, "invalid login request body"),
     };
     let Ok(payload) = serde_json::from_slice::<LoginRequest>(&bytes) else {
-        return err_json(StatusCode::BAD_REQUEST, "expected JSON {\"token\": \"...\"}");
+        return err_json(
+            StatusCode::BAD_REQUEST,
+            "expected JSON {\"token\": \"...\"}",
+        );
     };
 
     if !state.auth.verify_master_token(payload.token.trim()) {
@@ -476,10 +487,9 @@ async fn handle_reminders(
     Query(q): Query<RemindersQuery>,
 ) -> Response {
     let pool = Arc::clone(&state.read_pool);
-    let res = tokio::task::spawn_blocking(move || {
-        pool.query_reminders(q.scope.as_deref(), q.history)
-    })
-    .await;
+    let res =
+        tokio::task::spawn_blocking(move || pool.query_reminders(q.scope.as_deref(), q.history))
+            .await;
     match res {
         Ok(Ok(rows)) => Json(serde_json::json!({ "reminders": rows })).into_response(),
         Ok(Err(e)) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
@@ -862,10 +872,9 @@ async fn handle_admin_gate_label(
         );
     }
     let now = now_epoch_ms();
-    let res = tokio::task::spawn_blocking(move || {
-        mem.label_gate_decision(body.decision_id, &label, now)
-    })
-    .await;
+    let res =
+        tokio::task::spawn_blocking(move || mem.label_gate_decision(body.decision_id, &label, now))
+            .await;
     match res {
         Ok(Ok(true)) => Json(serde_json::json!({
             "ok": true,
@@ -893,10 +902,7 @@ async fn handle_admin_cancel_reminder(
             "cancelled": true,
         }))
         .into_response(),
-        Ok(Ok(false)) => err_json(
-            StatusCode::NOT_FOUND,
-            "active scheduled reminder not found",
-        ),
+        Ok(Ok(false)) => err_json(StatusCode::NOT_FOUND, "active scheduled reminder not found"),
         Ok(Err(e)) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
         Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
@@ -1071,12 +1077,15 @@ async fn handle_admin_fact_action(
             };
             let mem_chk = Arc::clone(&state.memory);
             let fid_chk = fact_id.clone();
-            let existing =
-                match tokio::task::spawn_blocking(move || mem_chk.get_memory_fact(&fid_chk)).await {
-                    Ok(Ok(row)) => row,
-                    Ok(Err(e)) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
-                    Err(e) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
-                };
+            let existing = match tokio::task::spawn_blocking(move || {
+                mem_chk.get_memory_fact(&fid_chk)
+            })
+            .await
+            {
+                Ok(Ok(row)) => row,
+                Ok(Err(e)) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+                Err(e) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+            };
             let Some(existing_fact) = existing else {
                 return err_json(StatusCode::NOT_FOUND, "memory fact not found");
             };
@@ -1110,8 +1119,8 @@ async fn handle_admin_fact_action(
     let mem = Arc::clone(&state.memory);
     let fid = fact_id.clone();
     let now = now_epoch_ms();
-    let res = tokio::task::spawn_blocking(move || mem.admin_update_memory_fact(&fid, action, now))
-        .await;
+    let res =
+        tokio::task::spawn_blocking(move || mem.admin_update_memory_fact(&fid, action, now)).await;
     match res {
         Ok(Ok(Some(out))) => Json(serde_json::json!({
             "ok": true,
@@ -1145,8 +1154,8 @@ async fn handle_read_traces(
     let pool = Arc::clone(&state.read_pool);
     let scope = q.scope.filter(|s| !s.trim().is_empty());
     let limit = q.limit.clamp(1, 200);
-    let res = tokio::task::spawn_blocking(move || pool.query_turn_traces(scope.as_deref(), limit))
-        .await;
+    let res =
+        tokio::task::spawn_blocking(move || pool.query_turn_traces(scope.as_deref(), limit)).await;
     match res {
         Ok(Ok(traces)) => Json(serde_json::json!({ "traces": traces })).into_response(),
         Ok(Err(e)) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
@@ -1170,10 +1179,9 @@ async fn handle_webchat_history(
 ) -> Response {
     let pool = Arc::clone(&state.read_pool);
     let limit = q.limit.clamp(1, 200);
-    let res = tokio::task::spawn_blocking(move || {
-        pool.query_scope_events("private/webui/owner", limit)
-    })
-    .await;
+    let res =
+        tokio::task::spawn_blocking(move || pool.query_scope_events("private/webui/owner", limit))
+            .await;
     match res {
         Ok(Ok(events)) => Json(serde_json::json!({
             "scope": "private/webui/owner",
@@ -1192,11 +1200,7 @@ async fn handle_setup_status(State(state): State<Arc<WebAppState>>) -> Response 
         .unwrap_or_else(|e| e.into_inner())
         .is_some();
     let (live_llm, active_roles, known_profiles) = match state.role_router.as_ref() {
-        Some(r) => (
-            !r.is_empty(),
-            r.describe_roles(),
-            r.known_profile_ids(),
-        ),
+        Some(r) => (!r.is_empty(), r.describe_roles(), r.known_profile_ids()),
         None => (false, "direct/mock".to_string(), Vec::new()),
     };
     Json(serde_json::json!({
@@ -1294,7 +1298,10 @@ async fn handle_admin_webchat_send(
         return err_json(StatusCode::BAD_REQUEST, "message text cannot be empty");
     }
     if text.chars().count() > 8_000 {
-        return err_json(StatusCode::BAD_REQUEST, "message text exceeds 8000 characters");
+        return err_json(
+            StatusCode::BAD_REQUEST,
+            "message text exceeds 8000 characters",
+        );
     }
     let engine = state
         .engine_slot
@@ -1570,27 +1577,29 @@ async fn handle_artifact_get(
     let artifacts_root = state.memory.artifacts_root();
     let tts_root = state.memory.tts_cache_root();
     let slug_c = slug.clone();
-    let res = tokio::task::spawn_blocking(move || -> Result<Option<(crate::memory::store::ArtifactRow, Option<String>)>, String> {
-        let row = pool
-            .query_artifact_by_slug(&slug_c)
-            .map_err(|e| e.to_string())?;
-        let Some(art) = row else {
-            return Ok(None);
-        };
-        let html_content = if art.kind == crate::memory::store::ArtifactKind::HtmlSandbox {
-            let (bytes, _) = crate::memory::store::read_confined_outbound_bytes(
-                std::path::Path::new(&art.file_path),
-                &[artifacts_root, tts_root],
-                &art.scope,
-                crate::memory::store::ArtifactKind::HtmlSandbox,
-                crate::memory::store::MAX_HTML_ARTIFACT_BYTES,
-            )?;
-            Some(String::from_utf8_lossy(&bytes).into_owned())
-        } else {
-            None
-        };
-        Ok(Some((art, html_content)))
-    })
+    let res = tokio::task::spawn_blocking(
+        move || -> Result<Option<(crate::memory::store::ArtifactRow, Option<String>)>, String> {
+            let row = pool
+                .query_artifact_by_slug(&slug_c)
+                .map_err(|e| e.to_string())?;
+            let Some(art) = row else {
+                return Ok(None);
+            };
+            let html_content = if art.kind == crate::memory::store::ArtifactKind::HtmlSandbox {
+                let (bytes, _) = crate::memory::store::read_confined_outbound_bytes(
+                    std::path::Path::new(&art.file_path),
+                    &[artifacts_root, tts_root],
+                    &art.scope,
+                    crate::memory::store::ArtifactKind::HtmlSandbox,
+                    crate::memory::store::MAX_HTML_ARTIFACT_BYTES,
+                )?;
+                Some(String::from_utf8_lossy(&bytes).into_owned())
+            } else {
+                None
+            };
+            Ok(Some((art, html_content)))
+        },
+    )
     .await;
 
     match res {
@@ -1754,7 +1763,8 @@ async fn handle_skills_list(
             .and_then(|s| crate::core::types::ActiveScope::try_from(s.to_string()).ok());
         if status.is_none() || status.as_deref() == Some("ACTIVE") {
             for (slug, doc) in doc_map {
-                if doc.origin == crate::memory::store::SkillOrigin::Manual && !seen.contains(&slug) {
+                if doc.origin == crate::memory::store::SkillOrigin::Manual && !seen.contains(&slug)
+                {
                     if let Some(ref sc) = parsed_scope
                         && !doc.allows_in_scope(
                             sc,
@@ -1895,13 +1905,15 @@ async fn handle_admin_skill_action(
     let mem = Arc::clone(&state.memory);
     let action = body.action.clone();
     let now = now_epoch_ms();
-    let res = tokio::task::spawn_blocking(move || -> Result<crate::memory::store::SkillMetricRow, String> {
-        let updated = mem
-            .apply_skill_admin_action(&clean_slug, &action, now)
-            .map_err(|e| e.to_string())?;
-        let _ = registry.sync_distilled_status_on_disk(&updated.slug, updated.status);
-        Ok(updated)
-    })
+    let res = tokio::task::spawn_blocking(
+        move || -> Result<crate::memory::store::SkillMetricRow, String> {
+            let updated = mem
+                .apply_skill_admin_action(&clean_slug, &action, now)
+                .map_err(|e| e.to_string())?;
+            let _ = registry.sync_distilled_status_on_disk(&updated.slug, updated.status);
+            Ok(updated)
+        },
+    )
     .await;
 
     match res {
@@ -2005,7 +2017,9 @@ async fn handle_admin_expression_action(
     )
     .await;
     match res {
-        Ok(Ok(Some(row))) => Json(serde_json::json!({ "ok": true, "expression": row })).into_response(),
+        Ok(Ok(Some(row))) => {
+            Json(serde_json::json!({ "ok": true, "expression": row })).into_response()
+        }
         Ok(Ok(None)) => err_json(StatusCode::NOT_FOUND, "expression cue not found"),
         Ok(Err(e)) => err_json(StatusCode::BAD_REQUEST, e),
         Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),

@@ -6,8 +6,7 @@ use tempfile::tempdir;
 #[test]
 fn recall_uses_exact_ev_ref_matching_and_does_not_clobber_ev10_or_miss_multi_ref() {
     let dir = tempdir().unwrap();
-    let store =
-        ScopedMemoryStore::open_in_memory(dir.path(), ScopeFirewall::default()).unwrap();
+    let store = ScopedMemoryStore::open_in_memory(dir.path(), ScopeFirewall::default()).unwrap();
     let group = ActiveScope::group("qq", "1001").unwrap();
 
     let mut seqs = Vec::new();
@@ -176,8 +175,7 @@ fn recall_uses_exact_ev_ref_matching_and_does_not_clobber_ev10_or_miss_multi_ref
 #[test]
 fn zone3_merges_consecutive_user_turns_and_is_reply_to_bot_is_accurate() {
     let dir = tempdir().unwrap();
-    let store =
-        ScopedMemoryStore::open_in_memory(dir.path(), ScopeFirewall::default()).unwrap();
+    let store = ScopedMemoryStore::open_in_memory(dir.path(), ScopeFirewall::default()).unwrap();
     let group = ActiveScope::group("qq", "2001").unwrap();
 
     for (id, text) in [("m1", "第一句 & <script>"), ("m2", "第二句")] {
@@ -224,8 +222,7 @@ fn zone3_merges_consecutive_user_turns_and_is_reply_to_bot_is_accurate() {
 #[test]
 fn zone3_chunked_step_window_never_goes_blind_after_60_events_and_preserves_prefix() {
     let dir = tempdir().unwrap();
-    let store =
-        ScopedMemoryStore::open_in_memory(dir.path(), ScopeFirewall::default()).unwrap();
+    let store = ScopedMemoryStore::open_in_memory(dir.path(), ScopeFirewall::default()).unwrap();
     let group = ActiveScope::group("qq", "4004").unwrap();
 
     let mut seq_at_61 = 0_i64;
@@ -302,8 +299,7 @@ fn zone3_chunked_step_window_never_goes_blind_after_60_events_and_preserves_pref
 #[test]
 fn tombstone_recall_redacts_historical_wiki_blobs_and_edit_syncs_fts_safely() {
     let dir = tempdir().unwrap();
-    let store =
-        ScopedMemoryStore::open_in_memory(dir.path(), ScopeFirewall::default()).unwrap();
+    let store = ScopedMemoryStore::open_in_memory(dir.path(), ScopeFirewall::default()).unwrap();
     let group = ActiveScope::group("qq", "5005").unwrap();
 
     let seq1 = store
@@ -435,8 +431,7 @@ fn tombstone_recall_redacts_historical_wiki_blobs_and_edit_syncs_fts_safely() {
 #[test]
 fn crash_recovery_requeues_running_reminders_and_recall_cancels_tasks_atomically() {
     let dir = tempdir().unwrap();
-    let store =
-        ScopedMemoryStore::open_in_memory(dir.path(), ScopeFirewall::default()).unwrap();
+    let store = ScopedMemoryStore::open_in_memory(dir.path(), ScopeFirewall::default()).unwrap();
     let tg_group = ActiveScope::group("telegram", "100").unwrap();
     let qq_group = ActiveScope::group("qq", "200").unwrap();
 
@@ -821,8 +816,7 @@ fn rich_media_quote_and_forward_visible_in_zone3_and_recall_scrubs_multi_burst_t
     };
 
     let dir = tempdir().unwrap();
-    let store =
-        ScopedMemoryStore::open_in_memory(dir.path(), ScopeFirewall::default()).unwrap();
+    let store = ScopedMemoryStore::open_in_memory(dir.path(), ScopeFirewall::default()).unwrap();
     let group = ActiveScope::group("qq", "7777").unwrap();
 
     // 1. Pure photo (text=None), pure voice with STT transcript, and merged forward must ALL be visible in Zone 3!
@@ -1005,8 +999,7 @@ fn voice_fts_recall_multi_burst_reminder_pre_startup_quote_recall_and_edit_quote
     use crate::core::types::{AttachmentKind, AttachmentRef, ReplyContext};
 
     let dir = tempdir().unwrap();
-    let store =
-        ScopedMemoryStore::open_in_memory(dir.path(), ScopeFirewall::default()).unwrap();
+    let store = ScopedMemoryStore::open_in_memory(dir.path(), ScopeFirewall::default()).unwrap();
     let group = ActiveScope::group("qq", "8899").unwrap();
 
     // 1. Pure voice message (`text: None`, `salience: 1.0`) MUST be returned by BOTH FTS `recall` AND `intraday_highlights`!
@@ -1163,6 +1156,7 @@ fn voice_fts_recall_multi_burst_reminder_pre_startup_quote_recall_and_edit_quote
             degraded: None,
             latency_ms: 1,
             shadow: false,
+            posture: "balanced".into(),
         })
         .unwrap();
     store
@@ -1272,8 +1266,7 @@ fn chunking_preserves_people_cards_and_splits_lore_per_entry_with_priors() {
 
     // Oversized manually edited card (>600 chars) splits per bullet while keeping `- 称呼:` bound!
     let long_fact = "很长的背景描述".repeat(120);
-    let big_people =
-        format!("## @u_big\n- 称呼: 铁柱\n- 画像: 喜欢钓鱼\n- 画像: {long_fact}\n");
+    let big_people = format!("## @u_big\n- 称呼: 铁柱\n- 画像: 喜欢钓鱼\n- 画像: {long_fact}\n");
     let big_chunks = split_markdown_chunks_for_file(WikiFilename::People, &big_people);
     assert!(big_chunks.len() >= 2);
     for c in &big_chunks {
@@ -1305,8 +1298,7 @@ fn chunking_preserves_people_cards_and_splits_lore_per_entry_with_priors() {
 #[test]
 fn wiki_embedding_diff_gc_cas_toctou_and_as_of_seq_isolation() {
     let dir = tempdir().unwrap();
-    let store =
-        ScopedMemoryStore::open_in_memory(dir.path(), ScopeFirewall::default()).unwrap();
+    let store = ScopedMemoryStore::open_in_memory(dir.path(), ScopeFirewall::default()).unwrap();
     let group = ActiveScope::group("qq", "4242").unwrap();
     let fp = "test:embed:64:00000000";
 
@@ -1515,8 +1507,7 @@ fn wiki_embedding_diff_gc_cas_toctou_and_as_of_seq_isolation() {
 #[test]
 fn recall_filter_deduplicates_zone4_while_preserving_standalone_tool_index_access() {
     let dir = tempdir().unwrap();
-    let store =
-        ScopedMemoryStore::open_in_memory(dir.path(), ScopeFirewall::default()).unwrap();
+    let store = ScopedMemoryStore::open_in_memory(dir.path(), ScopeFirewall::default()).unwrap();
     let group = ActiveScope::group("qq", "5151").unwrap();
 
     let s1 = store
@@ -1551,9 +1542,7 @@ fn recall_filter_deduplicates_zone4_while_preserving_standalone_tool_index_acces
             &group.as_memory_scope(),
             WikiFilename::Index,
             CasExpectation::Unchecked,
-            &format!(
-                "# Index\n## Active Summary\n- 星际穿越是群置顶索引主题 [fact | ev:{s1}]\n"
-            ),
+            &format!("# Index\n## Active Summary\n- 星际穿越是群置顶索引主题 [fact | ev:{s1}]\n"),
             false,
         )
         .unwrap();
@@ -1631,8 +1620,7 @@ fn recall_filter_deduplicates_zone4_while_preserving_standalone_tool_index_acces
 #[test]
 fn actor_aliases_track_nickname_changes_third_person_and_spoofing_isolation() {
     let dir = tempdir().unwrap();
-    let store =
-        ScopedMemoryStore::open_in_memory(dir.path(), ScopeFirewall::default()).unwrap();
+    let store = ScopedMemoryStore::open_in_memory(dir.path(), ScopeFirewall::default()).unwrap();
     let group_a = ActiveScope::group("qq", "1001").unwrap();
     let group_b = ActiveScope::group("qq", "2002").unwrap();
 
@@ -1720,12 +1708,7 @@ fn actor_aliases_track_nickname_changes_third_person_and_spoofing_isolation() {
 
     // Third-person lookup resolves BOTH old nick ("老王") and new nick ("神秘代码男") in group A
     let hit_old = store
-        .resolve_mentioned_actors_by_alias(
-            &group_a,
-            "老王上次推荐的框架是什么",
-            &["u2".into()],
-            3,
-        )
+        .resolve_mentioned_actors_by_alias(&group_a, "老王上次推荐的框架是什么", &["u2".into()], 3)
         .unwrap();
     assert_eq!(hit_old.len(), 1);
     assert_eq!(hit_old[0].0, "u1");
@@ -1857,8 +1840,7 @@ fn readonly_knowledge_base_hot_reload_pack_mounting_and_ifc() {
         res_deploy
             .wiki_chunks
             .iter()
-            .any(|w| w.filename == "knowledge/deploy.md"
-                && w.excerpt.contains("deploy-stardust")),
+            .any(|w| w.filename == "knowledge/deploy.md" && w.excerpt.contains("deploy-stardust")),
         "expected group A deploy.md hit, got {:?}",
         res_deploy.wiki_chunks
     );
@@ -2022,8 +2004,7 @@ fn lorebook_frontmatter_triggers_secondary_and_always_work() {
 #[test]
 fn external_self_messages_appear_in_zone3_without_inflating_fatigue_or_duplicating() {
     let dir = tempfile::tempdir().unwrap();
-    let store =
-        ScopedMemoryStore::open_in_memory(dir.path(), ScopeFirewall::default()).unwrap();
+    let store = ScopedMemoryStore::open_in_memory(dir.path(), ScopeFirewall::default()).unwrap();
     let group = ActiveScope::group("qq", "591789178").unwrap();
 
     // 1. Sibling bot (e.g. Karta) message recorded passively
@@ -2074,10 +2055,9 @@ fn external_self_messages_appear_in_zone3_without_inflating_fatigue_or_duplicati
 
 #[test]
 fn zone3_compact_mode_isolates_system_notes_emits_day_markers_resolves_reply_seq_and_keeps_prefix()
- {
+{
     let dir = tempfile::tempdir().unwrap();
-    let store =
-        ScopedMemoryStore::open_in_memory(dir.path(), ScopeFirewall::default()).unwrap();
+    let store = ScopedMemoryStore::open_in_memory(dir.path(), ScopeFirewall::default()).unwrap();
     let group = ActiveScope::group("qq", "591789178").unwrap();
     let day1_2350: i64 = 1_765_295_400_000; // 2025-12-09 23:50 UTC+8
     let day2_0010: i64 = day1_2350 + 20 * 60 * 1_000; // 2025-12-10 00:10 UTC+8 (crossed midnight!)
@@ -2237,7 +2217,10 @@ fn zone3_compact_mode_isolates_system_notes_emits_day_markers_resolves_reply_seq
         "compact Zone 3 must remain strictly prefix-monotonic across appended messages"
     );
     assert_eq!(
-        turns_after[2].content.matches("<day>2025-12-10</day>").count(),
+        turns_after[2]
+            .content
+            .matches("<day>2025-12-10</day>")
+            .count(),
         1
     );
     assert!(
@@ -2335,11 +2318,98 @@ fn prune_completed_system_wakeup_jobs_preserves_recent_and_user_reminders() {
     let pruned = store
         .prune_completed_system_wakeup_jobs(cutoff, 100)
         .unwrap();
-    assert_eq!(pruned, 1, "only old completed OfflineMaintenance must be pruned");
+    assert_eq!(
+        pruned, 1,
+        "only old completed OfflineMaintenance must be pruned"
+    );
 
     let remaining = store.list_wakeup_jobs(None, None, None, 20).unwrap();
     let ids: Vec<&str> = remaining.iter().map(|j| j.job_id.as_str()).collect();
     assert!(!ids.contains(&old_maint.job_id.as_str()));
     assert!(ids.contains(&old_rem.job_id.as_str()));
     assert!(ids.contains(&recent_pro.job_id.as_str()));
+}
+
+#[test]
+fn an_older_database_gains_followup_jobs_and_gate_posture() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("old.db");
+    let open = || ScopedMemoryStore::open(&db_path, dir.path().join("w"), ScopeFirewall::default());
+    let job = |kind| NewWakeupJob {
+        kind,
+        scope: "group/qq/1".into(),
+        channel_id: "1".into(),
+        requester_id: "u1".into(),
+        effective_tier: TrustTier::Member,
+        schedule_kind: "once".into(),
+        cron_expr: None,
+        tz_spec: "UTC".into(),
+        run_at: 5_000,
+        payload_json: r#"{"text":"drink water"}"#.into(),
+        source_event_ids: vec!["e1".into()],
+        deliver_if_changed: true,
+        max_fires: 1,
+    };
+    let reminder = {
+        let store = open().unwrap();
+        store
+            .insert_wakeup_job(&job(WakeupJobKind::ReminderText), 1_000)
+            .unwrap()
+    };
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        let ddl: String = conn
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'wakeup_jobs'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let old = ddl.replace("'ProactiveFollowup',", "");
+        assert_ne!(ddl, old);
+        conn.execute_batch(&format!(
+            "CREATE TABLE kept AS SELECT * FROM wakeup_jobs;
+             DROP TABLE wakeup_jobs;
+             {old};
+             INSERT INTO wakeup_jobs SELECT * FROM kept;
+             DROP TABLE kept;
+             ALTER TABLE gate_decisions DROP COLUMN posture;"
+        ))
+        .unwrap();
+        let refused = conn.execute(
+            "UPDATE wakeup_jobs SET kind = 'ProactiveFollowup'",
+            params![],
+        );
+        assert!(refused.is_err(), "this is what the old table looked like");
+    }
+
+    for _ in 0..2 {
+        let store = open().unwrap();
+        let kept = store.list_wakeup_jobs(None, None, None, 10).unwrap();
+        let before = kept.iter().find(|j| j.job_id == reminder.job_id).unwrap();
+        assert_eq!(
+            serde_json::to_value(before).unwrap(),
+            serde_json::to_value(&reminder).unwrap()
+        );
+        store
+            .insert_wakeup_job(&job(WakeupJobKind::ProactiveFollowup), 2_000)
+            .unwrap();
+        let conn = store.lock_conn();
+        let columns: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('gate_decisions') WHERE name = 'posture'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let indexes: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master
+                 WHERE type = 'index' AND name IN ('idx_wakeup_due', 'idx_wakeup_scope_kind')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!((columns, indexes), (1, 2));
+    }
 }

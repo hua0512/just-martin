@@ -313,7 +313,8 @@ CREATE TABLE IF NOT EXISTS gate_decisions (
   latency_ms       INTEGER NOT NULL DEFAULT 0,
   shadow           INTEGER NOT NULL DEFAULT 0,      -- 1 = recorded while the bot was not allowed to speak
   label            TEXT CHECK (label IN ('respond', 'silent')),  -- Human judgement, NULL until labelled
-  labeled_at       INTEGER
+  labeled_at       INTEGER,
+  posture          TEXT NOT NULL DEFAULT 'balanced'  -- Persona's socialPosture, so each can be calibrated on its own
 );
 
 CREATE INDEX IF NOT EXISTS idx_gate_decisions_scope_ts ON gate_decisions(scope, ts);
@@ -566,6 +567,31 @@ CREATE TRIGGER IF NOT EXISTS trg_knowledge_chunks_bd BEFORE DELETE ON knowledge_
   INSERT INTO knowledge_chunks_fts(knowledge_chunks_fts, rowid, heading, text_segmented, scope, filename)
   VALUES ('delete', OLD.chunk_id, OLD.heading, OLD.text_segmented, OLD.scope, OLD.filename);
 END;
+
+-- ============================================================================
+-- 10b. Long-Term Continuity: Self-Claims & Closeness (both opt-in)
+-- ============================================================================
+-- What the bot said about itself, per scope (opt-in `selfMemory`). Kept apart from `memory_facts`,
+-- which only accepts evidence from people.
+CREATE TABLE IF NOT EXISTS self_claims (
+  claim_id        INTEGER PRIMARY KEY AUTOINCREMENT,
+  scope           TEXT NOT NULL CHECK (scope LIKE 'group/%/%' OR scope LIKE 'private/%/%'),
+  claim           TEXT NOT NULL,
+  bot_event_id    TEXT NOT NULL,                    -- The bot message it comes from
+  prompt_event_id TEXT,                             -- The message that one answered; recalling either removes the claim
+  seq             INTEGER NOT NULL,
+  said_at         INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_self_claims_scope ON self_claims(scope, said_at DESC);
+
+-- How well the bot knows someone (opt-in `closeness`). Never read by permission checks.
+CREATE TABLE IF NOT EXISTS actor_closeness (
+  scope      TEXT NOT NULL CHECK (scope LIKE 'group/%/%' OR scope LIKE 'private/%/%'),
+  actor_id   TEXT NOT NULL,
+  level      INTEGER NOT NULL DEFAULT 0 CHECK (level BETWEEN 0 AND 3),
+  updated_ts INTEGER NOT NULL,                      -- When the level last changed
+  PRIMARY KEY (scope, actor_id)
+);
 
 -- ============================================================================
 -- 11. Restart-Safe Controlled Low-Frequency Proactive Engagement State (V2)
@@ -868,6 +894,7 @@ CREATE TABLE IF NOT EXISTS wakeup_jobs (
                             'InboundWebhook',
                             'ApprovalResume',
                             'ProactiveCheckin',
+                            'ProactiveFollowup',
                             'OfflineMaintenance'
                           )
                         ),

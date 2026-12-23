@@ -20,6 +20,7 @@ aho-corasick = "1"
 async-trait = "0.1"
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio", "query"] }
 croner = { version = "5", default-features = false, features = ["std", "jiff"] }
+dom_smoothie = "0.20"
 encoding_rs = "0.8"
 flate2 = "1"
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
@@ -80,6 +81,7 @@ aho-corasick.workspace = true
 async-trait.workspace = true
 axum = { workspace = true, optional = true }
 croner.workspace = true
+dom_smoothie.workspace = true
 encoding_rs.workspace = true
 flate2 = { workspace = true, optional = true }
 futures-util.workspace = true

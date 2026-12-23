@@ -89,6 +89,10 @@ pub trait AdapterSeam: Send + Sync {
     async fn set_typing(&self, _channel_id: &str, _duration: Duration) -> Result<(), SeamError> {
         Ok(())
     }
+    /// Whether `emoji` can be shown as a reaction as is, without a substitute.
+    fn supports_reaction(&self, _emoji: &str) -> bool {
+        true
+    }
     /// Returns true when this platform supports in-place progressive message editing for long
     /// `private/*` DMs (`Telegram` / `Discord` / `WebChat`; strictly `false` on QQ/OneBot).
     fn supports_streaming_edit(&self) -> bool {
@@ -107,7 +111,10 @@ pub trait AdapterSeam: Send + Sync {
             self.platform()
         )))
     }
-    async fn fetch_group_roster(&self, _channel_id: &str) -> Result<Vec<GroupRosterMember>, SeamError> {
+    async fn fetch_group_roster(
+        &self,
+        _channel_id: &str,
+    ) -> Result<Vec<GroupRosterMember>, SeamError> {
         Err(SeamError::Adapter(format!(
             "fetch_group_roster not supported on platform `{}`",
             self.platform()
@@ -220,7 +227,11 @@ pub trait ToolExecutor: Send + Sync {
     }
 
     /// Optional post-execution taint refinement inspected from tool output (e.g. non-Owner `memory_recall`).
-    fn extra_observation_taint(&self, _tool_name: &str, _output: &str) -> martin_kernel::TaintFlags {
+    fn extra_observation_taint(
+        &self,
+        _tool_name: &str,
+        _output: &str,
+    ) -> martin_kernel::TaintFlags {
         martin_kernel::TaintFlags::CLEAN
     }
 

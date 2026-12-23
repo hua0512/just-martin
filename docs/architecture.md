@@ -31,7 +31,7 @@ Every incoming message frame flows through up to three compute tiers:
 
 1. **System 0 — Deterministic Rust Core (`0 ms`, `$0`)**
    - `ScopeFirewall` enforces scope boundaries, trust tiers (`Owner`, `Trusted`, `Member`, `Unknown`), anti-SSRF URL validation, and XML/prompt-injection isolation.
-   - `DebounceScheduler` coalesces rapid burst messages into an `EventFrame` and triggers barge-in cancellation if new messages invalidate an in-flight fast turn.
+   - `ChannelScheduler` coalesces burst messages into an `EventFrame`. A message meant for the bot that already says something (DM, `@bot`, reply to the bot) starts its turn after 0.4 s; a bare `@bot`, album or forwarded batch waits 2.2–3.2 s for the rest; group chatter waits 1.5 s, or 3.2 s for a fragment from someone mid-burst. If the speaker keeps typing, barge-in cancels the draft and restarts the turn with the full text. Each `draft_discarded` log line carries running totals, because discarded drafts still cost tokens.
    - `SingleActorLoopGuard` suppresses bot-vs-bot or spam ping-pong loops.
    - `AffectStateMachine` updates deterministic discrete `RoomTempo` and `ActorStance` without LLM calls.
    - System 0 chat slash commands (`/status`, `/mute`, `/unmute`, `/model`, `/dream`, `/approve`, `/reject`) terminate before any model call.
@@ -75,10 +75,12 @@ All external I/O sits behind explicit async traits in `src/core/seams.rs`:
 
 `AgentRuntime` (`src/runtime/`) manages reversible background loops:
 
-- **Unified `WakeupBus`**: Persists one-shot reminders, recurring cron jobs (DST-aware via `jiff` + `croner`), webhook triggers, and maintenance jobs in SQLite `wakeup_jobs`.
+- **Unified `WakeupBus`**: Persists one-shot reminders, recurring cron jobs (DST-aware via `jiff` + `croner`), webhook triggers, follow-ups, and maintenance jobs in SQLite `wakeup_jobs`.
 - **Offline `DreamingRunner`**: Periodically consolidates high-salience and sampled unflagged windows into scoped Markdown wikis, bi-temporal `memory_facts`, auto-mined group jargon, quorum expression cues, and distilled `SKILL.md` skills.
 - **Embedding Indexer**: Backfills Stage B embeddings for wiki chunks, facts, MCP tools, and stickers.
-- **Proactive Poller**: Optional low-frequency idle check-ins with quiet hours and zero-cost grounding.
+- **Proactive Poller**: Optional low-frequency idle check-ins. Stage 1 picks a reason to speak (follow up, share something of its own, spark a topic) or silence; the message is only written when speaking is at least 65% likely. Idle time, cooldown and quiet hours can differ per persona and scope.
+- **Follow-Ups**: With `"followup"` in `initiativePolicy.proactive.modes`, Dreaming notes the plans people mention and schedules one `ProactiveFollowup` job for each. The job asks once how it went, or is dropped if the subject already came up.
+- **Voiced Workflows**: With `initiativePolicy.voiceWorkflows`, a scheduled workflow's result is retold in the character's voice. If that fails, or changes a link, the plain summary is sent. In a group that is somber the run waits. A result counts as delivered, for `deliver_if_changed`, only once it was actually sent.
 - **Replannable Slow-Task Delivery Gate**: When a background task finishes after newer group messages have arrived (`> 3s` and `>= 2` messages), injects a brief conversational bridge or replans delivery.
 
 ## Rust Public Library API

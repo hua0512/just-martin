@@ -11,12 +11,12 @@
 
 use crate::core::types::{ActiveScope, TrustTier};
 use crate::memory::store::{NewWakeupJob, ScopedMemoryStore, WakeupJobKind};
+use axum::Json;
 use axum::body::Bytes;
 use axum::extract::{Path, State};
 use axum::http::header::HOST;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::Json;
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
@@ -172,7 +172,9 @@ impl WebhookVerifyError {
             Self::InvalidTimestamp => "invalid X-Martin-Timestamp header",
             Self::TimestampSkewExceeded => "webhook timestamp outside +/-300s skew window",
             Self::MissingSignature => "missing X-Martin-Signature header",
-            Self::InvalidSignatureFormat => "invalid X-Martin-Signature format (expected sha256=<64-hex>)",
+            Self::InvalidSignatureFormat => {
+                "invalid X-Martin-Signature format (expected sha256=<64-hex>)"
+            }
             Self::SignatureMismatch => "webhook HMAC-SHA256 signature verification failed",
             Self::ReplayDetected => "duplicate webhook replay rejected within 10m nonce window",
         }

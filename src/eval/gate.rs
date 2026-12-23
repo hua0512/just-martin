@@ -640,6 +640,7 @@ mod tests {
             latency_ms: id as u64 * 10,
             shadow: true,
             label: label.map(str::to_string),
+            posture: "balanced".into(),
         }
     }
 
@@ -668,6 +669,7 @@ mod tests {
                 latency_ms: 40,
                 shadow: true,
                 label: Some(if i < 8 { "respond" } else { "silent" }.into()),
+                posture: "balanced".into(),
             });
         }
         for i in 40..80 {
@@ -690,6 +692,7 @@ mod tests {
                 latency_ms: 40,
                 shadow: true,
                 label: Some(if i < 42 { "respond" } else { "silent" }.into()),
+                posture: "balanced".into(),
             });
         }
         let fit = GateCalibrationFit::from_rows(&rows, 30);

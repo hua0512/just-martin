@@ -328,8 +328,16 @@ mod tests {
                 .is_err()
         );
         assert!(guest_cap.authorize_write(&MemoryScope::SelfPublic).is_err());
-        assert!(guest_cap.authorize_read(&MemoryScope::OwnerCanonical).is_err());
-        assert!(guest_cap.authorize_write(&MemoryScope::OwnerCanonical).is_err());
+        assert!(
+            guest_cap
+                .authorize_read(&MemoryScope::OwnerCanonical)
+                .is_err()
+        );
+        assert!(
+            guest_cap
+                .authorize_write(&MemoryScope::OwnerCanonical)
+                .is_err()
+        );
     }
 
     #[test]
@@ -340,8 +348,16 @@ mod tests {
 
         let owner_dm_cap = auth.authorize(owner_dm, "owner_1", TrustTier::Member);
         assert!(owner_dm_cap.can_access_owner_canonical());
-        assert!(owner_dm_cap.authorize_read(&MemoryScope::OwnerCanonical).is_ok());
-        assert!(owner_dm_cap.authorize_write(&MemoryScope::OwnerCanonical).is_ok());
+        assert!(
+            owner_dm_cap
+                .authorize_read(&MemoryScope::OwnerCanonical)
+                .is_ok()
+        );
+        assert!(
+            owner_dm_cap
+                .authorize_write(&MemoryScope::OwnerCanonical)
+                .is_ok()
+        );
         assert!(
             owner_dm_cap
                 .allowed_read_scopes_with_owner()
@@ -351,8 +367,16 @@ mod tests {
         // Even the Owner speaking inside a group/* scope is physically blocked!
         let owner_in_group = auth.authorize(group_a, "owner_1", TrustTier::Owner);
         assert!(!owner_in_group.can_access_owner_canonical());
-        assert!(owner_in_group.authorize_read(&MemoryScope::OwnerCanonical).is_err());
-        assert!(owner_in_group.authorize_write(&MemoryScope::OwnerCanonical).is_err());
+        assert!(
+            owner_in_group
+                .authorize_read(&MemoryScope::OwnerCanonical)
+                .is_err()
+        );
+        assert!(
+            owner_in_group
+                .authorize_write(&MemoryScope::OwnerCanonical)
+                .is_err()
+        );
 
         // Non-Owner guest DM is physically blocked even if adapter spoofs declared_tier=Owner
         // OR even if an Owner actor_id somehow interacts in a non-Owner DM scope!
@@ -360,20 +384,44 @@ mod tests {
         let spoofed_guest = auth.authorize(guest_dm.clone(), "guest_9", TrustTier::Owner);
         assert_eq!(spoofed_guest.effective_tier(), TrustTier::Trusted);
         assert!(!spoofed_guest.can_access_owner_canonical());
-        assert!(spoofed_guest.authorize_read(&MemoryScope::OwnerCanonical).is_err());
-        assert!(spoofed_guest.authorize_write(&MemoryScope::OwnerCanonical).is_err());
+        assert!(
+            spoofed_guest
+                .authorize_read(&MemoryScope::OwnerCanonical)
+                .is_err()
+        );
+        assert!(
+            spoofed_guest
+                .authorize_write(&MemoryScope::OwnerCanonical)
+                .is_err()
+        );
 
         let owner_in_guest_dm = auth.authorize(guest_dm, "owner_1", TrustTier::Member);
         assert!(!owner_in_guest_dm.can_access_owner_canonical());
-        assert!(owner_in_guest_dm.authorize_read(&MemoryScope::OwnerCanonical).is_err());
-        assert!(owner_in_guest_dm.authorize_write(&MemoryScope::OwnerCanonical).is_err());
+        assert!(
+            owner_in_guest_dm
+                .authorize_read(&MemoryScope::OwnerCanonical)
+                .is_err()
+        );
+        assert!(
+            owner_in_guest_dm
+                .authorize_write(&MemoryScope::OwnerCanonical)
+                .is_err()
+        );
 
         // Embedded local WebChat `private/webui/owner` IS authorized.
         let webui_owner = ActiveScope::private("webui", "owner").unwrap();
         let webui_cap = auth.authorize(webui_owner, "owner", TrustTier::Member);
         assert_eq!(webui_cap.effective_tier(), TrustTier::Owner);
         assert!(webui_cap.can_access_owner_canonical());
-        assert!(webui_cap.authorize_read(&MemoryScope::OwnerCanonical).is_ok());
-        assert!(webui_cap.authorize_write(&MemoryScope::OwnerCanonical).is_ok());
+        assert!(
+            webui_cap
+                .authorize_read(&MemoryScope::OwnerCanonical)
+                .is_ok()
+        );
+        assert!(
+            webui_cap
+                .authorize_write(&MemoryScope::OwnerCanonical)
+                .is_ok()
+        );
     }
 }

@@ -61,10 +61,7 @@ pub fn base64_encode(input: &[u8]) -> String {
 
 /// Pure-Rust RFC 4648 standard base64 decoder.
 pub fn base64_decode(raw: &str) -> Result<Vec<u8>, String> {
-    let cleaned: Vec<u8> = raw
-        .bytes()
-        .filter(|b| !b.is_ascii_whitespace())
-        .collect();
+    let cleaned: Vec<u8> = raw.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
     if !cleaned.len().is_multiple_of(4) {
         return Err("invalid base64 length".to_string());
     }
@@ -105,7 +102,9 @@ pub fn sanitize_sandbox_rel_path(raw: &str) -> Result<PathBuf, String> {
         return Err("sandbox path must be 1..=240 chars".to_string());
     }
     if trimmed.contains('\0') || trimmed.contains('\\') || trimmed.contains(':') {
-        return Err("sandbox path contains forbidden control, backslash, or drive characters".to_string());
+        return Err(
+            "sandbox path contains forbidden control, backslash, or drive characters".to_string(),
+        );
     }
     if trimmed.starts_with('/') {
         return Err("sandbox path must be strictly relative to /workspace".to_string());
@@ -146,7 +145,9 @@ pub fn sanitize_sandbox_rel_path(raw: &str) -> Result<PathBuf, String> {
 /// Ensures the per-scope sandbox workspace directory `<root>/<scope_hash>/workspace` exists and
 /// returns its canonicalized absolute path.
 pub fn ensure_scoped_workspace_dir(root: &Path, scope: &ActiveScope) -> Result<PathBuf, String> {
-    let ws = root.join(scope_artifact_hash(&scope.to_key())).join("workspace");
+    let ws = root
+        .join(scope_artifact_hash(&scope.to_key()))
+        .join("workspace");
     fs::create_dir_all(&ws).map_err(|e| format!("failed to create sandbox workspace: {e}"))?;
     fs::canonicalize(&ws).map_err(|e| format!("failed to canonicalize sandbox workspace: {e}"))
 }
@@ -178,7 +179,9 @@ pub fn resolve_confined_workspace_path(
             let meta = fs::symlink_metadata(&cur)
                 .map_err(|e| format!("sandbox file `{rel_path}` not accessible: {e}"))?;
             if meta.file_type().is_symlink() {
-                return Err("sandbox path escaped or referenced symlink inside workspace".to_string());
+                return Err(
+                    "sandbox path escaped or referenced symlink inside workspace".to_string(),
+                );
             }
         }
         let canon = fs::canonicalize(&cur)
@@ -210,10 +213,8 @@ pub fn resolve_confined_workspace_path(
                         );
                     }
                     if !meta.file_type().is_dir() {
-                        return Err(
-                            "sandbox write parent segment exists and is not a directory"
-                                .to_string(),
-                        );
+                        return Err("sandbox write parent segment exists and is not a directory"
+                            .to_string());
                     }
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -249,9 +250,7 @@ pub fn resolve_confined_workspace_path(
                     );
                 }
                 if !meta.file_type().is_file() {
-                    return Err(
-                        "sandbox write target exists and is not a regular file".to_string(),
-                    );
+                    return Err("sandbox write target exists and is not a regular file".to_string());
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -393,7 +392,11 @@ impl LocalDockerSandbox {
 }
 
 fn truncate_bytes_utf8(bytes: &[u8], cap: usize) -> String {
-    let slice = if bytes.len() > cap { &bytes[..cap] } else { bytes };
+    let slice = if bytes.len() > cap {
+        &bytes[..cap]
+    } else {
+        bytes
+    };
     let mut s = String::from_utf8_lossy(slice).into_owned();
     if bytes.len() > cap {
         s.push_str("\n...[truncated]");
@@ -410,10 +413,11 @@ impl SandboxSeam for LocalDockerSandbox {
     async fn exec(&self, req: SandboxExecRequest) -> Result<SandboxExecOutput, SeamError> {
         let root = self.cfg.workspace_root.clone();
         let scope = req.scope.clone();
-        let ws_canon = tokio::task::spawn_blocking(move || ensure_scoped_workspace_dir(&root, &scope))
-            .await
-            .map_err(|e| SeamError::Adapter(format!("sandbox workspace join error: {e}")))?
-            .map_err(SeamError::Adapter)?;
+        let ws_canon =
+            tokio::task::spawn_blocking(move || ensure_scoped_workspace_dir(&root, &scope))
+                .await
+                .map_err(|e| SeamError::Adapter(format!("sandbox workspace join error: {e}")))?
+                .map_err(SeamError::Adapter)?;
 
         let container_name = format!("jm-sbx-{}", uuid::Uuid::new_v4().simple());
         let argv = build_named_docker_run_args(
@@ -675,8 +679,11 @@ impl SandboxSeam for RemoteCloudSandbox {
     }
 
     async fn exec(&self, req: SandboxExecRequest) -> Result<SandboxExecOutput, SeamError> {
-        if req.command.trim().is_empty() || req.command.chars().count() > MAX_SANDBOX_COMMAND_CHARS {
-            return Err(SeamError::Adapter("sandbox command must be 1..=16384 chars".into()));
+        if req.command.trim().is_empty() || req.command.chars().count() > MAX_SANDBOX_COMMAND_CHARS
+        {
+            return Err(SeamError::Adapter(
+                "sandbox command must be 1..=16384 chars".into(),
+            ));
         }
         if req.network == SandboxNetworkPolicy::Bridge && !self.cfg.allow_owner_network_egress {
             return Err(SeamError::Adapter(
@@ -776,13 +783,15 @@ impl SandboxSeam for RemoteCloudSandbox {
                 .json()
                 .await
                 .map_err(|e| SeamError::Adapter(format!("cloud sandbox read invalid JSON: {e}")))?;
-            let b64 = val["contentBase64"]
-                .as_str()
-                .ok_or_else(|| SeamError::Adapter("cloud sandbox response missing contentBase64".into()))?;
+            let b64 = val["contentBase64"].as_str().ok_or_else(|| {
+                SeamError::Adapter("cloud sandbox response missing contentBase64".into())
+            })?;
             let bytes = base64_decode(b64)
                 .map_err(|e| SeamError::Adapter(format!("cloud sandbox invalid base64: {e}")))?;
             if bytes.len() > cap {
-                return Err(SeamError::Adapter(format!("sandbox file exceeds {cap} byte cap")));
+                return Err(SeamError::Adapter(format!(
+                    "sandbox file exceeds {cap} byte cap"
+                )));
             }
             Ok(bytes)
         };
@@ -865,9 +874,7 @@ where
         "docker" | "local-docker" => {
             let dc = LocalDockerSandboxConfig {
                 workspace_root: PathBuf::from(
-                    cfg.workspace_root
-                        .as_deref()
-                        .unwrap_or("data/sandboxes"),
+                    cfg.workspace_root.as_deref().unwrap_or("data/sandboxes"),
                 ),
                 image: cfg
                     .image_or_template
@@ -894,14 +901,14 @@ where
                 .map(str::trim)
                 .filter(|s| !s.is_empty())?
                 .to_string();
-            let api_key_env = cfg
-                .api_key_env
-                .as_deref()
-                .unwrap_or(if flavor == CloudSandboxFlavor::E2b {
-                    "E2B_API_KEY"
-                } else {
-                    "DAYTONA_API_KEY"
-                });
+            let api_key_env =
+                cfg.api_key_env
+                    .as_deref()
+                    .unwrap_or(if flavor == CloudSandboxFlavor::E2b {
+                        "E2B_API_KEY"
+                    } else {
+                        "DAYTONA_API_KEY"
+                    });
             let api_key = get_env(api_key_env).unwrap_or_default();
             if api_key.trim().is_empty() {
                 tracing::warn!(
@@ -955,10 +962,16 @@ mod tests {
             "--cpus=1.00",
             "--network=none",
         ] {
-            assert!(argv.iter().any(|a| a == flag), "missing flag {flag} in {argv:?}");
+            assert!(
+                argv.iter().any(|a| a == flag),
+                "missing flag {flag} in {argv:?}"
+            );
         }
         // Bridge egress rejected when allow_owner_network_egress == false!
-        assert!(build_docker_run_args(&cfg, &ws, SandboxNetworkPolicy::Bridge, "curl https://x").is_err());
+        assert!(
+            build_docker_run_args(&cfg, &ws, SandboxNetworkPolicy::Bridge, "curl https://x")
+                .is_err()
+        );
 
         // Path traversal & hidden secret files blocked!
         assert!(sanitize_sandbox_rel_path("../etc/passwd").is_err());

@@ -237,9 +237,9 @@ pub fn normalize_jargon_term(raw: &str) -> Option<String> {
         return None;
     }
     // Reject pure numbers/punctuation (e.g. "1234", "???")
-    let has_meaningful = collapsed
-        .chars()
-        .any(|c| c.is_alphabetic() || (!c.is_ascii() && !c.is_whitespace() && !c.is_ascii_punctuation()));
+    let has_meaningful = collapsed.chars().any(|c| {
+        c.is_alphabetic() || (!c.is_ascii() && !c.is_whitespace() && !c.is_ascii_punctuation())
+    });
     if !has_meaningful {
         return None;
     }
@@ -254,7 +254,13 @@ pub fn normalize_jargon_term(raw: &str) -> Option<String> {
 pub fn sanitize_jargon_meaning(raw: &str) -> Option<String> {
     let single_line: String = raw
         .chars()
-        .map(|c| if c == '\n' || c == '\r' || c == '\t' { ' ' } else { c })
+        .map(|c| {
+            if c == '\n' || c == '\r' || c == '\t' {
+                ' '
+            } else {
+                c
+            }
+        })
         .filter(|&c| !c.is_control())
         .collect::<String>()
         .split_whitespace()
@@ -428,11 +434,7 @@ pub fn apply_dreaming_jargon_patches_in_conn(
             summary.rejected += 1;
             continue;
         };
-        let display_term = cand
-            .term
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ");
+        let display_term = cand.term.split_whitespace().collect::<Vec<_>>().join(" ");
         let Some(meaning) = sanitize_jargon_meaning(&cand.meaning) else {
             summary.rejected += 1;
             continue;
@@ -741,7 +743,10 @@ pub fn scrub_jargon_for_event_in_conn(
         }
 
         if rem_obs == 0 {
-            conn.execute("DELETE FROM scope_jargon WHERE jargon_id = ?1", params![jid])?;
+            conn.execute(
+                "DELETE FROM scope_jargon WHERE jargon_id = ?1",
+                params![jid],
+            )?;
             touched += 1;
             continue;
         }
@@ -933,9 +938,7 @@ pub fn update_scope_jargon_admin_conn(
     let Some((cur_status, cur_meaning)) = existing else {
         return Ok(false);
     };
-    let next_status = status
-        .map(|s| s.as_str().to_string())
-        .unwrap_or(cur_status);
+    let next_status = status.map(|s| s.as_str().to_string()).unwrap_or(cur_status);
     let next_meaning = match meaning {
         Some(raw) => sanitize_jargon_meaning(raw).ok_or_else(|| {
             MemoryError::PolicyViolation(

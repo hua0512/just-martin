@@ -66,7 +66,6 @@ pub struct TurnTraceRow {
 }
 
 impl ScopedMemoryStore {
-
     pub fn load_room_tempo(
         &self,
         scope: &ActiveScope,
@@ -191,8 +190,8 @@ impl ScopedMemoryStore {
     pub fn record_gate_decision(&self, rec: &GateDecisionRecord) -> Result<i64, MemoryError> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         conn.execute(
-            "INSERT INTO gate_decisions (ts, scope, frame_id, primary_event_id, event_ids_json, provider, model_action, final_action, model_prob, entropy, raw_probs_json, gate_bias, mentions_bot, degraded, latency_ms, shadow)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+            "INSERT INTO gate_decisions (ts, scope, frame_id, primary_event_id, event_ids_json, provider, model_action, final_action, model_prob, entropy, raw_probs_json, gate_bias, mentions_bot, degraded, latency_ms, shadow, posture)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
             params![
                 rec.ts,
                 rec.scope_key,
@@ -210,6 +209,7 @@ impl ScopedMemoryStore {
                 rec.degraded,
                 rec.latency_ms as i64,
                 rec.shadow,
+                rec.posture,
             ],
         )?;
         Ok(conn.last_insert_rowid())
@@ -375,7 +375,7 @@ impl ScopedMemoryStore {
         Ok(rows)
     }
 
-    /// Mirrors one scope's persona drift counter and pending `[CORRECTIVE]` rule into SQLite.
+    /// Mirrors one scope's persona drift counter and pending corrective rule into SQLite.
     pub fn save_persona_drift_state(
         &self,
         scope_key: &str,
@@ -775,7 +775,7 @@ impl ScopedMemoryStore {
                     CASE WHEN e.reply_to_id IS NOT NULL AND (
                         EXISTS(SELECT 1 FROM events r WHERE r.scope = e.scope AND r.event_id = e.reply_to_id AND r.recalled_at IS NOT NULL)
                         OR EXISTS(SELECT 1 FROM recall_tombstones rt WHERE rt.scope = e.scope AND rt.event_id = e.reply_to_id)
-                    ) THEN 1 ELSE 0 END
+                    ) THEN 1 ELSE 0 END, e.ts
              FROM events e
              WHERE e.scope = ?1 AND e.seq <= ?2 AND e.event_type = 'message'
                AND e.recalled_at IS NULL
@@ -787,7 +787,7 @@ impl ScopedMemoryStore {
                     CASE WHEN e.reply_to_id IS NOT NULL AND (
                         EXISTS(SELECT 1 FROM events r WHERE r.scope = e.scope AND r.event_id = e.reply_to_id AND r.recalled_at IS NOT NULL)
                         OR EXISTS(SELECT 1 FROM recall_tombstones rt WHERE rt.scope = e.scope AND rt.event_id = e.reply_to_id)
-                    ) THEN 1 ELSE 0 END
+                    ) THEN 1 ELSE 0 END, e.ts
              FROM events e
              WHERE e.scope = ?1 AND e.seq > ?2 AND e.event_type = 'message'
                AND e.recalled_at IS NULL
@@ -806,6 +806,7 @@ impl ScopedMemoryStore {
                 let payload_json: String = r.get(6)?;
                 let reply_to_id: Option<String> = r.get(7)?;
                 let reply_recalled: i64 = r.get(8)?;
+                let ts: i64 = r.get(9)?;
                 let (atts, mut rc, fc, _) = parse_rich_payload(&payload_json);
                 if reply_recalled != 0
                     && let Some(rid) = reply_to_id.as_deref()
@@ -832,6 +833,7 @@ impl ScopedMemoryStore {
                     actor_name,
                     trust_tier,
                     salience,
+                    ts,
                     text,
                 }))
             };
@@ -1178,8 +1180,7 @@ impl ScopedMemoryStore {
             }
         }
 
-        let sources_json =
-            serde_json::to_string(&all_sources).unwrap_or_else(|_| "[]".to_string());
+        let sources_json = serde_json::to_string(&all_sources).unwrap_or_else(|_| "[]".to_string());
         let mentions_json =
             serde_json::to_string(&spec.mention_targets).unwrap_or_else(|_| "[]".to_string());
         tx.execute(
@@ -1603,8 +1604,7 @@ impl ScopedMemoryStore {
 
         let eff_tz = match spec.new_tz_spec.as_deref() {
             Some(tz) => {
-                crate::skills::cron::resolve_timezone(tz)
-                    .map_err(MemoryError::PolicyViolation)?;
+                crate::skills::cron::resolve_timezone(tz).map_err(MemoryError::PolicyViolation)?;
                 tz.to_string()
             }
             None => row.tz_spec.clone(),
@@ -2385,9 +2385,8 @@ pub(in crate::memory) fn list_turn_traces_conn(
             } else {
                 0.0
             };
-            let parse_vec = |s: String| -> Vec<String> {
-                serde_json::from_str(&s).unwrap_or_default()
-            };
+            let parse_vec =
+                |s: String| -> Vec<String> { serde_json::from_str(&s).unwrap_or_default() };
             Ok(TurnTraceRow {
                 trace_id: r.get(0)?,
                 ts: r.get(1)?,
@@ -2425,7 +2424,7 @@ pub(in crate::memory) fn list_gate_decisions_conn(
 ) -> Result<Vec<GateDecisionRow>, MemoryError> {
     let mut stmt = conn.prepare(
         "SELECT decision_id, ts, scope, provider, model_action, final_action, model_prob,
-                entropy, raw_probs_json, gate_bias, mentions_bot, degraded, latency_ms, shadow, label
+                entropy, raw_probs_json, gate_bias, mentions_bot, degraded, latency_ms, shadow, label, posture
          FROM gate_decisions ORDER BY decision_id ASC",
     )?;
     let rows = stmt
@@ -2449,6 +2448,7 @@ pub(in crate::memory) fn list_gate_decisions_conn(
                 latency_ms: r.get::<_, i64>(12)?.max(0) as u64,
                 shadow: r.get(13)?,
                 label: r.get(14)?,
+                posture: r.get(15)?,
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;
@@ -2521,12 +2521,7 @@ pub(in crate::memory) fn sample_unlabeled_gate_decisions_conn(
                 let rendered = if atts.is_empty() && rc.is_none() && fc.is_none() {
                     text_opt
                 } else {
-                    render_event_plain_summary(
-                        text_opt.as_deref(),
-                        &atts,
-                        rc.as_ref(),
-                        fc.as_ref(),
-                    )
+                    render_event_plain_summary(text_opt.as_deref(), &atts, rc.as_ref(), fc.as_ref())
                 };
                 if let Some(text) = rendered {
                     messages.push(GateSampleMessage { speaker, text });
@@ -2550,4 +2545,3 @@ pub(in crate::memory) fn sample_unlabeled_gate_decisions_conn(
     }
     Ok(out)
 }
-

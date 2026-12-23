@@ -349,7 +349,10 @@ impl StickerEngine {
         }
     }
 
-    pub fn with_telemetry(mut self, telemetry: Option<Arc<crate::telemetry::TelemetrySink>>) -> Self {
+    pub fn with_telemetry(
+        mut self,
+        telemetry: Option<Arc<crate::telemetry::TelemetrySink>>,
+    ) -> Self {
         self.telemetry = telemetry;
         self
     }

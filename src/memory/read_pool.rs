@@ -440,29 +440,32 @@ impl WebReadPool {
                  LIMIT ?4",
             )?;
             let recent = r_stmt
-                .query_map(params![start_day, scope_param, role_param, clamped_limit], |r| {
-                    Ok(UsageLogRow {
-                        id: r.get(0)?,
-                        ts: r.get(1)?,
-                        day_utc: r.get(2)?,
-                        run_id: r.get(3)?,
-                        scope: r.get(4)?,
-                        call_purpose: r.get(5)?,
-                        role: r.get(6)?,
-                        profile_id: r.get(7)?,
-                        model: r.get(8)?,
-                        input_tokens: r.get(9)?,
-                        cached_tokens: r.get(10)?,
-                        cache_write_tokens: r.get(11)?,
-                        output_tokens: r.get(12)?,
-                        cache_hit_pct: r.get(13)?,
-                        latency_ms: r.get(14)?,
-                        post_debounce_ms: r.get(15)?,
-                        gate_action: r.get(16)?,
-                        est_cost_micro_usd: r.get(17)?,
-                        status: r.get(18)?,
-                    })
-                })?
+                .query_map(
+                    params![start_day, scope_param, role_param, clamped_limit],
+                    |r| {
+                        Ok(UsageLogRow {
+                            id: r.get(0)?,
+                            ts: r.get(1)?,
+                            day_utc: r.get(2)?,
+                            run_id: r.get(3)?,
+                            scope: r.get(4)?,
+                            call_purpose: r.get(5)?,
+                            role: r.get(6)?,
+                            profile_id: r.get(7)?,
+                            model: r.get(8)?,
+                            input_tokens: r.get(9)?,
+                            cached_tokens: r.get(10)?,
+                            cache_write_tokens: r.get(11)?,
+                            output_tokens: r.get(12)?,
+                            cache_hit_pct: r.get(13)?,
+                            latency_ms: r.get(14)?,
+                            post_debounce_ms: r.get(15)?,
+                            gate_action: r.get(16)?,
+                            est_cost_micro_usd: r.get(17)?,
+                            status: r.get(18)?,
+                        })
+                    },
+                )?
                 .collect::<Result<Vec<_>, _>>()?;
 
             Ok(UsageQueryResult {
@@ -789,7 +792,9 @@ impl WebReadPool {
         scope_filter: Option<&str>,
         limit: usize,
     ) -> Result<Vec<crate::memory::store::ArtifactRow>, MemoryError> {
-        self.with_readonly(|conn| crate::memory::store::list_artifacts_conn(conn, scope_filter, limit))
+        self.with_readonly(|conn| {
+            crate::memory::store::list_artifacts_conn(conn, scope_filter, limit)
+        })
     }
 
     pub fn query_skill_metrics(
@@ -832,8 +837,9 @@ mod tests {
         let dir = tempdir().unwrap();
         let db_path = dir.path().join("martin.db");
         let wiki_root = dir.path().join("wiki");
-        let store =
-            Arc::new(ScopedMemoryStore::open(&db_path, &wiki_root, ScopeFirewall::default()).unwrap());
+        let store = Arc::new(
+            ScopedMemoryStore::open(&db_path, &wiki_root, ScopeFirewall::default()).unwrap(),
+        );
 
         let pool = WebReadPool::open(Arc::clone(&store)).unwrap();
         assert!(pool.has_dedicated_readonly_conns());

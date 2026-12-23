@@ -5,6 +5,7 @@ pub mod jargon;
 pub mod knowledge_store;
 pub mod mcp_store;
 pub mod media_store;
+pub(crate) mod plans;
 pub mod read_pool;
 pub mod sticker_store;
 pub mod store;

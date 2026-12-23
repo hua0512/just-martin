@@ -191,7 +191,9 @@ impl TtsSeam for HttpTtsSeam {
             }
             .to_string();
             // Rough conservative duration estimate (~16 chars/sec) when container header isn't parsed.
-            let est_secs = ((clipped_text.chars().count() as f64) / 14.0).ceil().clamp(1.0, 120.0) as u32;
+            let est_secs = ((clipped_text.chars().count() as f64) / 14.0)
+                .ceil()
+                .clamp(1.0, 120.0) as u32;
             Ok(TtsOutput {
                 provider_used: self.cfg.profile_id.clone(),
                 audio_bytes: bytes,
@@ -308,7 +310,9 @@ where
         let Some(protocol) = TtsProtocol::parse(&resolved.kind) else {
             continue;
         };
-        let model = resolved.model.unwrap_or_else(|| "gpt-4o-mini-tts".to_string());
+        let model = resolved
+            .model
+            .unwrap_or_else(|| "gpt-4o-mini-tts".to_string());
         let http_cfg = HttpTtsConfig {
             profile_id: id,
             protocol,

@@ -1500,6 +1500,10 @@ impl AdapterSeam for OneBotV11Adapter {
         "qq"
     }
 
+    fn supports_reaction(&self, emoji: &str) -> bool {
+        qq_face_for_emoji(emoji).is_some()
+    }
+
     async fn send(&self, action: OutboundAction) -> Result<Option<String>, SeamError> {
         match action {
             OutboundAction::Text {
@@ -1894,7 +1898,10 @@ impl AdapterSeam for OneBotV11Adapter {
         }
     }
 
-    async fn fetch_group_roster(&self, channel_id: &str) -> Result<Vec<GroupRosterMember>, SeamError> {
+    async fn fetch_group_roster(
+        &self,
+        channel_id: &str,
+    ) -> Result<Vec<GroupRosterMember>, SeamError> {
         let resp = self
             .call_action(
                 "get_group_member_list",
@@ -2033,8 +2040,9 @@ impl AdapterSeam for OneBotV11Adapter {
                     "OneBot get_file base64 payload exceeds {max_bytes}-byte limit"
                 )));
             }
-            let bytes = decode_base64(b64)
-                .ok_or_else(|| SeamError::Adapter("invalid base64 from OneBot get_file".to_string()))?;
+            let bytes = decode_base64(b64).ok_or_else(|| {
+                SeamError::Adapter("invalid base64 from OneBot get_file".to_string())
+            })?;
             if bytes.is_empty() {
                 return Ok(None);
             }
@@ -3090,14 +3098,19 @@ fn now_ms() -> i64 {
         .as_millis() as i64
 }
 
-fn map_emoji_to_qq_face(emoji: &str) -> &'static str {
+/// QQ face ID for `emoji`, or `None` when QQ has no matching face.
+fn qq_face_for_emoji(emoji: &str) -> Option<&'static str> {
     match emoji {
-        "👍" => "76",
-        "❤️" | "❤" => "66",
-        "😂" | "🤣" => "182",
-        "👀" => "289",
-        _ => "76",
+        "👍" => Some("76"),
+        "❤️" | "❤" => Some("66"),
+        "😂" | "🤣" => Some("182"),
+        "👀" => Some("289"),
+        _ => None,
     }
+}
+
+fn map_emoji_to_qq_face(emoji: &str) -> &'static str {
+    qq_face_for_emoji(emoji).unwrap_or("76")
 }
 
 #[cfg(test)]

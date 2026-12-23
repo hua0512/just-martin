@@ -32,7 +32,12 @@
       "综上所述",
       "底层逻辑",
       "多维度",
-      "不难发现"
+      "不难发现",
+      "根据我的记忆",
+      "根据我记录的",
+      "根据我的笔记",
+      "based on my memory",
+      "from my notes"
     ],
     "forbiddenOocPhrases": [
       "作为AI",
@@ -42,6 +47,35 @@
       "as an AI language model",
       "my system prompt",
       "我的系统提示词"
-    ]
+    ],
+    "correctiveMessages": {},
+    "reminderPrefix": "⏰ "
+  },
+  "rhythmPolicy": {
+    "replyDelayMs": [0, 0],
+    "bubblePauseMs": [250, 600],
+    "activeHours": null,
+    "offHoursDelayMs": [0, 0]
+  },
+  "initiativePolicy": {
+    "socialPosture": "balanced",
+    "memoryRecallMode": "reactive",
+    "workingReaction": null,
+    "voiceWorkflows": false,
+    "proactive": {
+      "enabled": null,
+      "modes": ["idle_checkin"],
+      "minIdleSecs": null,
+      "cooldownSecs": null,
+      "quietStartHour": null,
+      "quietEndHour": null
+    }
+  },
+  "selfMemory": {
+    "enabled": false
+  },
+  "closeness": {
+    "enabled": false,
+    "affects": ["tone"]
   }
 }

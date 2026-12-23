@@ -370,7 +370,11 @@ impl HarnessBuilder {
             models.llm = Arc::new(crate::cognition::router::MeteredLlmWrapper::new(
                 Arc::clone(&models.llm),
                 if models.live_llm { "direct" } else { "mock" },
-                if models.live_llm { "direct" } else { "mock-fast" },
+                if models.live_llm {
+                    "direct"
+                } else {
+                    "mock-fast"
+                },
                 None,
                 Arc::clone(&telemetry),
             ));
@@ -380,7 +384,8 @@ impl HarnessBuilder {
             Arc::new(std::sync::RwLock::new(None));
         let reloader_slot: Arc<std::sync::RwLock<Option<Arc<crate::bootstrap::HotReloader>>>> =
             Arc::new(std::sync::RwLock::new(None));
-        let persona_dir_path = env_non_empty("PERSONA_DIR").unwrap_or_else(|| "data/persona".to_string());
+        let persona_dir_path =
+            env_non_empty("PERSONA_DIR").unwrap_or_else(|| "data/persona".to_string());
 
         // Assemble and install plugins in topological order via `PluginHost`.
         let kernel_services = KernelServices {
@@ -658,6 +663,8 @@ impl Harness {
             Arc::clone(&self.engine.memory),
             Arc::clone(&self.models.llm),
         )
+        .with_persona(Some(self.engine.persona_snapshot()))
+        .with_proactive_default(crate::bootstrap::proactive_enabled_from_env())
         .with_telemetry(Some(Arc::clone(&self.telemetry)))
     }
 
@@ -694,10 +701,7 @@ impl Harness {
 
     /// Runs one or more live platform adapters concurrently inside a single Rust process until
     /// `Ctrl-C` (`just-martin serve --all`, RFC-0005 §6.1).
-    pub async fn serve_all(
-        &self,
-        adapters: Vec<Arc<dyn LiveAdapter>>,
-    ) -> Result<(), HarnessError> {
+    pub async fn serve_all(&self, adapters: Vec<Arc<dyn LiveAdapter>>) -> Result<(), HarnessError> {
         let shutdown = CancellationToken::new();
         let sig_cancel = shutdown.clone();
         tokio::spawn(async move {
@@ -729,11 +733,8 @@ impl Harness {
             .iter()
             .map(|a| Arc::clone(a) as Arc<dyn AdapterSeam>)
             .collect();
-        let (runtime, handle) = AgentRuntime::new_multi(
-            Arc::clone(&self.engine),
-            seams,
-            self.runtime_config.clone(),
-        );
+        let (runtime, handle) =
+            AgentRuntime::new_multi(Arc::clone(&self.engine), seams, self.runtime_config.clone());
         self.reloader
             .attach_live_allow_scopes(runtime.live_allow_scopes_handle());
 

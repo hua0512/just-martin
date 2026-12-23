@@ -157,6 +157,41 @@ pub fn format_local_datetime(utc_ms: i64, tz_spec: &str) -> String {
     }
 }
 
+/// `"Wed 2026-12-23 22:43"` in `tz`. The weekday helps a model work out "on Friday".
+pub fn local_minute(utc_ms: i64, tz: &TimeZone) -> String {
+    Timestamp::from_millisecond(utc_ms)
+        .map(|t| {
+            t.to_zoned_datetime(tz.clone())
+                .strftime("%a %Y-%m-%d %H:%M")
+                .to_string()
+        })
+        .unwrap_or_default()
+}
+
+/// When the quiet hours covering `utc_ms` end, or `None` outside quiet hours.
+pub fn quiet_hours_end(utc_ms: i64, tz_spec: &str, start: u8, end: u8) -> Option<i64> {
+    const HOUR_MS: i64 = 3_600_000;
+    let is_quiet = |ts: i64| {
+        local_hour_in_tz(ts, tz_spec).is_some_and(|h| {
+            if start > end {
+                h >= start || h < end
+            } else {
+                h >= start && h < end
+            }
+        })
+    };
+    if !is_quiet(utc_ms) {
+        return None;
+    }
+    let local = Timestamp::from_millisecond(utc_ms)
+        .ok()?
+        .to_zoned_datetime(resolve_timezone(tz_spec).ok()?);
+    let into_hour = i64::from(local.minute()) * 60_000 + i64::from(local.second()) * 1_000;
+    (1..=24)
+        .map(|h| utc_ms - into_hour + h * HOUR_MS)
+        .find(|ts| !is_quiet(*ts))
+}
+
 /// Returns the local hour (`0..=23`) of `utc_ms` in an IANA or fixed-offset timezone (`tz_spec`),
 /// automatically honoring DST transitions via `jiff`.
 pub fn local_hour_in_tz(utc_ms: i64, tz_spec: &str) -> Option<u8> {
@@ -165,6 +200,21 @@ pub fn local_hour_in_tz(utc_ms: i64, tz_spec: &str) -> Option<u8> {
         .ok()?
         .to_zoned_datetime(tz);
     u8::try_from(z.hour()).ok()
+}
+
+/// Rough local time as a person would put it, e.g. `"Friday evening"`.
+pub fn local_day_part(utc_ms: i64, tz_spec: &str) -> Option<String> {
+    let tz = resolve_timezone(tz_spec).ok()?;
+    let z = Timestamp::from_millisecond(utc_ms)
+        .ok()?
+        .to_zoned_datetime(tz);
+    let part = match z.hour() {
+        5..=11 => "morning",
+        12..=16 => "afternoon",
+        17..=21 => "evening",
+        _ => "night",
+    };
+    Some(format!("{:?} {part}", z.weekday()))
 }
 
 /// Formats a DST-aware 15-minute coarse timestamp in an IANA or fixed-offset timezone (`tz_spec`)
@@ -227,10 +277,9 @@ pub fn is_valid_mention_actor_id(platform: &str, actor_id: &str) -> bool {
     ) {
         return false;
     }
-    if trimmed
-        .chars()
-        .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '<' | '>' | '[' | ']' | ',' | '&' | '"'))
-    {
+    if trimmed.chars().any(|c| {
+        c.is_control() || c.is_whitespace() || matches!(c, '<' | '>' | '[' | ']' | ',' | '&' | '"')
+    }) {
         return false;
     }
     match platform {
@@ -244,6 +293,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn quiet_hours_end_on_the_hour_across_midnight() {
+        let at = |s: &str| s.parse::<Timestamp>().unwrap().as_millisecond();
+        let end = |ts: &str| quiet_hours_end(at(ts), "Asia/Shanghai", 23, 9);
+        // 23:40, 01:10 and 12:00 in Shanghai.
+        assert_eq!(
+            end("2026-03-11T15:40:20Z"),
+            Some(at("2026-03-12T01:00:00Z"))
+        );
+        assert_eq!(
+            end("2026-03-11T17:10:00Z"),
+            Some(at("2026-03-12T01:00:00Z"))
+        );
+        assert_eq!(end("2026-03-11T04:00:00Z"), None);
+        assert_eq!(
+            quiet_hours_end(at("2026-03-11T04:00:00Z"), "UTC", 0, 0),
+            None
+        );
+    }
+
+    #[test]
     fn parses_fixed_and_iana_timezones_and_rejects_invalid() {
         assert!(resolve_timezone("UTC").is_ok());
         assert!(resolve_timezone("UTC+8").is_ok());
@@ -253,7 +322,10 @@ mod tests {
         assert!(resolve_timezone("America/New_York").is_ok());
         assert!(resolve_timezone("Europe/Madrid").is_ok());
         assert!(resolve_timezone("Mars/Olympus_Mons").is_err());
-        assert_eq!(format_tz_spec(Some("Asia/Shanghai"), Some(8)), "Asia/Shanghai");
+        assert_eq!(
+            format_tz_spec(Some("Asia/Shanghai"), Some(8)),
+            "Asia/Shanghai"
+        );
         assert_eq!(format_tz_spec(Some("Invalid/Zone"), Some(8)), "UTC+08:00");
         assert_eq!(format_tz_spec(None, Some(-5)), "UTC-05:00");
     }

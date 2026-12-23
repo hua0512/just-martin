@@ -201,7 +201,9 @@ pub fn contains_skill_injection_or_secret(text: &str) -> bool {
 
 fn unquote_yaml_scalar(raw: &str) -> String {
     let t = raw.trim();
-    if t.len() >= 2 && ((t.starts_with('"') && t.ends_with('"')) || (t.starts_with('\'') && t.ends_with('\''))) {
+    if t.len() >= 2
+        && ((t.starts_with('"') && t.ends_with('"')) || (t.starts_with('\'') && t.ends_with('\'')))
+    {
         let inner = &t[1..t.len() - 1];
         inner.replace("\\\"", "\"").replace("\\\\", "\\")
     } else {
@@ -233,10 +235,14 @@ pub fn parse_skill_markdown(
     let clean_slug = sanitize_skill_slug(slug)?;
     let normalized = raw.replace("\r\n", "\n");
     let Some(rest) = normalized.strip_prefix("---\n") else {
-        return Err(format!("skill `{clean_slug}` missing leading YAML frontmatter `---`"));
+        return Err(format!(
+            "skill `{clean_slug}` missing leading YAML frontmatter `---`"
+        ));
     };
     let Some(end_idx) = rest.find("\n---") else {
-        return Err(format!("skill `{clean_slug}` missing closing YAML frontmatter `---`"));
+        return Err(format!(
+            "skill `{clean_slug}` missing closing YAML frontmatter `---`"
+        ));
     };
     let fm = &rest[..end_idx];
     let after = &rest[end_idx + 4..];
@@ -333,7 +339,9 @@ pub fn parse_skill_markdown(
     }
 
     if description.trim().is_empty() {
-        return Err(format!("skill `{clean_slug}` missing required `description`"));
+        return Err(format!(
+            "skill `{clean_slug}` missing required `description`"
+        ));
     }
     if enforced_origin == SkillOrigin::Distilled
         && (contains_skill_injection_or_secret(&description)
@@ -404,13 +412,19 @@ impl SkillRegistry {
             let (slug_opt, md_path) = if path.is_dir() {
                 let candidate = path.join("SKILL.md");
                 if candidate.is_file() {
-                    let s = path.file_name().and_then(|n| n.to_str()).map(str::to_string);
+                    let s = path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .map(str::to_string);
                     (s, candidate)
                 } else {
                     continue;
                 }
             } else if path.extension().and_then(|e| e.to_str()) == Some("md") {
-                let s = path.file_stem().and_then(|n| n.to_str()).map(str::to_string);
+                let s = path
+                    .file_stem()
+                    .and_then(|n| n.to_str())
+                    .map(str::to_string);
                 (s, path)
             } else {
                 continue;
@@ -515,7 +529,11 @@ impl SkillRegistry {
                 });
             }
         }
-        scored.sort_by(|a, b| b.match_score.cmp(&a.match_score).then_with(|| a.slug.cmp(&b.slug)));
+        scored.sort_by(|a, b| {
+            b.match_score
+                .cmp(&a.match_score)
+                .then_with(|| a.slug.cmp(&b.slug))
+        });
         scored.truncate(top_k.clamp(1, 8));
         scored
     }
@@ -636,7 +654,11 @@ impl SkillRegistry {
     }
 
     /// Syncs a distilled skill's frontmatter `status` on disk after promotion/deprecation/rejection.
-    pub fn sync_distilled_status_on_disk(&self, slug: &str, new_status: SkillStatus) -> Result<(), String> {
+    pub fn sync_distilled_status_on_disk(
+        &self,
+        slug: &str,
+        new_status: SkillStatus,
+    ) -> Result<(), String> {
         let clean = sanitize_skill_slug(slug)?;
         if self.has_manual_slug(&clean) {
             return Err(format!("manual skill `{clean}` is hard read-only"));
@@ -694,7 +716,10 @@ impl SkillDistiller {
         }
     }
 
-    pub fn with_telemetry(mut self, telemetry: Option<Arc<crate::telemetry::TelemetrySink>>) -> Self {
+    pub fn with_telemetry(
+        mut self,
+        telemetry: Option<Arc<crate::telemetry::TelemetrySink>>,
+    ) -> Self {
         self.telemetry = telemetry;
         self
     }
@@ -985,13 +1010,7 @@ impl SkillDistiller {
             let ts = now_ms();
             let saved_res = tokio::task::spawn_blocking(move || {
                 mem_up.upsert_distilled_skill_candidate(
-                    &slug_c,
-                    &sc_c,
-                    &tid_c,
-                    0,
-                    &src_c,
-                    &fp_str,
-                    ts,
+                    &slug_c, &sc_c, &tid_c, 0, &src_c, &fp_str, ts,
                 )
             })
             .await?;
@@ -1011,7 +1030,11 @@ impl SkillDistiller {
                     let mem_still = Arc::clone(&self.memory);
                     let slug_still = slug.clone();
                     let still_in_db = tokio::task::spawn_blocking(move || {
-                        mem_still.get_skill_metric(&slug_still).ok().flatten().is_some()
+                        mem_still
+                            .get_skill_metric(&slug_still)
+                            .ok()
+                            .flatten()
+                            .is_some()
                     })
                     .await
                     .unwrap_or(false);
@@ -1032,10 +1055,9 @@ impl SkillDistiller {
                     } else {
                         let _ = fs::remove_file(&written_path);
                     }
-                    outcome.skipped_reasons.push(format!(
-                        "{}: db upsert rejected: {e}",
-                        traj.trajectory_id
-                    ));
+                    outcome
+                        .skipped_reasons
+                        .push(format!("{}: db upsert rejected: {e}", traj.trajectory_id));
                 }
             }
         }

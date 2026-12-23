@@ -657,8 +657,7 @@ impl ChatModel for OpenAiChatModel {
             let has_tools = !tool_acc.is_empty();
             let truncated_by_length = finish_reason.as_deref() == Some("length");
             for (idx, (id, name, args_raw)) in tool_acc {
-                let arguments =
-                    crate::stream::parse_tool_arguments(&args_raw, truncated_by_length);
+                let arguments = crate::stream::parse_tool_arguments(&args_raw, truncated_by_length);
                 let _ = tx
                     .send(Ok(StreamEvent::ToolCallEnd {
                         index: idx,

@@ -7,7 +7,8 @@
 //!   shedding, `workflowDailyRunsCap = 24`, and `deliver_if_changed` normalized hash dedup);
 //! - `InboundWebhook` (HMAC-verified webhook payloads strictly entering as `TaintFlags::UNTRUSTED_WEBHOOK`
 //!   inside `<untrusted_webhook>`);
-//! - `ReminderText`, `ProactiveCheckin`, and `OfflineMaintenance`.
+//! - `ReminderText`, `ProactiveCheckin`, `ProactiveFollowup` (see `followup`), and
+//!   `OfflineMaintenance`.
 
 use crate::adapters::AdapterRegistry;
 use crate::cognition::SocialEngine;
@@ -27,6 +28,9 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio_util::sync::CancellationToken;
+
+/// How long a voiced workflow waits before looking again whether the room is still somber.
+const SOMBER_RETRY_MS: i64 = 30 * 60_000;
 
 /// Result of an atomic approval resolution (`/approve` / `/reject` in Owner DM or WebUI admin).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -161,7 +165,9 @@ pub fn claim_and_enqueue_approval_resolution(
             short_id: clean_short.clone(),
             tool_name: None,
             wakeup_job_id: None,
-            message: format!("Approval `{clean_short}` was cancelled because a source message was recalled."),
+            message: format!(
+                "Approval `{clean_short}` was cancelled because a source message was recalled."
+            ),
         }),
         ApprovalClaimOutcome::Expired => Ok(ApprovalResolutionResult {
             ok: false,
@@ -386,9 +392,10 @@ async fn dispatch_single_wakeup_job(
     let max_retries = ctx.max_retries;
     let live_allow_scopes = ctx.live_allow_scopes;
     let now = now_ms();
-    let next_cron = job.cron_expr.as_deref().and_then(|expr| {
-        crate::skills::cron::next_cron_after(expr, &job.tz_spec, now).ok()
-    });
+    let next_cron = job
+        .cron_expr
+        .as_deref()
+        .and_then(|expr| crate::skills::cron::next_cron_after(expr, &job.tz_spec, now).ok());
 
     match job.kind {
         WakeupJobKind::ApprovalResume => {
@@ -512,6 +519,19 @@ async fn dispatch_single_wakeup_job(
                 return Ok(());
             }
 
+            // A persona that tells results in its own voice waits out a sad moment. Checked before the
+            // run, so the result is fresh when it does go out.
+            let voiced = engine
+                .persona_snapshot()
+                .effective_initiative_policy(&scope)
+                .voice_workflows;
+            if voiced && scope.is_group() && engine.is_room_somber(&scope, now).await {
+                let retry = now + SOMBER_RETRY_MS;
+                let defer_to = next_cron.map_or(retry, |cron| cron.min(retry));
+                let _ = requeue_job_async(&engine.memory, &job.job_id, defer_to, now).await;
+                return Ok(());
+            }
+
             let payload: serde_json::Value =
                 serde_json::from_str(&job.payload_json).unwrap_or_default();
             let goal = payload["goal"].as_str().unwrap_or("").trim().to_string();
@@ -575,9 +595,10 @@ async fn dispatch_single_wakeup_job(
                 Ok(out) => {
                     drop(_cancel_guard);
                     // Suppress delivery if any source event was recalled while the workflow ran!
-                    let recalled = any_source_event_recalled(&engine.memory, &scope, &job.source_event_ids)
-                        .await
-                        .unwrap_or(false);
+                    let recalled =
+                        any_source_event_recalled(&engine.memory, &scope, &job.source_event_ids)
+                            .await
+                            .unwrap_or(false);
                     if recalled || run_cancel.is_cancelled() {
                         let _ = fail_job_async(&engine.memory, &job.job_id, None, now).await;
                         return Ok(());
@@ -592,8 +613,38 @@ async fn dispatch_single_wakeup_job(
                         && out.paused_approval_short_id.is_none()
                         && new_sha.is_some()
                         && job.last_output_sha256.as_deref() == new_sha.as_deref();
+                    let mut delivered = false;
                     if !unchanged && !trimmed.is_empty() {
-                        let _ = audit_deliver_and_persist_wakeup(
+                        let live = live_allow_scopes.is_none_or(|allow| allow.contains(&job.scope));
+                        let in_character =
+                            if voiced && live && out.paused_approval_short_id.is_none() {
+                                engine
+                                    .voice_workflow_delivery(
+                                        &scope,
+                                        &job.channel_id,
+                                        &goal,
+                                        trimmed,
+                                        now_ms(),
+                                        cancel,
+                                    )
+                                    .await
+                            } else {
+                                None
+                            };
+                        // Voicing takes a few seconds, enough for someone to recall the request.
+                        if in_character.is_some()
+                            && any_source_event_recalled(
+                                &engine.memory,
+                                &scope,
+                                &job.source_event_ids,
+                            )
+                            .await
+                            .unwrap_or(false)
+                        {
+                            let _ = fail_job_async(&engine.memory, &job.job_id, None, now).await;
+                            return Ok(());
+                        }
+                        delivered = audit_deliver_and_persist_wakeup(
                             engine,
                             adapters,
                             &job.job_id,
@@ -601,18 +652,20 @@ async fn dispatch_single_wakeup_job(
                             &job.channel_id,
                             &job.requester_id,
                             tier,
-                            trimmed,
-                            true,
+                            in_character.as_deref().unwrap_or(trimmed),
+                            in_character.is_none(),
                             max_retries,
                             live_allow_scopes,
                             cancel,
                         )
                         .await;
                     }
+                    // Remember a result only once people have seen it; otherwise `deliver_if_changed`
+                    // would skip it forever after one failed send.
                     let _ = complete_job_async(
                         &engine.memory,
                         &job.job_id,
-                        new_sha.as_deref(),
+                        new_sha.as_deref().filter(|_| delivered),
                         next_cron,
                         now,
                     )
@@ -749,9 +802,13 @@ async fn dispatch_single_wakeup_job(
             }
             let _ = complete_job_async(&engine.memory, &job.job_id, None, next_cron, now).await;
         }
+        WakeupJobKind::ProactiveFollowup => {
+            super::followup::run_followup_job(engine, ctx, &job, now, cancel).await?;
+        }
         WakeupJobKind::OfflineMaintenance => {
             let runner = DreamingRunner::new(Arc::clone(&engine.memory), Arc::clone(&engine.llm))
                 .with_persona(Some(engine.persona_snapshot()))
+                .with_proactive_default(ctx.proactive.enabled)
                 .with_telemetry(engine.telemetry());
             match runner.run_once(None, cancel.clone()).await {
                 Ok(out) => {
@@ -770,6 +827,7 @@ async fn dispatch_single_wakeup_job(
                         facts_dropped_recalled = out.facts_dropped_recalled,
                         expressions_accepted = out.expressions_accepted,
                         expressions_promoted = out.expressions_promoted,
+                        followups_scheduled = out.followups_scheduled,
                         rejected = out.scope_errors.len(),
                         "wakeup_bus OfflineMaintenance dreaming run complete"
                     );
@@ -819,7 +877,7 @@ async fn dispatch_single_wakeup_job(
     Ok(())
 }
 
-async fn complete_job_async(
+pub(super) async fn complete_job_async(
     memory: &Arc<ScopedMemoryStore>,
     job_id: &str,
     new_sha: Option<&str>,
@@ -848,7 +906,7 @@ async fn requeue_job_async(
     Ok(())
 }
 
-async fn any_source_event_recalled(
+pub(super) async fn any_source_event_recalled(
     memory: &Arc<ScopedMemoryStore>,
     scope: &ActiveScope,
     source_event_ids: &[String],
@@ -859,15 +917,16 @@ async fn any_source_event_recalled(
     let mem = Arc::clone(memory);
     let sc = scope.clone();
     let ids = source_event_ids.to_vec();
-    let recalled = tokio::task::spawn_blocking(move || -> Result<bool, crate::memory::store::MemoryError> {
-        for eid in &ids {
-            if mem.is_event_recalled(&sc, eid)? {
-                return Ok(true);
+    let recalled =
+        tokio::task::spawn_blocking(move || -> Result<bool, crate::memory::store::MemoryError> {
+            for eid in &ids {
+                if mem.is_event_recalled(&sc, eid)? {
+                    return Ok(true);
+                }
             }
-        }
-        Ok(false)
-    })
-    .await??;
+            Ok(false)
+        })
+        .await??;
     Ok(recalled)
 }
 

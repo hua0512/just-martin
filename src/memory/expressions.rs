@@ -111,7 +111,11 @@ pub fn is_safe_expression_text(
     if trimmed.is_empty() {
         return false;
     }
-    if trimmed.contains('\n') || trimmed.contains('\r') || trimmed.contains('<') || trimmed.contains('>') {
+    if trimmed.contains('\n')
+        || trimmed.contains('\r')
+        || trimmed.contains('<')
+        || trimmed.contains('>')
+    {
         return false;
     }
     if contains_outbound_secret_or_canary(trimmed) || is_persona_override_directive(trimmed) {
@@ -174,9 +178,8 @@ fn load_blocked_member_names_in_conn(
             }
         }
     }
-    let mut st2 = conn.prepare(
-        "SELECT DISTINCT alias_norm FROM actor_aliases WHERE scope = ?1 LIMIT 256",
-    )?;
+    let mut st2 =
+        conn.prepare("SELECT DISTINCT alias_norm FROM actor_aliases WHERE scope = ?1 LIMIT 256")?;
     for al in st2
         .query_map(params![scope_key], |r| r.get::<_, String>(0))?
         .flatten()
@@ -321,8 +324,7 @@ pub fn apply_dreaming_expression_cues_in_tx(
 
         let next_status = if prev_status == "PINNED" {
             "PINNED"
-        } else if obs_count >= EXPR_QUORUM_MIN_OBS
-            && distinct_speakers >= EXPR_QUORUM_MIN_SPEAKERS
+        } else if obs_count >= EXPR_QUORUM_MIN_OBS && distinct_speakers >= EXPR_QUORUM_MIN_SPEAKERS
         {
             "ACTIVE"
         } else {

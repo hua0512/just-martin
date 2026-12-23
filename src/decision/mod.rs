@@ -259,7 +259,16 @@ pub fn has_memory_recall_intent(text: &str) -> bool {
 pub fn detect_temporal_scope(text: &str) -> &'static str {
     let lower = text.to_ascii_lowercase();
     const HISTORICAL_ZH: &[&str] = &[
-        "去年", "前年", "以前", "曾经", "原来", "最早", "历史", "以前住", "之前住", "搬家前",
+        "去年",
+        "前年",
+        "以前",
+        "曾经",
+        "原来",
+        "最早",
+        "历史",
+        "以前住",
+        "之前住",
+        "搬家前",
         "过去",
     ];
     const HISTORICAL_EN: &[&str] = &[

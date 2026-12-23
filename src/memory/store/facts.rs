@@ -1182,6 +1182,7 @@ pub(super) fn rollback_facts_for_recalled_event_in_tx(
     target_event_id: &str,
     now_ts: i64,
 ) -> Result<usize, rusqlite::Error> {
+    super::continuity::forget_self_claims_for_event_in_tx(tx, scope_key, target_event_id)?;
     let mut total = rollback_facts_for_scope_in_tx(tx, scope_key, target_event_id, now_ts)?;
     if scope_key.starts_with("private/") {
         let composite_eid = format!("{scope_key}::{target_event_id}");
@@ -1399,8 +1400,13 @@ fn hydrate_fact_row_as_of_in_conn(
         return Ok(None);
     };
     let cap = as_of_seq.unwrap_or(i64::MAX);
-    let quorum =
-        compute_fact_quorum_as_of_in_conn(conn, &raw.scope, &raw.fact_id, &raw.subject_entity, as_of_seq)?;
+    let quorum = compute_fact_quorum_as_of_in_conn(
+        conn,
+        &raw.scope,
+        &raw.fact_id,
+        &raw.subject_entity,
+        as_of_seq,
+    )?;
     let mut seq_stmt = conn.prepare(
         "SELECT event_seq FROM memory_fact_evidence
          WHERE scope = ?1 AND fact_id = ?2 AND event_seq <= ?3
@@ -1590,7 +1596,11 @@ pub fn render_zone4_recalled_facts(result: &FactRecallResult) -> Option<String> 
         let badge = item.badge.render();
         let time_desc = match (f.status.as_str(), f.valid_to_ms) {
             ("SUPERSEDED", Some(vto)) => {
-                format!("{}..{}", format_epoch_ym(f.valid_from_ms), format_epoch_ym(vto))
+                format!(
+                    "{}..{}",
+                    format_epoch_ym(f.valid_from_ms),
+                    format_epoch_ym(vto)
+                )
             }
             _ => format!("since {}", format_epoch_ym(f.valid_from_ms)),
         };
@@ -1722,7 +1732,10 @@ impl ScopedMemoryStore {
             if obj_value.is_empty()
                 || crate::persona::is_persona_override_directive(&obj_value)
                 || crate::persona::is_persona_override_directive(&combined_policy_check)
-                || crate::persona::text_hits_forbidden_terms(&combined_policy_check, forbidden_terms)
+                || crate::persona::text_hits_forbidden_terms(
+                    &combined_policy_check,
+                    forbidden_terms,
+                )
             {
                 summary.dropped_policy += 1;
                 continue;
@@ -1737,7 +1750,12 @@ impl ScopedMemoryStore {
                 summary.dropped_policy += 1;
                 continue;
             };
-            let object_entity = match op.object_entity.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let object_entity = match op
+                .object_entity
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
                 Some(raw_obj) => resolve_canonical_entity_in_conn(&tx, &scope_key, raw_obj)?,
                 None => None,
             };
@@ -1795,8 +1813,8 @@ impl ScopedMemoryStore {
                        AND status IN ('ACTIVE', 'CONTESTED')
                      ORDER BY CASE status WHEN 'ACTIVE' THEN 0 ELSE 1 END, updated_at DESC",
                 )?;
-                let candidates: Vec<ExistingFactCand> =
-                    stmt.query_map(params![scope_key, subject_entity, predicate], |r| {
+                let candidates: Vec<ExistingFactCand> = stmt
+                    .query_map(params![scope_key, subject_entity, predicate], |r| {
                         Ok(ExistingFactCand {
                             fact_id: r.get(0)?,
                             status: r.get(1)?,
@@ -2063,7 +2081,10 @@ impl ScopedMemoryStore {
                 // and keying evidence as `<origin_scope>::<event_id>`) so ALL Owner private/* platforms
                 // share distilled facts AND recalling the source event atomically rolls back both!
                 if self.firewall.is_verified_owner_private_scope(scope)
-                    && matches!(promo.final_status, FactStatus::Active | FactStatus::Superseded)
+                    && matches!(
+                        promo.final_status,
+                        FactStatus::Active | FactStatus::Superseded
+                    )
                     && quorum.highest_tier == TrustTier::Owner
                 {
                     let origin_owner_tag = format!("@{}", scope.id());
@@ -2264,8 +2285,7 @@ impl ScopedMemoryStore {
                 )?;
                 let mut next_status = status.clone();
                 if status == "ACTIVE" {
-                    let q =
-                        compute_fact_quorum_in_conn(&tx, &scope_key, fact_id, &subject_entity)?;
+                    let q = compute_fact_quorum_in_conn(&tx, &scope_key, fact_id, &subject_entity)?;
                     if !q.meets_quorum(false) {
                         next_status = "CONTESTED".to_string();
                         tx.execute(
@@ -2327,8 +2347,7 @@ impl ScopedMemoryStore {
                 valid_from_ms: custom_vf,
             } => {
                 let clean_val = sanitize_single_line(&replacement_value, MAX_OBJECT_VALUE_CHARS);
-                if clean_val.is_empty()
-                    || crate::persona::is_persona_override_directive(&clean_val)
+                if clean_val.is_empty() || crate::persona::is_persona_override_directive(&clean_val)
                 {
                     return Err(MemoryError::PolicyViolation(
                         "replacement_value must be non-empty and policy-compliant".to_string(),
@@ -3315,7 +3334,10 @@ fn predicate_matches_queried_family(fact_pred: &str, queried_pred: &str) -> bool
             "city" | "location" | "residence" | "moved_to" | "based_in"
         ),
         "allergic_to" => matches!(fact_pred, "allergy" | "dietary_restriction" | "cannot_eat"),
-        "works_at" => matches!(fact_pred, "job" | "occupation" | "company" | "role" | "employer"),
+        "works_at" => matches!(
+            fact_pred,
+            "job" | "occupation" | "company" | "role" | "employer"
+        ),
         "has_pet" => matches!(fact_pred, "pet" | "owns_pet"),
         "birthday" => matches!(fact_pred, "birth_date" | "born_on"),
         "timezone" => matches!(fact_pred, "time_zone" | "tz"),

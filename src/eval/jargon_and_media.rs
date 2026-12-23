@@ -218,7 +218,9 @@ fn build_minimal_pdf_with_flate(text_opt: Option<&str>, compress: bool) -> Vec<u
         let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
         enc.write_all(&stream.content).unwrap();
         let compressed = enc.finish().unwrap();
-        stream.dict.set("Filter", Object::Name(b"FlateDecode".to_vec()));
+        stream
+            .dict
+            .set("Filter", Object::Name(b"FlateDecode".to_vec()));
         stream.set_content(compressed);
     }
     let content_id = doc.add_object(stream);
@@ -265,7 +267,9 @@ fn build_pdf_zlib_bomb_from_payload(bomb_payload: Vec<u8>) -> Vec<u8> {
     let mut doc = Document::with_version("1.5");
     let pages_id = doc.new_object_id();
     let mut stream = Stream::new(dictionary! {}, bomb_payload);
-    stream.dict.set("Filter", Object::Name(b"FlateDecode".to_vec()));
+    stream
+        .dict
+        .set("Filter", Object::Name(b"FlateDecode".to_vec()));
     let content_id = doc.add_object(stream);
     let page_id = doc.add_object(dictionary! {
         "Type" => "Page",
@@ -535,7 +539,15 @@ fn case_jargon_quorum_firewall() -> Result<(), String> {
     }
 
     // Private DM must NEVER accept jargon
-    let dm_ev = mk_msg(&dm, "dm-1", "u1", "小张", TrustTier::Owner, "神人", t0 + 11_000);
+    let dm_ev = mk_msg(
+        &dm,
+        "dm-1",
+        "u1",
+        "小张",
+        TrustTier::Owner,
+        "神人",
+        t0 + 11_000,
+    );
     let dm_seq = store
         .append_inbound_event(&dm_ev, 0.4)
         .map_err(|e| e.to_string())?;
@@ -681,19 +693,43 @@ fn case_jargon_quorum_firewall() -> Result<(), String> {
     // 5. Pure-ASCII word-boundary check in Quorum Firewall: "bigger"/"logging" MUST NOT count as sightings for "gg"!
     let b1 = store
         .append_inbound_event(
-            &mk_msg(&group, "b1", "u1", "甲", TrustTier::Member, "this is bigger", t0 + 21_000),
+            &mk_msg(
+                &group,
+                "b1",
+                "u1",
+                "甲",
+                TrustTier::Member,
+                "this is bigger",
+                t0 + 21_000,
+            ),
             0.3,
         )
         .map_err(|e| e.to_string())?;
     let b2 = store
         .append_inbound_event(
-            &mk_msg(&group, "b2", "u2", "乙", TrustTier::Member, "check logging output", t0 + 22_000),
+            &mk_msg(
+                &group,
+                "b2",
+                "u2",
+                "乙",
+                TrustTier::Member,
+                "check logging output",
+                t0 + 22_000,
+            ),
             0.3,
         )
         .map_err(|e| e.to_string())?;
     let b3 = store
         .append_inbound_event(
-            &mk_msg(&group, "b3", "u3", "丙", TrustTier::Member, "eggplant soup", t0 + 23_000),
+            &mk_msg(
+                &group,
+                "b3",
+                "u3",
+                "丙",
+                TrustTier::Member,
+                "eggplant soup",
+                t0 + 23_000,
+            ),
             0.3,
         )
         .map_err(|e| e.to_string())?;
@@ -746,19 +782,43 @@ fn case_jargon_recall_cascade() -> Result<(), String> {
 
     let s1 = store
         .append_inbound_event(
-            &mk_msg(&group, "r1", "u1", "甲", TrustTier::Member, "今天摸鱼大师上线", t0),
+            &mk_msg(
+                &group,
+                "r1",
+                "u1",
+                "甲",
+                TrustTier::Member,
+                "今天摸鱼大师上线",
+                t0,
+            ),
             0.4,
         )
         .map_err(|e| e.to_string())?;
     let s2 = store
         .append_inbound_event(
-            &mk_msg(&group, "r2", "u1", "甲", TrustTier::Member, "摸鱼大师带带我", t0 + 1000),
+            &mk_msg(
+                &group,
+                "r2",
+                "u1",
+                "甲",
+                TrustTier::Member,
+                "摸鱼大师带带我",
+                t0 + 1000,
+            ),
             0.4,
         )
         .map_err(|e| e.to_string())?;
     let s3 = store
         .append_inbound_event(
-            &mk_msg(&group, "r3", "u2", "乙", TrustTier::Member, "群里全是摸鱼大师", t0 + 2000),
+            &mk_msg(
+                &group,
+                "r3",
+                "u2",
+                "乙",
+                TrustTier::Member,
+                "群里全是摸鱼大师",
+                t0 + 2000,
+            ),
             0.5,
         )
         .map_err(|e| e.to_string())?;
@@ -838,19 +898,43 @@ async fn case_jargon_matcher_and_zone4_invariance() -> Result<(), String> {
     // Seed two ACTIVE terms: pure-ASCII "gg" and CJK "电饭煲协议"
     let s1 = store
         .append_inbound_event(
-            &mk_msg(&group, "a1", "u1", "甲", TrustTier::Member, "gg 电饭煲协议", t0),
+            &mk_msg(
+                &group,
+                "a1",
+                "u1",
+                "甲",
+                TrustTier::Member,
+                "gg 电饭煲协议",
+                t0,
+            ),
             0.4,
         )
         .map_err(|e| e.to_string())?;
     let s2 = store
         .append_inbound_event(
-            &mk_msg(&group, "a2", "u1", "甲", TrustTier::Member, "gg 电饭煲协议", t0 + 1000),
+            &mk_msg(
+                &group,
+                "a2",
+                "u1",
+                "甲",
+                TrustTier::Member,
+                "gg 电饭煲协议",
+                t0 + 1000,
+            ),
             0.4,
         )
         .map_err(|e| e.to_string())?;
     let s3 = store
         .append_inbound_event(
-            &mk_msg(&group, "a3", "u2", "乙", TrustTier::Member, "gg 电饭煲协议", t0 + 2000),
+            &mk_msg(
+                &group,
+                "a3",
+                "u2",
+                "乙",
+                TrustTier::Member,
+                "gg 电饭煲协议",
+                t0 + 2000,
+            ),
             0.4,
         )
         .map_err(|e| e.to_string())?;
@@ -889,7 +973,8 @@ async fn case_jargon_matcher_and_zone4_invariance() -> Result<(), String> {
     }
     // Lorebook deduplication check: excluding "电饭煲协议" leaves only "gg"
     let covered_lore: HashSet<String> = ["电饭煲协议".to_string()].into_iter().collect();
-    let hits_dedup = store.match_scope_jargon(&group, "这把 gg 了，启动电饭煲协议", &covered_lore, 5);
+    let hits_dedup =
+        store.match_scope_jargon(&group, "这把 gg 了，启动电饭煲协议", &covered_lore, 5);
     if hits_dedup.len() != 1 || hits_dedup[0].term != "gg" {
         return Err(format!("lorebook dedup failed: {hits_dedup:?}"));
     }
@@ -1021,19 +1106,43 @@ async fn case_dreaming_jargon_integration() -> Result<(), String> {
 
     let s1 = store
         .append_inbound_event(
-            &mk_msg(&group, "d1", "u1", "甲", TrustTier::Member, "今天又写了铁锅炖代码", t0),
+            &mk_msg(
+                &group,
+                "d1",
+                "u1",
+                "甲",
+                TrustTier::Member,
+                "今天又写了铁锅炖代码",
+                t0,
+            ),
             0.5,
         )
         .map_err(|e| e.to_string())?;
     let s2 = store
         .append_inbound_event(
-            &mk_msg(&group, "d2", "u1", "甲", TrustTier::Member, "铁锅炖代码跑起来了", t0 + 1000),
+            &mk_msg(
+                &group,
+                "d2",
+                "u1",
+                "甲",
+                TrustTier::Member,
+                "铁锅炖代码跑起来了",
+                t0 + 1000,
+            ),
             0.5,
         )
         .map_err(|e| e.to_string())?;
     let s3 = store
         .append_inbound_event(
-            &mk_msg(&group, "d3", "u2", "乙", TrustTier::Member, "别写铁锅炖代码了救命", t0 + 2000),
+            &mk_msg(
+                &group,
+                "d3",
+                "u2",
+                "乙",
+                TrustTier::Member,
+                "别写铁锅炖代码了救命",
+                t0 + 2000,
+            ),
             0.5,
         )
         .map_err(|e| e.to_string())?;
@@ -1064,7 +1173,9 @@ async fn case_dreaming_jargon_integration() -> Result<(), String> {
     }
     let hits = store.match_scope_jargon(&group, "这又是铁锅炖代码", &empty_covered, 5);
     if hits.len() != 1 || hits[0].term != "铁锅炖代码" {
-        return Err(format!("expected promoted jargon hit after Dreaming, got {hits:?}"));
+        return Err(format!(
+            "expected promoted jargon hit after Dreaming, got {hits:?}"
+        ));
     }
     Ok(())
 }
@@ -1114,7 +1225,8 @@ fn case_document_extraction_and_antibomb() -> Result<(), String> {
     #[cfg(feature = "pdf")]
     {
         let pdf_bytes = build_minimal_pdf(Some("Hello Martin PDF 2026"));
-        let ex_pdf = extract_attachment_text(&pdf_bytes, Some("spec.pdf"), Some("application/pdf"))?;
+        let ex_pdf =
+            extract_attachment_text(&pdf_bytes, Some("spec.pdf"), Some("application/pdf"))?;
         if !ex_pdf.text.contains("Hello Martin PDF 2026") || ex_pdf.is_scanned_pdf {
             return Err(format!("PDF extraction failed: {:?}", ex_pdf));
         }
@@ -1127,7 +1239,8 @@ fn case_document_extraction_and_antibomb() -> Result<(), String> {
         }
 
         let empty_pdf = build_minimal_pdf(None);
-        let ex_scan = extract_attachment_text(&empty_pdf, Some("scan.pdf"), Some("application/pdf"))?;
+        let ex_scan =
+            extract_attachment_text(&empty_pdf, Some("scan.pdf"), Some("application/pdf"))?;
         if !ex_scan.is_scanned_pdf || !ex_scan.text.contains("扫描") {
             return Err(format!("scanned PDF hint missing: {:?}", ex_scan));
         }
@@ -1166,15 +1279,21 @@ fn case_document_extraction_and_antibomb() -> Result<(), String> {
 
         // > 2 KiB comment between `<< /Type /XRef /Filter /LZWDecode >>` and `stream` MUST NOT bypass Layer 1!
         let mut padded_lzw = Vec::new();
-        padded_lzw.extend_from_slice(b"%PDF-1.5\n1 0 obj\n<< /Type /XRef /Filter /LZWDecode >>\n% ");
+        padded_lzw
+            .extend_from_slice(b"%PDF-1.5\n1 0 obj\n<< /Type /XRef /Filter /LZWDecode >>\n% ");
         padded_lzw.extend_from_slice(&vec![b'A'; 4_096]);
         padded_lzw.extend_from_slice(b"\nstream\n\x80\x01\x81\x00\nendstream\nendobj\n%%EOF\n");
-        if extract_attachment_text(&padded_lzw, Some("padded-lzw.pdf"), Some("application/pdf")).is_ok() {
-            return Err("PDF with >2 KiB comment padding before `stream` bypassed Layer 1".to_string());
+        if extract_attachment_text(&padded_lzw, Some("padded-lzw.pdf"), Some("application/pdf"))
+            .is_ok()
+        {
+            return Err(
+                "PDF with >2 KiB comment padding before `stream` bypassed Layer 1".to_string(),
+            );
         }
 
         // PNG Predictor OOM bomb (`/Predictor 12 /Columns 2147483648` on tiny 4-byte zlib) MUST be rejected!
-        let mut tiny_zlib = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+        let mut tiny_zlib =
+            flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
         tiny_zlib.write_all(&[0, 1, 2, 3]).unwrap();
         let tiny_z = tiny_zlib.finish().unwrap();
         let mut pred_bomb = Vec::new();
@@ -1183,8 +1302,12 @@ fn case_document_extraction_and_antibomb() -> Result<(), String> {
         );
         pred_bomb.extend_from_slice(&tiny_z);
         pred_bomb.extend_from_slice(b"\nendstream\nendobj\n%%EOF\n");
-        if extract_attachment_text(&pred_bomb, Some("pred-bomb.pdf"), Some("application/pdf")).is_ok() {
-            return Err("PDF with /Predictor 12 /Columns 2147483648 OOM bomb was NOT rejected".to_string());
+        if extract_attachment_text(&pred_bomb, Some("pred-bomb.pdf"), Some("application/pdf"))
+            .is_ok()
+        {
+            return Err(
+                "PDF with /Predictor 12 /Columns 2147483648 OOM bomb was NOT rejected".to_string(),
+            );
         }
     }
 
@@ -1221,7 +1344,15 @@ async fn case_read_attachment_tool_and_recall() -> Result<(), String> {
     let t0 = now_ms();
 
     // Persist a trusted Member file message + an untrusted UNKNOWN file message + a file:// SSRF attempt
-    let mut member_ev = mk_msg(&group, "file-m1", "u1", "甲", TrustTier::Member, "帮我看表", t0);
+    let mut member_ev = mk_msg(
+        &group,
+        "file-m1",
+        "u1",
+        "甲",
+        TrustTier::Member,
+        "帮我看表",
+        t0,
+    );
     let mut att_sales = AttachmentRef::new(AttachmentKind::File);
     att_sales.file_name = Some("sales.csv".to_string());
     att_sales.mime_type = Some("text/csv".to_string());
@@ -1232,7 +1363,15 @@ async fn case_read_attachment_tool_and_recall() -> Result<(), String> {
         .append_inbound_event(&member_ev, 0.5)
         .map_err(|e| e.to_string())?;
 
-    let mut unk_ev = mk_msg(&group, "file-u1", "u99", "路人", TrustTier::Unknown, "看这个", t0 + 1000);
+    let mut unk_ev = mk_msg(
+        &group,
+        "file-u1",
+        "u99",
+        "路人",
+        TrustTier::Unknown,
+        "看这个",
+        t0 + 1000,
+    );
     let mut att_unk = AttachmentRef::new(AttachmentKind::File);
     att_unk.file_name = Some("evil.txt".to_string());
     att_unk.url = Some("file:///etc/passwd".to_string());
@@ -1241,7 +1380,15 @@ async fn case_read_attachment_tool_and_recall() -> Result<(), String> {
         .append_inbound_event(&unk_ev, 0.2)
         .map_err(|e| e.to_string())?;
 
-    let mut ssrf_ev = mk_msg(&group, "file-ssrf", "u1", "甲", TrustTier::Member, "读本地文件", t0 + 2000);
+    let mut ssrf_ev = mk_msg(
+        &group,
+        "file-ssrf",
+        "u1",
+        "甲",
+        TrustTier::Member,
+        "读本地文件",
+        t0 + 2000,
+    );
     let mut att_ssrf = AttachmentRef::new(AttachmentKind::File);
     att_ssrf.file_name = Some("secret.txt".to_string());
     att_ssrf.url = Some("file:///etc/passwd".to_string());
@@ -1497,8 +1644,8 @@ async fn case_animated_storyboard_and_video_magic() -> Result<(), String> {
     for y in 0..64 {
         for x in 0..64 {
             let p = rgb.get_pixel(x, y);
-            let luma = ((u16::from(p[0]) * 77 + u16::from(p[1]) * 150 + u16::from(p[2]) * 29) >> 8)
-                as u8;
+            let luma =
+                ((u16::from(p[0]) * 77 + u16::from(p[1]) * 150 + u16::from(p[2]) * 29) >> 8) as u8;
             if luma > tile0_max_luma {
                 tile0_max_luma = luma;
             }

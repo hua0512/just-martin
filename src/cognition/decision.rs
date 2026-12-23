@@ -384,7 +384,19 @@ impl SocialEngine {
                             covered.insert(heading_l.clone());
                             for tok in heading_l.split(|c: char| {
                                 c.is_whitespace()
-                                    || matches!(c, '/' | '、' | ',' | '，' | '|' | ':' | '：' | '(' | ')' | '（' | '）')
+                                    || matches!(
+                                        c,
+                                        '/' | '、'
+                                            | ','
+                                            | '，'
+                                            | '|'
+                                            | ':'
+                                            | '：'
+                                            | '('
+                                            | ')'
+                                            | '（'
+                                            | '）'
+                                    )
                             }) {
                                 let t = tok.trim();
                                 if t.chars().count() >= 2 {
@@ -506,9 +518,12 @@ impl SocialEngine {
         Ok(prefetch)
     }
 
-
     /// entries by 1 turn and inserts/refreshes any freshly triggered entry with `sticky_turns > 0`.
-    pub(super) fn advance_lorebook_sticky_state(&self, scope: &ActiveScope, hits: &[LorebookMatch]) {
+    pub(super) fn advance_lorebook_sticky_state(
+        &self,
+        scope: &ActiveScope,
+        hits: &[LorebookMatch],
+    ) {
         const MAX_STICKY_PER_SCOPE: usize = 3;
         let scope_key = scope.to_key();
         let mut st = self
@@ -563,5 +578,4 @@ impl SocialEngine {
             tracing::debug!(error = %e, "failed to record turn_trace");
         }
     }
-
 }

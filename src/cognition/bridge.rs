@@ -188,7 +188,8 @@ impl AgentToolExecutor for BridgedToolExecutor {
         arguments: &serde_json::Value,
         _ctx: &AgentToolContext,
     ) -> martin_kernel::ToolCallClassification {
-        self.inner.classify_call(tool_name, arguments, &self.call_ctx)
+        self.inner
+            .classify_call(tool_name, arguments, &self.call_ctx)
     }
 
     fn audit_external_args(
@@ -196,7 +197,8 @@ impl AgentToolExecutor for BridgedToolExecutor {
         classification: &martin_kernel::ToolCallClassification,
         _ctx: &AgentToolContext,
     ) -> Result<(), String> {
-        self.inner.audit_external_args(classification, &self.call_ctx)
+        self.inner
+            .audit_external_args(classification, &self.call_ctx)
     }
 
     fn extra_observation_taint(&self, tool_name: &str, output: &str) -> martin_kernel::TaintFlags {

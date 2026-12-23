@@ -476,7 +476,7 @@ impl ScopedMemoryStore {
         let payload_json = serde_json::json!({ "source_event_ids": check_ids }).to_string();
         tx.execute(
             "INSERT INTO events (event_id, ts, platform, scope, channel_id, actor_id, actor_name, trust_tier, event_type, reply_to_id, text_content, text_segmented, payload_json, salience)
-             VALUES (?1, ?2, ?3, ?4, ?5, 'just-martin', 'Martin', ?6, 'worker_fold', ?7, ?8, NULL, ?9, 0.1)",
+             VALUES (?1, ?2, ?3, ?4, ?5, 'just-martin', ?10, ?6, 'worker_fold', ?7, ?8, NULL, ?9, 0.1)",
             params![
                 event_id,
                 ts,
@@ -487,6 +487,7 @@ impl ScopedMemoryStore {
                 reply_to_id,
                 folded_summary,
                 payload_json,
+                self.bot_name(),
             ],
         )?;
         let seq = tx.last_insert_rowid();
@@ -514,7 +515,7 @@ impl ScopedMemoryStore {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let changed = conn.execute(
             "INSERT OR IGNORE INTO events (event_id, ts, platform, scope, channel_id, actor_id, actor_name, trust_tier, event_type, reply_to_id, text_content, text_segmented, payload_json, salience)
-             VALUES (?1, ?2, ?3, ?4, ?5, 'just-martin', 'Martin', ?6, ?7, ?8, ?9, NULL, '{}', 0.1)",
+             VALUES (?1, ?2, ?3, ?4, ?5, 'just-martin', ?10, ?6, ?7, ?8, ?9, NULL, '{}', 0.1)",
             params![
                 event_id,
                 ts,
@@ -525,6 +526,7 @@ impl ScopedMemoryStore {
                 event_type,
                 reply_to_id,
                 text,
+                self.bot_name(),
             ],
         )?;
         if changed > 0 {
@@ -1171,7 +1173,6 @@ impl ScopedMemoryStore {
         }
         Ok(())
     }
-
 
     /// Chunked Step-Compaction Zone 3 loader (fixes Prefix KV-Cache invalidation, >60-msg blindness, & Anthropic 400):
     /// 1. Anchors FORWARD from the latest `compaction` event, and when events exceed `step_cap` (e.g. 60),
@@ -1846,5 +1847,4 @@ impl ScopedMemoryStore {
             Ok(out)
         })
     }
-
 }

@@ -53,7 +53,10 @@ fn strip_internal_control_tags(raw: &str) -> String {
             let start = search_from + rel_start;
             let after_name = start + open_prefix.len();
             let next_ch = lower[after_name..].chars().next();
-            if !matches!(next_ch, None | Some(' ') | Some('>') | Some('/') | Some('\t') | Some('\n')) {
+            if !matches!(
+                next_ch,
+                None | Some(' ') | Some('>') | Some('/') | Some('\t') | Some('\n')
+            ) {
                 search_from = after_name;
                 continue;
             }

@@ -1,5 +1,6 @@
 use crate::core::types::{ActiveScope, EventFrame, InboundEvent, InboundEventKind, TrustTier};
 use crate::harness::firewall::{ScopeFirewall, can_barge_in};
+use crate::memory::store::strip_mentions;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
@@ -8,6 +9,9 @@ use tokio_util::sync::CancellationToken;
 
 #[derive(Debug, Clone)]
 pub struct DebounceConfig {
+    /// A message meant for the bot that already says something (DM, `@bot`, reply to the bot).
+    /// Kept short: if the speaker keeps typing, barge-in restarts the turn with the full text.
+    pub addressed: Duration,
     pub group_base: Duration,
     pub group_extended: Duration,
     pub private_base: Duration,
@@ -18,6 +22,7 @@ pub struct DebounceConfig {
 impl Default for DebounceConfig {
     fn default() -> Self {
         Self {
+            addressed: Duration::from_millis(400),
             group_base: Duration::from_millis(1_500),
             group_extended: Duration::from_millis(3_200),
             private_base: Duration::from_millis(1_200),
@@ -27,14 +32,60 @@ impl Default for DebounceConfig {
     }
 }
 
-/// Pure deterministic adaptive debounce delay (0ms, zero cloud calls):
-/// short messages lacking terminal punctuation, Telegram `media_group_id` albums, and
-/// forwarded batches extend the window up to `hard_cap` so multi-part messages coalesce cleanly.
-pub fn compute_debounce_delay(ev: &InboundEvent, cfg: &DebounceConfig) -> Duration {
+/// What the sender of a new event already has waiting in the same chat.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BurstState {
+    /// The sender has an unanswered message waiting, so this one continues a burst.
+    pub mid_burst: bool,
+    /// One of those waiting messages was addressed to the bot.
+    pub addressed: bool,
+}
+
+impl BurstState {
+    fn of<'a>(actor_id: &str, waiting: impl Iterator<Item = &'a InboundEvent>) -> Self {
+        waiting
+            .filter(|e| e.kind == InboundEventKind::Message && e.actor_id == actor_id)
+            .fold(Self::default(), |acc, e| Self {
+                mid_burst: true,
+                addressed: acc.addressed || e.mentions_bot,
+            })
+    }
+}
+
+/// Tells a bare `@bot` (or `@bot,`) from a message that says something.
+fn has_words_besides_mentions(text: &str) -> bool {
+    strip_mentions(text)
+        .chars()
+        .any(|c| !c.is_whitespace() && !matches!(c, ',' | '，' | ':' | '：'))
+}
+
+/// `true` when the bot is being spoken to and there is already something to answer.
+fn is_addressed_with_text(ev: &InboundEvent, burst: BurstState) -> bool {
+    let is_batch = ev.media_group_id.is_some() || ev.is_forwarded();
+    let addressed = ev.scope.is_private() || ev.mentions_bot || burst.addressed;
+    addressed && !is_batch && has_words_besides_mentions(ev.text.as_deref().unwrap_or(""))
+}
+
+/// Pure deterministic debounce delay (0ms, zero cloud calls).
+///
+/// - Addressed messages with text go out after `addressed`.
+/// - A bare `@bot`, an album or a forwarded batch waits for the rest (`*_extended`).
+/// - Group chatter waits `group_base`, and `group_extended` only for a short unfinished fragment
+///   from a speaker who is already mid-burst.
+pub fn compute_debounce_delay(
+    ev: &InboundEvent,
+    burst: BurstState,
+    cfg: &DebounceConfig,
+) -> Duration {
+    if is_addressed_with_text(ev, burst) {
+        return cfg.addressed;
+    }
     let text = ev.text.as_deref().unwrap_or("").trim();
     let ends_sentence = text.ends_with(['。', '！', '？', '.', '!', '?']);
     let is_short_fragment = !text.is_empty() && text.chars().count() <= 14 && !ends_sentence;
-    let needs_coalesce = is_short_fragment || ev.media_group_id.is_some() || ev.is_forwarded();
+    let is_batch = ev.media_group_id.is_some() || ev.is_forwarded();
+    let is_bare_call = (ev.mentions_bot || ev.scope.is_private()) && is_short_fragment;
+    let needs_coalesce = is_batch || is_bare_call || (is_short_fragment && burst.mid_burst);
 
     match (&ev.scope, needs_coalesce) {
         (ActiveScope::Group { .. }, true) => cfg.group_extended,
@@ -160,6 +211,9 @@ struct ScopeBuffer {
     events: Vec<InboundEvent>,
     first_at: Instant,
     generation: u64,
+    /// When a message addressed to the bot is due, and who sent it. Chatter from other people
+    /// joins the frame but must not push that reply back.
+    addressed_due: Option<(String, Instant)>,
     ready_to_flush: bool,
     flush_handle: Option<tokio::task::JoinHandle<()>>,
 }
@@ -168,6 +222,7 @@ struct SchedulerInner {
     buffers: HashMap<String, ScopeBuffer>,
     in_flight: HashMap<String, InFlightTask>,
     next_run_id: u64,
+    discarded_drafts: u64,
     cfg: DebounceConfig,
     firewall: ScopeFirewall,
     tx: mpsc::UnboundedSender<ScheduledFrame>,
@@ -271,6 +326,7 @@ impl ChannelScheduler {
             buffers: HashMap::new(),
             in_flight: HashMap::new(),
             next_run_id: 0,
+            discarded_drafts: 0,
             cfg,
             firewall,
             tx,
@@ -293,6 +349,13 @@ impl ChannelScheduler {
                 )
             })
         })
+    }
+
+    /// `(discarded, started)` turn counts since boot. A discarded turn was cancelled because its
+    /// speaker kept typing; its model calls are wasted, so a high share means `addressed` is too short.
+    pub fn draft_stats(&self) -> (u64, u64) {
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        (g.discarded_drafts, g.next_run_id)
     }
 
     pub fn ingest(&self, ev: InboundEvent) {
@@ -366,8 +429,9 @@ impl ChannelScheduler {
                 _guard: None,
             });
             if let Some(last) = requeue.last() {
-                let delay = compute_debounce_delay(last, &guard.cfg);
-                self.buffer_and_arm(&mut guard, &scope_key, requeue, None, delay);
+                let burst = BurstState::of(&last.actor_id, requeue.iter());
+                let delay = compute_debounce_delay(last, burst, &guard.cfg);
+                self.buffer_and_arm(&mut guard, &scope_key, requeue, None, delay, None);
             }
             return;
         }
@@ -408,13 +472,40 @@ impl ChannelScheduler {
                 );
                 if can_barge_in(&active.requester_id, active.requester_tier, &normalized) {
                     active.cancel.cancel();
+                    // Emptied here, so a frame that is interrupted twice is counted once.
                     carried = std::mem::take(&mut active.events);
+                    if !carried.is_empty() {
+                        inner.discarded_drafts += 1;
+                        tracing::info!(
+                            scope = %ev.scope,
+                            discarded = inner.discarded_drafts,
+                            started = inner.next_run_id,
+                            "draft_discarded: speaker kept typing"
+                        );
+                    }
                 }
             }
         }
 
-        let delay = compute_debounce_delay(&ev, &guard.cfg);
-        self.buffer_and_arm(&mut guard, &scope_key, carried, Some(ev), delay);
+        let burst = BurstState::of(
+            &ev.actor_id,
+            guard
+                .buffers
+                .get(&scope_key)
+                .into_iter()
+                .flat_map(|b| b.events.iter())
+                .chain(carried.iter()),
+        );
+        let delay = compute_debounce_delay(&ev, burst, &guard.cfg);
+        let addressed_by = is_addressed_with_text(&ev, burst).then(|| ev.actor_id.clone());
+        self.buffer_and_arm(
+            &mut guard,
+            &scope_key,
+            carried,
+            Some(ev),
+            delay,
+            addressed_by,
+        );
     }
 
     /// Puts events into the scope's debounce buffer and (re)arms its flush timer. `front` goes
@@ -427,6 +518,7 @@ impl ChannelScheduler {
         mut front: Vec<InboundEvent>,
         back: Option<InboundEvent>,
         delay: Duration,
+        addressed_by: Option<String>,
     ) {
         if front.is_empty() && back.is_none() {
             return;
@@ -441,6 +533,7 @@ impl ChannelScheduler {
                 events: Vec::new(),
                 first_at: now,
                 generation: 0,
+                addressed_due: None,
                 ready_to_flush: false,
                 flush_handle: None,
             });
@@ -449,6 +542,7 @@ impl ChannelScheduler {
             let excess = front.len().saturating_sub(MAX_CARRIED_EVENTS);
             buf.events.splice(0..0, front.into_iter().skip(excess));
         }
+        let sender = back.as_ref().map(|e| e.actor_id.clone());
         buf.events.extend(back);
         buf.generation += 1;
         buf.ready_to_flush = false;
@@ -459,7 +553,14 @@ impl ChannelScheduler {
         }
 
         let elapsed = now.saturating_duration_since(buf.first_at);
-        let wait = delay.min(hard_cap.saturating_sub(elapsed));
+        let mut wait = delay.min(hard_cap.saturating_sub(elapsed));
+        if let Some((speaker, due)) = &buf.addressed_due
+            && sender.as_deref() != Some(speaker.as_str())
+        {
+            wait = wait.min(due.saturating_duration_since(now));
+        } else if let Some(speaker) = addressed_by {
+            buf.addressed_due = Some((speaker, now + wait));
+        }
         let inner_weak = Arc::downgrade(&self.inner);
         let key_clone = scope_key.to_string();
 
@@ -541,6 +642,7 @@ mod tests {
     #[tokio::test]
     async fn debounce_merges_burst_and_blocks_low_trust_barge_in_on_owner() {
         let cfg = DebounceConfig {
+            addressed: Duration::from_millis(30),
             group_base: Duration::from_millis(30),
             group_extended: Duration::from_millis(60),
             private_base: Duration::from_millis(30),
@@ -638,6 +740,7 @@ mod tests {
     #[tokio::test]
     async fn instant_recall_scrubs_debounce_buffer_and_cancels_in_flight() {
         let cfg = DebounceConfig {
+            addressed: Duration::from_millis(60),
             group_base: Duration::from_millis(60),
             group_extended: Duration::from_millis(80),
             private_base: Duration::from_millis(60),
@@ -735,6 +838,7 @@ mod tests {
     #[tokio::test]
     async fn closed_receiver_drop_never_deadlocks_and_mixed_owner_frame_blocks_unknown_barge_in() {
         let cfg = DebounceConfig {
+            addressed: Duration::from_millis(20),
             group_base: Duration::from_millis(20),
             group_extended: Duration::from_millis(30),
             private_base: Duration::from_millis(20),
@@ -794,6 +898,7 @@ mod tests {
     #[tokio::test]
     async fn unauthorized_recall_cannot_cancel_owner_and_edit_coalesces_in_buffer() {
         let cfg = DebounceConfig {
+            addressed: Duration::from_millis(40),
             group_base: Duration::from_millis(40),
             group_extended: Duration::from_millis(60),
             private_base: Duration::from_millis(40),
@@ -898,6 +1003,7 @@ mod tests {
 
     fn fast_cfg() -> DebounceConfig {
         DebounceConfig {
+            addressed: Duration::from_millis(30),
             group_base: Duration::from_millis(30),
             group_extended: Duration::from_millis(40),
             private_base: Duration::from_millis(30),
@@ -1007,5 +1113,86 @@ mod tests {
 
         let requeued = next_frame(&mut rx).await;
         assert_eq!(ids(&requeued), ["m2"]);
+    }
+
+    #[test]
+    fn debounce_is_short_when_addressed_and_waits_only_for_unfinished_input() {
+        let cfg = DebounceConfig::default();
+        let group = ActiveScope::group("qq", "3001").unwrap();
+        let dm = ActiveScope::private("qq", "u1").unwrap();
+        let fresh = BurstState::default();
+        let mid = BurstState {
+            mid_burst: true,
+            addressed: false,
+        };
+        let called = BurstState {
+            mid_burst: true,
+            addressed: true,
+        };
+        let delay = |scope: &ActiveScope, text: &str, mention: bool, burst: BurstState| {
+            let ev = mk_msg(scope, "e", "u1", TrustTier::Member, text, mention);
+            compute_debounce_delay(&ev, burst, &cfg).as_millis()
+        };
+
+        // Addressed with text: always short, even without closing punctuation.
+        assert_eq!(delay(&dm, "在吗", false, fresh), 400);
+        assert_eq!(delay(&dm, "hey, you around", false, fresh), 400);
+        assert_eq!(delay(&group, "@martin 吃了吗", true, fresh), 400);
+        assert_eq!(delay(&group, "这个怎么弄", false, called), 400);
+
+        // A bare call is waiting for its question.
+        assert_eq!(delay(&group, "@martin ", true, fresh), 3_200);
+        assert_eq!(delay(&group, "@martin，", true, fresh), 3_200);
+
+        // Group chatter: long wait only for a fragment from someone already mid-burst.
+        assert_eq!(delay(&group, "哈哈", false, fresh), 1_500);
+        assert_eq!(delay(&group, "哈哈", false, mid), 3_200);
+        assert_eq!(delay(&group, "就这样吧。", false, mid), 1_500);
+
+        // Albums keep collecting their parts even when addressed.
+        let mut album = mk_msg(&dm, "a", "u1", TrustTier::Member, "看这个", false);
+        album.media_group_id = Some("g".into());
+        assert_eq!(
+            compute_debounce_delay(&album, fresh, &cfg).as_millis(),
+            2_200
+        );
+        // A lone picture in a DM keeps its old window.
+        assert_eq!(delay(&dm, "", false, fresh), 1_200);
+    }
+
+    #[tokio::test]
+    async fn other_peoples_chatter_does_not_postpone_an_addressed_reply() {
+        let cfg = DebounceConfig {
+            addressed: Duration::from_millis(60),
+            group_base: Duration::from_millis(5_000),
+            group_extended: Duration::from_millis(5_000),
+            private_base: Duration::from_millis(5_000),
+            private_extended: Duration::from_millis(5_000),
+            hard_cap: Duration::from_millis(5_000),
+        };
+        let (sched, mut rx) = ChannelScheduler::new(cfg, ScopeFirewall::default());
+        let group = ActiveScope::group("qq", "3002").unwrap();
+        let msg = |id: &str, who: &str, text: &str, mention: bool| {
+            mk_msg(&group, id, who, TrustTier::Member, text, mention)
+        };
+        sched.ingest(msg("m1", "u1", "@martin 明天几点", true));
+        sched.ingest(msg("m2", "u2", "哈哈哈哈", false));
+        assert_eq!(ids(&next_frame(&mut rx).await), ["m1", "m2"]);
+    }
+
+    #[tokio::test]
+    async fn interrupted_turns_are_counted_once_each() {
+        let (sched, mut rx) = ChannelScheduler::new(fast_cfg(), ScopeFirewall::default());
+        let dm = ActiveScope::private("qq", "u1").unwrap();
+        let msg = |id: &str, text: &str| mk_msg(&dm, id, "u1", TrustTier::Member, text, false);
+        sched.ingest(msg("m1", "我跟你说"));
+        let first = next_frame(&mut rx).await;
+        assert_eq!(sched.draft_stats(), (0, 1));
+        sched.ingest(msg("m2", "今天地铁上"));
+        sched.ingest(msg("m3", "遇到个人"));
+        assert!(!first.try_begin_delivery());
+        let second = next_frame(&mut rx).await;
+        assert_eq!(ids(&second), ["m1", "m2", "m3"]);
+        assert_eq!(sched.draft_stats(), (1, 2));
     }
 }

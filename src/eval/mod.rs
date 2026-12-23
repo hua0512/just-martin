@@ -3,6 +3,7 @@ pub mod cognitive_bridge;
 pub mod gate;
 pub mod jargon_and_media;
 pub mod mcp;
+pub mod plans;
 pub mod privacy_ci;
 pub mod reminder;
 pub mod retrieval;
@@ -858,13 +859,15 @@ impl LlmSeam for EvalScriptedLlm {
                 self.vision_saw_unsafe_url.store(true, Ordering::SeqCst);
             }
             "看到你发的报错图了，最后一行看着像是端口冲突。".to_string()
-        } else if input.prompt.transient_tail.contains("[worker_conclusion]") {
+        } else if input.prompt.transient_tail.contains("<worker_conclusion>") {
             let anchors = input
                 .prompt
                 .transient_tail
                 .lines()
-                .find(|l| l.starts_with("[exact_anchors]:"))
-                .map(|l| l.trim_start_matches("[exact_anchors]:").trim())
+                .find_map(|l| {
+                    l.strip_prefix("<exact_anchors>")?
+                        .strip_suffix("</exact_anchors>")
+                })
                 .unwrap_or("");
             format!("刚查好了，核心版本和链接是 {anchors}，照着升级就行。")
         } else {
@@ -964,7 +967,7 @@ impl DriftCacheEvalSummary {
     }
 }
 
-/// Verifies multi-turn persona drift anchoring (`[VOICE_ANCHOR]` & `[CORRECTIVE]`) and strict
+/// Verifies multi-turn persona drift anchoring (`<voice_anchor>` & `<corrective>`) and strict
 /// Zone 1 / Zone 2 / Zone 3 Prefix KV-Cache invariance across a 12-turn group dialogue + proactive
 /// check-in turn (RFC-0001 §7 & §8).
 pub async fn run_drift_and_cache_eval()
@@ -1011,14 +1014,20 @@ pub async fn run_drift_and_cache_eval()
                             },
                         );
                     }
-                    DecisionQuestion::Predicate { name, .. } if name == "should_initiate" => {
+                    DecisionQuestion::Choice { name, .. } if name == "proactive_intent" => {
+                        let probs = HashMap::from([
+                            ("SILENT".to_string(), 0.10),
+                            ("FOLLOW_UP".to_string(), 0.50),
+                            ("SPARK_TOPIC".to_string(), 0.40),
+                        ]);
                         answers.insert(
                             name.clone(),
-                            DecisionAnswer::Predicate {
+                            DecisionAnswer::Choice {
                                 status: AnswerStatus::Ok,
-                                raw_probability: 0.90,
-                                calibrated_probability: 0.90,
-                                unassigned_mass: Some(0.0),
+                                choice: "FOLLOW_UP".into(),
+                                raw_probabilities: probs.clone(),
+                                calibrated_probabilities: probs,
+                                entropy: 0.9,
                             },
                         );
                     }
@@ -1079,7 +1088,7 @@ pub async fn run_drift_and_cache_eval()
             _input: GenerateTextInput,
         ) -> Result<GenerateTextOutput, SeamError> {
             let n = self.turn_counter.fetch_add(1, Ordering::SeqCst);
-            // Turn #2 deliberately emits a slop/list drift so Turn #3 must inject `[CORRECTIVE]` in Zone 4!
+            // Turn #2 deliberately emits a slop/list drift so Turn #3 must inject `<corrective>` in Zone 4!
             let text = if n == 2 {
                 "好的！这是一个很好的问题，\n1. 第一点\n2. 第二点\n3. 第三点".to_string()
             } else {
@@ -1261,16 +1270,16 @@ pub async fn run_drift_and_cache_eval()
     let voice_anchor_zone4_only = have_all
         && captured
             .iter()
-            .any(|p| p.transient_tail.contains("[VOICE_ANCHOR]"))
+            .any(|p| p.transient_tail.contains("<voice_anchor>"))
         && captured.iter().all(|p| {
-            !p.static_prefix.contains("[VOICE_ANCHOR]")
-                && !p.low_freq_memory_block.contains("[VOICE_ANCHOR]")
+            !p.static_prefix.contains("<voice_anchor>")
+                && !p.low_freq_memory_block.contains("<voice_anchor>")
         });
     let corrective_zone4_only = have_all
-        && captured[3].transient_tail.contains("[CORRECTIVE]")
+        && captured[3].transient_tail.contains("<corrective>")
         && captured.iter().all(|p| {
-            !p.static_prefix.contains("[CORRECTIVE]")
-                && !p.low_freq_memory_block.contains("[CORRECTIVE]")
+            !p.static_prefix.contains("<corrective>")
+                && !p.low_freq_memory_block.contains("<corrective>")
         });
 
     let checks = [

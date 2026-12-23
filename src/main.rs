@@ -68,14 +68,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     } else {
         None
     };
-    let webui_env_enabled = env::var("JUST_MARTIN_WEBUI_ENABLED")
-        .ok()
-        .is_some_and(|v| {
-            matches!(
-                v.trim().to_ascii_lowercase().as_str(),
-                "1" | "true" | "yes" | "on"
-            )
-        });
+    let webui_env_enabled = env::var("JUST_MARTIN_WEBUI_ENABLED").ok().is_some_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    });
     let webui_cli_flag = args.iter().any(|a| a == "--webui");
     let webui_bind_arg = args
         .windows(2)
@@ -174,6 +172,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 println!(
                     "NOTE: System 2 was the offline mock. This run verifies the harness (gating, prompt isolation, recall/edit scrubbing, sanitizer plumbing); it does NOT measure model behaviour such as slop, OOC disclaimers or hijack resistance. Set LLM_API_KEY or ANTHROPIC_API_KEY for a live run."
                 );
+            }
+            if live_llm {
+                let (passed, total) =
+                    just_martin::eval::plans::run_plan_extraction_eval(&*harness.models().llm)
+                        .await?;
+                println!("Plan extraction (Dreaming model): {passed}/{total} chats read correctly");
             }
             let retrieval_summary = run_retrieval_eval().await?;
             println!("{}", retrieval_summary.format_report());
@@ -455,12 +459,56 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                             .map(|b| format!("{b:+.2}"))
                             .unwrap_or_else(|| "0.00".to_string()),
                         cfg.forbidden_terms.len(),
-                        cfg.multi_bubble_max.unwrap_or(1),
+                        engine.persona.effective_multi_bubble_max(&scope),
                         just_martin::skills::cron::format_tz_spec(
                             cfg.timezone.as_deref(),
                             cfg.timezone_offset_hours,
                         ),
                     );
+                    let ini = engine.persona.effective_initiative_policy(&scope);
+                    println!(
+                        "Initiative: socialPosture={}, memoryRecallMode={:?}, workingReaction={}, voiceWorkflows={}, proactive(enabled={}, modes={:?})",
+                        ini.social_posture.as_str(),
+                        ini.memory_recall_mode,
+                        ini.working_reaction.as_deref().unwrap_or("none"),
+                        ini.voice_workflows,
+                        ini.proactive
+                            .enabled
+                            .map(|b| b.to_string())
+                            .unwrap_or_else(|| "inherit".to_string()),
+                        ini.proactive.modes,
+                    );
+                    let rhythm = engine.persona.effective_rhythm_policy(&scope);
+                    println!(
+                        "Rhythm: replyDelayMs={:?}, bubblePauseMs={:?}, activeHours={:?}, offHoursDelayMs={:?}",
+                        rhythm.reply_delay_ms,
+                        rhythm.bubble_pause_ms,
+                        rhythm.active_hours,
+                        rhythm.off_hours_delay_ms,
+                    );
+                    let closeness = engine.persona.effective_closeness_policy(&scope);
+                    println!(
+                        "Continuity: selfMemory={}, closeness(enabled={}, affects={:?})",
+                        engine.persona.effective_self_memory_policy(&scope).enabled,
+                        closeness.enabled,
+                        closeness.affects,
+                    );
+                    for c in engine.memory.list_self_claims(&scope, None)? {
+                        println!("  said about itself: {}", c.claim);
+                    }
+                    for job in engine.memory.list_pending_followups(&scope)? {
+                        if let Some(plan) = job.followup_plan() {
+                            println!(
+                                "  will ask {} about: {} (after {})",
+                                plan.person,
+                                plan.summary,
+                                just_martin::skills::cron::format_local_datetime(
+                                    job.run_at,
+                                    &job.tz_spec
+                                ),
+                            );
+                        }
+                    }
                     let eff_limits = engine.effective_content_limits(&scope);
                     println!(
                         "Content limits: forward(depth={}, items={}, nodeChars={}, totalChars={}), replySnippet(new={}, stored={}), vision(maxImages={}, decisionImages={}, maxImageBytes={}), loopGuard(enabled={}, streak={}, windowSecs={}, baseBackoffSecs={}, exemptTrusted={}), slowBudget(windowSecs={}, perScope={}, perActor={}), mentionBareAliases={}, timeGapDividerSecs={}, dynamicQuoteReply={}, mediaCaption(enabled={}, ambient={}, maxChars={}), zone3StepCap={}, zone3Format={}, reminder(maxPerScope={}, maxPerActor={}, maxCronScope={}, maxCronActor={}, minCronSecs={}, maxCronFires={}, maxHorizonDays={}, maxStalenessSecs={}), outboundMaxMentions={}, poke(mode={}, cooldownSecs={}), jargonEnabled={}, attachmentMaxBytes={}, videoStoryboard(enabled={}, maxDurationSecs={}, maxBytes={})",
@@ -583,7 +631,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                         "telegram" | "tg" => "telegram",
                         "discord" | "dc" => "discord",
                         other => {
-                            eprintln!("Unsupported platform `{other}` (expected qq|telegram|discord)");
+                            eprintln!(
+                                "Unsupported platform `{other}` (expected qq|telegram|discord)"
+                            );
                             std::process::exit(2);
                         }
                     };
@@ -657,8 +707,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                             Err(e) => {
                                 sync_failed = true;
                                 eprintln!("  [roster] failed: {e}");
-                                if canonical_platform == "qq"
-                                    && e.to_string().contains("WebSocket")
+                                if canonical_platform == "qq" && e.to_string().contains("WebSocket")
                                 {
                                     eprintln!(
                                         "  Hint: set ONEBOT_HTTP_URL for one-shot CLI `scope sync` calls."
@@ -676,9 +725,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                                         announcements.len()
                                     );
                                     for a in announcements.iter().take(12) {
-                                        let blocked = just_martin::persona::is_persona_override_directive(
-                                            &a.text,
-                                        );
+                                        let blocked =
+                                            just_martin::persona::is_persona_override_directive(
+                                                &a.text,
+                                            );
                                         let preview: String = a.text.chars().take(80).collect();
                                         println!(
                                             "    - [{}]{} {preview}",
@@ -772,6 +822,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         }
         "gate-fit" => {
             let mut min_labels = 30usize;
+            let mut posture: Option<String> = None;
             let args: Vec<String> = env::args().skip(2).collect();
             let mut i = 0;
             while i < args.len() {
@@ -786,10 +837,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                     && let Ok(parsed) = rest.parse::<usize>()
                 {
                     min_labels = parsed.max(1);
+                } else if args[i] == "--posture" {
+                    posture = args.get(i + 1).cloned();
+                    i += 1;
                 }
                 i += 1;
             }
-            let rows = memory.list_gate_decisions()?;
+            if let Some(p) = posture.as_deref()
+                && !matches!(p, "quiet" | "balanced" | "lively")
+            {
+                eprintln!("--posture must be quiet, balanced or lively");
+                std::process::exit(2);
+            }
+            let mut rows = memory.list_gate_decisions()?;
+            if let Some(p) = posture.as_deref() {
+                rows.retain(|r| r.posture == p);
+            }
             print!("{}", GateCalibrationFit::from_rows(&rows, min_labels));
         }
         "gate-export" => {
@@ -952,12 +1015,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         "dashboard" => {
             println!("Dashboard running (with unified WakeupBus poller). Press Ctrl-C to stop.");
             let dash_cancel = CancellationToken::new();
-            let wakeup_handle = tokio::spawn(just_martin::runtime::wakeup::run_standalone_wakeup_loop(
-                Arc::clone(engine),
-                runtime_cfg.live_allow_scopes.clone(),
-                std::time::Duration::from_secs(2),
-                dash_cancel.clone(),
-            ));
+            let wakeup_handle =
+                tokio::spawn(just_martin::runtime::wakeup::run_standalone_wakeup_loop(
+                    Arc::clone(engine),
+                    runtime_cfg.live_allow_scopes.clone(),
+                    std::time::Duration::from_secs(2),
+                    dash_cancel.clone(),
+                ));
             let _ = tokio::signal::ctrl_c().await;
             dash_cancel.cancel();
             let _ = wakeup_handle.await;

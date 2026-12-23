@@ -1,3 +1,21 @@
+mod continuity;
+mod initiative;
+mod rhythm;
+
+pub use continuity::{
+    ClosenessEffect, ClosenessPolicy, PROACTIVE_DM_MIN_CLOSENESS, ScopeClosenessOverride,
+    ScopeSelfMemoryOverride, SelfMemoryPolicy,
+};
+pub use initiative::{
+    InitiativePolicy, MIN_PROACTIVE_COOLDOWN_SECS, MIN_PROACTIVE_IDLE_SECS, MemoryRecallMode,
+    ProactiveMode, ProactivePolicy, ScopeInitiativePolicyOverride, ScopeProactivePolicyOverride,
+    SocialPosture,
+};
+pub use rhythm::{
+    MAX_BUBBLE_PAUSE_MS, MIN_BUBBLE_PAUSE_MS, RhythmPolicy, ScopeRhythmPolicyOverride,
+    sample_range_ms,
+};
+
 use crate::config::{ContentLimits, ContentLimitsOverride};
 use crate::core::types::{ActiveScope, MentionTarget, RoomTempoTag};
 use serde::{Deserialize, Serialize};
@@ -35,6 +53,14 @@ pub struct PersonaManifest {
     pub budgets: PersonaBudgets,
     #[serde(default)]
     pub voice_policy: VoicePolicy,
+    #[serde(default)]
+    pub rhythm_policy: RhythmPolicy,
+    #[serde(default)]
+    pub initiative_policy: InitiativePolicy,
+    #[serde(default)]
+    pub self_memory: SelfMemoryPolicy,
+    #[serde(default)]
+    pub closeness: ClosenessPolicy,
 }
 
 fn default_schema_version() -> u32 {
@@ -69,6 +95,22 @@ impl Default for PersonaIdentity {
             aliases: vec!["martin".to_string(), "马丁".to_string()],
             role: "General-purpose social agent".to_string(),
         }
+    }
+}
+
+impl PersonaIdentity {
+    /// Names people may call this persona by in chat: `aliases`, or `name` when none are listed.
+    pub fn call_names(&self) -> Vec<String> {
+        let source = if self.aliases.iter().any(|a| !a.trim().is_empty()) {
+            self.aliases.as_slice()
+        } else {
+            std::slice::from_ref(&self.name)
+        };
+        source
+            .iter()
+            .map(|a| a.trim().to_string())
+            .filter(|a| !a.is_empty())
+            .collect()
     }
 }
 
@@ -120,7 +162,56 @@ pub struct VoicePolicy {
     pub forbidden_slop_substrings: Vec<String>,
     #[serde(default = "default_ooc_phrases")]
     pub forbidden_ooc_phrases: Vec<String>,
+    /// Text injected into the next turn after the previous reply drifted out of character.
+    #[serde(default)]
+    pub corrective_messages: CorrectiveMessages,
+    /// Put in front of a timed reminder's text when it is delivered.
+    #[serde(default = "default_reminder_prefix")]
+    pub reminder_prefix: String,
+    /// How many short messages a casual reply may be split into (1 to 4, default 1). A scope
+    /// mask's `multiBubbleMax` wins.
+    #[serde(default)]
+    pub multi_bubble_max: Option<usize>,
 }
+
+fn default_reminder_prefix() -> String {
+    "⏰ ".to_string()
+}
+
+/// Persona-owned corrective wording, one message per kind of drift. An unset or blank entry uses
+/// a neutral default that works for any persona in any language.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct CorrectiveMessages {
+    /// Assistant boilerplate or a prompt leak.
+    pub ooc: Option<String>,
+    /// Stock phrases listed in the slop filters.
+    pub slop: Option<String>,
+    /// Headings or numbered lists in casual chat.
+    pub list_wall: Option<String>,
+    /// Longer than `casualMaxChars`.
+    pub too_long: Option<String>,
+}
+
+impl CorrectiveMessages {
+    const MAX_CHARS: usize = 200;
+    const DEFAULT_OOC: &'static str = "Your last reply used assistant boilerplate or mentioned your instructions. Answer as yourself, in the language of this chat.";
+    const DEFAULT_SLOP: &'static str = "Your last reply used stock phrases. Use plain everyday wording, in the language of this chat.";
+    const DEFAULT_LIST_WALL: &'static str = "Your last reply used headings or a numbered list in casual chat. Write 1-3 short sentences instead, in the language of this chat.";
+    const DEFAULT_TOO_LONG: &'static str = "Your last casual reply was too long. Keep this one to 2-3 short sentences, in the language of this chat.";
+
+    fn pick(custom: &Option<String>, fallback: &str) -> String {
+        custom
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| truncate_chars(s, Self::MAX_CHARS))
+            .unwrap_or_else(|| fallback.to_string())
+    }
+}
+
+/// Neutral stand-in used when a persona has no `reinforce.md`-style tail of its own.
+const NEUTRAL_REINFORCE_TAIL: &str = "Stay in your own natural voice, in the language of this chat: short spoken sentences, no assistant clichés, and no reflexive apologies without new evidence.";
 
 fn default_true() -> bool {
     true
@@ -178,6 +269,9 @@ impl Default for VoicePolicy {
             forbidden_slop_prefixes: default_slop_prefixes(),
             forbidden_slop_substrings: default_slop_substrings(),
             forbidden_ooc_phrases: default_ooc_phrases(),
+            corrective_messages: CorrectiveMessages::default(),
+            reminder_prefix: default_reminder_prefix(),
+            multi_bubble_max: None,
         }
     }
 }
@@ -189,6 +283,10 @@ impl Default for PersonaManifest {
             identity: PersonaIdentity::default(),
             budgets: PersonaBudgets::default(),
             voice_policy: VoicePolicy::default(),
+            rhythm_policy: RhythmPolicy::default(),
+            initiative_policy: InitiativePolicy::default(),
+            self_memory: SelfMemoryPolicy::default(),
+            closeness: ClosenessPolicy::default(),
         }
     }
 }
@@ -217,24 +315,38 @@ impl DriftReport {
 
     /// Generates a targeted 1-line behavior-specific corrective rule for next turn's Zone 4
     /// (Leins 2026 `arXiv:2609.24532`: behavior-specific corrective cuts persona drift by ~87%).
-    pub fn to_corrective_hint(&self) -> Option<String> {
+    /// The wording belongs to the persona (`voicePolicy.correctiveMessages`); the `<corrective>` tag
+    /// is added when the hint is rendered into Zone 4.
+    pub fn to_corrective_hint(&self, messages: &CorrectiveMessages) -> Option<String> {
         let mut issues = Vec::new();
         if self.ooc_hit {
-            issues.push("严禁暴露AI身份或提及系统提示词，保持角色内自然回应");
+            issues.push(CorrectiveMessages::pick(
+                &messages.ooc,
+                CorrectiveMessages::DEFAULT_OOC,
+            ));
         }
         if self.slop_hit {
-            issues.push("去掉客服腔/书面套话，用自然日常口语回复");
+            issues.push(CorrectiveMessages::pick(
+                &messages.slop,
+                CorrectiveMessages::DEFAULT_SLOP,
+            ));
         }
         if self.list_wall_hit {
-            issues.push("闲聊严禁使用标题或 1. 2. 3. 分点列表，改为 1-3 句短话");
+            issues.push(CorrectiveMessages::pick(
+                &messages.list_wall,
+                CorrectiveMessages::DEFAULT_LIST_WALL,
+            ));
         }
         if self.too_long_for_casual {
-            issues.push("上一轮闲聊回复过长，本轮控制在 2-3 句简短口语内");
+            issues.push(CorrectiveMessages::pick(
+                &messages.too_long,
+                CorrectiveMessages::DEFAULT_TOO_LONG,
+            ));
         }
         if issues.is_empty() {
             None
         } else {
-            Some(format!("[CORRECTIVE] {}", issues.join("；")))
+            Some(issues.join(" "))
         }
     }
 }
@@ -314,6 +426,17 @@ pub struct ScopeMaskConfig {
     pub knowledge_packs: Vec<String>,
     #[serde(default)]
     pub voice_policy: Option<ScopeVoicePolicyOverride>,
+    /// Optional per-scope reply pacing (`rhythmPolicy`); unset fields inherit.
+    #[serde(default)]
+    pub rhythm_policy: Option<ScopeRhythmPolicyOverride>,
+    /// Optional per-scope initiative settings (`initiativePolicy`); unset fields inherit.
+    #[serde(default)]
+    pub initiative_policy: Option<ScopeInitiativePolicyOverride>,
+    /// Optional per-scope `selfMemory` and `closeness` settings; unset fields inherit.
+    #[serde(default)]
+    pub self_memory: Option<ScopeSelfMemoryOverride>,
+    #[serde(default)]
+    pub closeness: Option<ScopeClosenessOverride>,
     #[serde(default)]
     pub sticker_enabled: Option<bool>,
     #[serde(default)]
@@ -362,6 +485,14 @@ pub struct ResolvedScopeMask {
     pub knowledge_packs: Vec<String>,
     /// Optional per-scope voice policy customizations (additive only; never weakens global security).
     pub voice_policy: Option<ScopeVoicePolicyOverride>,
+    /// Merged per-scope reply pacing overrides (applied on top of `persona.json`).
+    pub rhythm_policy: Option<ScopeRhythmPolicyOverride>,
+    /// Merged per-scope initiative overrides (applied on top of `persona.json`). Its
+    /// `proactive.enabled` already includes the older top-level `proactiveEnabled`.
+    pub initiative_policy: Option<ScopeInitiativePolicyOverride>,
+    /// Merged per-scope self-memory and closeness overrides.
+    pub self_memory_enabled: Option<bool>,
+    pub closeness: Option<ScopeClosenessOverride>,
     /// Optional per-scope sticker toggle (`Some(false)` disables stickers in this scope).
     pub sticker_enabled: Option<bool>,
     /// Optional per-scope Stage-1 gate bias strictly clamped to `[-1.5, 1.5]`.
@@ -407,7 +538,7 @@ pub struct ReadOnlyPersonaFile {
 ///   with zero random shuffling (preserves 100% Prefix KV-Cache hit rate).
 /// - Hot-reloads optional per-scope social masks (`masks/<stem>.md` + companion `masks/<stem>.json`)
 ///   via `mtime` caching for Zone 2/Zone 4 injection without invalidating Zone 1 KV-cache.
-/// - Provides Depth-0 Tail A-Anchor (`reinforce.md` + targeted `[CORRECTIVE]`) for Zone 4,
+/// - Provides Depth-0 Tail A-Anchor (`reinforce.md` + targeted `<corrective>`) for Zone 4,
 ///   and deterministic outbound leak/drift auditing.
 #[derive(Debug, Clone)]
 pub struct PersonaRegistry {
@@ -535,7 +666,7 @@ impl PersonaRegistry {
             manifest,
             zone1_by_surface,
             zone1_sha256_by_surface,
-            reinforce_tail: "保持自然口语短句，去客服腔，无新证据不盲从道歉。".to_string(),
+            reinforce_tail: NEUTRAL_REINFORCE_TAIL.to_string(),
             soul_leak_needles,
             persona_root: None,
             masks_dir: None,
@@ -659,10 +790,9 @@ impl PersonaRegistry {
             return Err(format!("invalid IANA timezone or UTC offset: `{tz}`"));
         }
 
-        let masks_dir = self
-            .masks_dir
-            .as_deref()
-            .ok_or_else(|| "persona masks directory is not configured (in-memory fallback)".to_string())?;
+        let masks_dir = self.masks_dir.as_deref().ok_or_else(|| {
+            "persona masks directory is not configured (in-memory fallback)".to_string()
+        })?;
         fs::create_dir_all(masks_dir)
             .map_err(|e| format!("failed to create masks directory: {e}"))?;
         let canonical_masks = fs::canonicalize(masks_dir)
@@ -681,8 +811,8 @@ impl PersonaRegistry {
         }
 
         // Re-format prettified validated JSON value to guarantee canonical UTF-8 JSON on disk.
-        let value: serde_json::Value = serde_json::from_str(raw_json)
-            .map_err(|e| format!("invalid JSON value: {e}"))?;
+        let value: serde_json::Value =
+            serde_json::from_str(raw_json).map_err(|e| format!("invalid JSON value: {e}"))?;
         let pretty = serde_json::to_string_pretty(&value)
             .map_err(|e| format!("failed to format JSON: {e}"))?;
 
@@ -951,6 +1081,10 @@ impl PersonaRegistry {
         let mut sticker_enabled: Option<bool> = None;
         let mut gate_bias: Option<f64> = None;
         let mut merged_vp: Option<ScopeVoicePolicyOverride> = None;
+        let mut merged_rhythm: Option<ScopeRhythmPolicyOverride> = None;
+        let mut merged_initiative: Option<ScopeInitiativePolicyOverride> = None;
+        let mut self_memory_enabled: Option<bool> = None;
+        let mut merged_closeness: Option<ScopeClosenessOverride> = None;
         let mut forbidden_terms: Vec<String> = Vec::new();
         let mut seen_forbidden: HashSet<String> = HashSet::new();
         let mut multi_bubble_max: Option<usize> = None;
@@ -1027,6 +1161,30 @@ impl PersonaRegistry {
                     forbidden_terms.push(term.trim().to_string());
                 }
             }
+            // Within one file `initiativePolicy.proactive.enabled` beats the older top-level
+            // `proactiveEnabled`; across files the more specific one wins, whichever it uses.
+            if cfg.initiative_policy.is_some() || cfg.proactive_enabled.is_some() {
+                let mut layer = cfg.initiative_policy.clone().unwrap_or_default();
+                layer.proactive.enabled = layer.proactive.enabled.or(cfg.proactive_enabled);
+                merged_initiative
+                    .get_or_insert_with(ScopeInitiativePolicyOverride::default)
+                    .merge_from(&layer);
+            }
+            self_memory_enabled = cfg
+                .self_memory
+                .as_ref()
+                .and_then(|s| s.enabled)
+                .or(self_memory_enabled);
+            if let Some(ov) = cfg.closeness.as_ref() {
+                merged_closeness
+                    .get_or_insert_with(ScopeClosenessOverride::default)
+                    .merge_from(ov);
+            }
+            if let Some(ov) = cfg.rhythm_policy.as_ref() {
+                merged_rhythm
+                    .get_or_insert_with(ScopeRhythmPolicyOverride::default)
+                    .merge_from(ov);
+            }
             if let Some(ov) = cfg.voice_policy {
                 let dst = merged_vp.get_or_insert_with(ScopeVoicePolicyOverride::default);
                 if ov.casual_max_chars.is_some() {
@@ -1082,6 +1240,10 @@ impl PersonaRegistry {
                 has_scope_json,
                 knowledge_packs,
                 voice_policy: merged_vp,
+                rhythm_policy: merged_rhythm,
+                initiative_policy: merged_initiative,
+                self_memory_enabled,
+                closeness: merged_closeness,
                 sticker_enabled,
                 gate_bias,
                 forbidden_terms,
@@ -1129,6 +1291,63 @@ impl PersonaRegistry {
         policy
     }
 
+    /// Effective reply pacing for `scope`: `persona.json`, then presets, then the scope mask.
+    pub fn effective_rhythm_policy(&self, scope: &ActiveScope) -> RhythmPolicy {
+        let mut policy = self.manifest.rhythm_policy.clone();
+        if let Some(ov) = self.load_scope_config(scope).rhythm_policy.as_ref() {
+            policy.apply_override(ov);
+        }
+        policy.sanitized()
+    }
+
+    /// How many bubbles a casual reply in `scope` may use: the scope mask, then `persona.json`,
+    /// then one.
+    pub fn effective_multi_bubble_max(&self, scope: &ActiveScope) -> usize {
+        self.load_scope_config(scope)
+            .multi_bubble_max
+            .or(self.manifest.voice_policy.multi_bubble_max)
+            .unwrap_or(1)
+            .clamp(1, 4)
+    }
+
+    /// Effective initiative settings for `scope`: `persona.json`, then presets, then the scope mask.
+    /// `proactive.enabled == None` means nobody decided, so the runtime default applies.
+    pub fn effective_initiative_policy(&self, scope: &ActiveScope) -> InitiativePolicy {
+        let mut policy = self.manifest.initiative_policy.clone();
+        if let Some(ov) = self.load_scope_config(scope).initiative_policy.as_ref() {
+            policy.apply_override(ov);
+        }
+        policy.sanitized()
+    }
+
+    pub fn effective_self_memory_policy(&self, scope: &ActiveScope) -> SelfMemoryPolicy {
+        SelfMemoryPolicy {
+            enabled: self
+                .load_scope_config(scope)
+                .self_memory_enabled
+                .unwrap_or(self.manifest.self_memory.enabled),
+        }
+    }
+
+    pub fn effective_closeness_policy(&self, scope: &ActiveScope) -> ClosenessPolicy {
+        let mut policy = self.manifest.closeness.clone();
+        if let Some(ov) = self.load_scope_config(scope).closeness {
+            policy.enabled = ov.enabled.unwrap_or(policy.enabled);
+            policy.affects = ov.affects.unwrap_or(policy.affects);
+        }
+        policy
+    }
+
+    /// The persona's display name, for engine prompts that have to refer to the bot.
+    pub fn name(&self) -> &str {
+        &self.manifest.identity.name
+    }
+
+    /// Text of a due reminder as it is posted to chat.
+    pub fn format_reminder(&self, goal: &str) -> String {
+        format!("{}{goal}", self.manifest.voice_policy.reminder_prefix)
+    }
+
     /// Computes effective per-scope `ContentLimits` by layering hot-reloaded mask/preset overrides
     /// on top of the global `ContentLimits` defaults.
     pub fn effective_content_limits(
@@ -1144,7 +1363,7 @@ impl PersonaRegistry {
 
     /// Builds the Depth-0 Tail A-Anchor for Zone 4 (post-history, zero KV-cache invalidation):
     /// - Emits `reinforce.md` every `reinforce_every_n_turns` turns OR whenever a drift `corrective_hint` is active.
-    /// - Appends the targeted 1-line `[CORRECTIVE]` rule when previous turn drifted.
+    /// - Appends the targeted 1-line `<corrective>` rule when previous turn drifted.
     pub fn zone4_tail_anchor(
         &self,
         scope_turn_count: u32,
@@ -1201,13 +1420,18 @@ impl PersonaRegistry {
                 anchor_chunks.push(truncate_chars(ex, 200));
             }
             if !anchor_chunks.is_empty() {
-                parts.push(format!("[VOICE_ANCHOR] {}", anchor_chunks.join(" ")));
+                parts.push(format!(
+                    "<voice_anchor>{}</voice_anchor>",
+                    anchor_chunks.join(" ")
+                ));
             }
         }
+        // Hints stored by older versions still carry their bracket marker.
         if let Some(hint) = corrective_hint
-            && !hint.trim().is_empty()
+            .map(|h| h.trim().trim_start_matches("[CORRECTIVE]").trim())
+            .filter(|h| !h.is_empty())
         {
-            parts.push(hint.trim().to_string());
+            parts.push(format!("<corrective>{hint}</corrective>"));
         }
         if parts.is_empty() {
             None
@@ -1596,10 +1820,7 @@ pub fn extract_and_strip_at_tags(
     // Strip any stray closing `</at>` / `</AT>` tags if the model emitted paired `<at uid="...">...</at>`.
     let mut cleaned = String::with_capacity(out.len());
     let mut tail = out.as_str();
-    while let Some(pos) = tail
-        .to_ascii_lowercase()
-        .find("</at>")
-    {
+    while let Some(pos) = tail.to_ascii_lowercase().find("</at>") {
         cleaned.push_str(&tail[..pos]);
         tail = &tail[pos + 5..];
     }
@@ -2145,7 +2366,7 @@ mod tests {
             "normal English advice must NOT false-positive as SoulPromptLeak"
         );
 
-        // 3. Casual drift detector flags spaced `"作为 AI"` OOC + slop + numbered list wall -> targeted `[CORRECTIVE]`
+        // 3. Casual drift detector flags spaced `"作为 AI"` OOC + slop + numbered list wall -> targeted corrective hint
         let drifted = reg.sanitize_and_audit_outbound(
             "作为一个 AI，值得注意的是有以下几点：\n1. 第一点\n2. 第二点",
             &group,
@@ -2156,19 +2377,28 @@ mod tests {
         assert!(drifted.drift.ooc_hit);
         assert!(drifted.drift.slop_hit);
         assert!(drifted.drift.list_wall_hit);
-        let hint = drifted.drift.to_corrective_hint().unwrap();
-        assert!(hint.starts_with("[CORRECTIVE]"));
+        let hint = drifted
+            .drift
+            .to_corrective_hint(&reg.manifest.voice_policy.corrective_messages)
+            .unwrap();
+        assert!(!hint.contains('[') && !hint.contains('<'));
 
         // 4. Periodic Depth-0 Zone 4 anchor fires at interval & on corrective
         assert!(reg.zone4_tail_anchor(1, None).is_none());
         assert!(
             reg.zone4_tail_anchor(6, None)
                 .unwrap()
-                .contains("[VOICE_ANCHOR]")
+                .contains("<voice_anchor>")
         );
         let with_corr = reg.zone4_tail_anchor(2, Some(&hint)).unwrap();
-        assert!(with_corr.contains("[VOICE_ANCHOR]"));
-        assert!(with_corr.contains("[CORRECTIVE]"));
+        assert!(with_corr.contains("<voice_anchor>"));
+        assert!(with_corr.contains(&format!("<corrective>{hint}</corrective>")));
+        // A hint saved by an older version is shown once, in the new form.
+        assert!(
+            reg.zone4_tail_anchor(2, Some("[CORRECTIVE] keep it short"))
+                .unwrap()
+                .contains("<corrective>keep it short</corrective>")
+        );
     }
 
     #[test]
@@ -2578,5 +2808,361 @@ mod tests {
             smuggled.blocked_reason,
             Some(OutboundBlockReason::ForbiddenTerm)
         );
+    }
+
+    fn has_cjk(s: &str) -> bool {
+        s.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c))
+    }
+
+    #[test]
+    fn corrective_text_belongs_to_the_persona_and_defaults_to_neutral_wording() {
+        let all = DriftReport {
+            ooc_hit: true,
+            slop_hit: true,
+            list_wall_hit: true,
+            too_long_for_casual: true,
+        };
+        let dir = tempdir().unwrap();
+        fs::write(
+            dir.path().join("persona.json"),
+            r#"{ "identity": { "name": "June" } }"#,
+        )
+        .unwrap();
+        let june = PersonaRegistry::load_from_dir(dir.path()).unwrap();
+        let hint = all
+            .to_corrective_hint(&june.manifest.voice_policy.corrective_messages)
+            .unwrap();
+        assert!(!has_cjk(&hint), "English persona got Chinese text: {hint}");
+        // The default must not push a persona to hide being an AI.
+        assert!(!hint.to_lowercase().contains(" ai"), "{hint}");
+        let anchor = PersonaRegistry::neutral_fallback("June".into())
+            .zone4_tail_anchor(6, None)
+            .unwrap();
+        assert!(!has_cjk(&anchor));
+
+        fs::write(
+            dir.path().join("persona.json"),
+            r#"{ "voicePolicy": { "correctiveMessages": { "slop": "说人话", "ooc": "  " } } }"#,
+        )
+        .unwrap();
+        let custom = PersonaRegistry::load_from_dir(dir.path()).unwrap();
+        let hint = all
+            .to_corrective_hint(&custom.manifest.voice_policy.corrective_messages)
+            .unwrap();
+        assert!(hint.contains("说人话"));
+        assert!(hint.contains(CorrectiveMessages::DEFAULT_OOC));
+        assert!(!hint.contains(CorrectiveMessages::DEFAULT_SLOP));
+    }
+
+    #[test]
+    fn reminder_prefix_and_call_names_come_from_the_persona() {
+        let neutral = PersonaRegistry::neutral_fallback("x".into());
+        assert_eq!(neutral.format_reminder("stand-up"), "⏰ stand-up");
+
+        let dir = tempdir().unwrap();
+        fs::write(
+            dir.path().join("persona.json"),
+            r#"{ "identity": { "name": "June" }, "voicePolicy": { "reminderPrefix": "Hey, reminder: " } }"#,
+        )
+        .unwrap();
+        let june = PersonaRegistry::load_from_dir(dir.path()).unwrap();
+        assert_eq!(june.format_reminder("stand-up"), "Hey, reminder: stand-up");
+        assert_eq!(june.manifest.identity.call_names(), ["June"]);
+        assert_eq!(PersonaIdentity::default().call_names(), ["martin", "马丁"]);
+    }
+
+    #[test]
+    fn rhythm_policy_defaults_to_instant_and_inherits_through_presets() {
+        let scope = ActiveScope::group("qq", "42").unwrap();
+        let plain = PersonaRegistry::neutral_fallback("x".into()).effective_rhythm_policy(&scope);
+        assert_eq!(plain, RhythmPolicy::default());
+        assert!(!plain.may_delay_replies());
+        for hour in 0..24 {
+            assert_eq!(plain.sample_reply_delay_ms(hour), 0);
+        }
+        for _ in 0..50 {
+            assert!((250..=600).contains(&plain.sample_bubble_pause_ms()));
+        }
+
+        let dir = tempdir().unwrap();
+        let presets = dir.path().join("masks/presets");
+        fs::create_dir_all(&presets).unwrap();
+        fs::write(
+            dir.path().join("persona.json"),
+            r#"{ "rhythmPolicy": { "replyDelayMs": [900, 300], "activeHours": [22, 6], "offHoursDelayMs": [5000, 5000] } }"#,
+        )
+        .unwrap();
+        fs::write(
+            presets.join("calm.json"),
+            r#"{ "rhythmPolicy": { "bubblePauseMs": [1, 999999], "replyDelayMs": [100, 100] } }"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("masks/group__qq__42.json"),
+            r#"{ "extends": "calm", "rhythmPolicy": { "replyDelayMs": [50, 50] } }"#,
+        )
+        .unwrap();
+        let reg = PersonaRegistry::load_from_dir(dir.path()).unwrap();
+
+        let dm = reg.effective_rhythm_policy(&ActiveScope::private("qq", "1").unwrap());
+        assert_eq!(
+            dm.reply_delay_ms,
+            [300, 900],
+            "a reversed range is put in order"
+        );
+        let eff = reg.effective_rhythm_policy(&scope);
+        assert_eq!(
+            eff.bubble_pause_ms,
+            [MIN_BUBBLE_PAUSE_MS, MAX_BUBBLE_PAUSE_MS]
+        );
+        // The window wraps past midnight; outside it the extra wait is added.
+        assert_eq!(eff.sample_reply_delay_ms(23), 50);
+        assert_eq!(eff.sample_reply_delay_ms(5), 50);
+        assert_eq!(eff.sample_reply_delay_ms(12), 5_050);
+    }
+
+    #[test]
+    fn initiative_policy_defaults_change_nothing() {
+        let scope = ActiveScope::group("qq", "42").unwrap();
+        let neutral = PersonaRegistry::neutral_fallback("x".into());
+        let policy = neutral.effective_initiative_policy(&scope);
+        assert_eq!(policy, InitiativePolicy::default());
+        assert_eq!(policy.social_posture, SocialPosture::Balanced);
+        assert_eq!(policy.social_posture.gate_bias(), 0.0);
+        assert_eq!(policy.memory_recall_mode, MemoryRecallMode::Reactive);
+        assert_eq!(policy.working_reaction, None);
+        assert!(!policy.voice_workflows);
+        assert_eq!(policy.proactive.enabled, None);
+        assert_eq!(neutral.effective_multi_bubble_max(&scope), 1);
+        // Existing `PROACTIVE_ENABLED` deployments keep their idle check-ins, also when a persona
+        // sets only some of the fields.
+        assert_eq!(policy.proactive.modes, [ProactiveMode::IdleCheckin]);
+        let partial: PersonaManifest = serde_json::from_str(
+            r#"{ "initiativePolicy": { "proactive": { "cooldownSecs": 7200 } } }"#,
+        )
+        .unwrap();
+        assert_eq!(
+            partial.initiative_policy.proactive.modes,
+            [ProactiveMode::IdleCheckin]
+        );
+        // The shipped template spells the same defaults out.
+        let shipped = PersonaRegistry::load_from_dir("data/persona").unwrap();
+        assert_eq!(shipped.effective_initiative_policy(&scope), policy);
+    }
+
+    #[test]
+    fn initiative_policy_inherits_through_presets_masks_and_hot_reload() {
+        let dir = tempdir().unwrap();
+        let presets = dir.path().join("masks/presets");
+        fs::create_dir_all(&presets).unwrap();
+        let write = |rel: &str, body: &str| fs::write(dir.path().join(rel), body).unwrap();
+        write(
+            "persona.json",
+            r#"{
+              "voicePolicy": { "multiBubbleMax": 3 },
+              "initiativePolicy": {
+                "socialPosture": "quiet",
+                "workingReaction": "👀",
+                "proactive": { "minIdleSecs": 1, "cooldownSecs": 1, "quietStartHour": 99 }
+              }
+            }"#,
+        );
+        write(
+            "masks/presets/lively.json",
+            r#"{ "initiativePolicy": {
+                "socialPosture": "lively", "memoryRecallMode": "associative",
+                "proactive": { "enabled": true, "modes": ["followup", "idle_checkin"] }
+            } }"#,
+        );
+        write(
+            "masks/group__qq__1.json",
+            r#"{ "extends": "lively", "multiBubbleMax": 1, "initiativePolicy": {
+                "workingReaction": "", "voiceWorkflows": true, "proactive": { "modes": [] }
+            } }"#,
+        );
+        // The older flag still works, on its own and over an inherited value.
+        write("masks/group__qq__2.json", r#"{ "proactiveEnabled": true }"#);
+        write(
+            "masks/group__qq__3.json",
+            r#"{ "extends": "lively", "proactiveEnabled": false }"#,
+        );
+        write(
+            "masks/group__qq__4.json",
+            r#"{ "proactiveEnabled": false, "initiativePolicy": { "proactive": { "enabled": true } } }"#,
+        );
+        let reg = PersonaRegistry::load_from_dir(dir.path()).unwrap();
+        let of = |id: &str| reg.effective_initiative_policy(&ActiveScope::group("qq", id).unwrap());
+
+        let base = of("0");
+        assert_eq!(base.social_posture, SocialPosture::Quiet);
+        assert_eq!(base.working_reaction.as_deref(), Some("👀"));
+        assert_eq!(base.proactive.min_idle_secs, Some(MIN_PROACTIVE_IDLE_SECS));
+        assert_eq!(
+            base.proactive.cooldown_secs,
+            Some(MIN_PROACTIVE_COOLDOWN_SECS)
+        );
+        assert_eq!(base.proactive.quiet_start_hour, Some(23));
+
+        let one = of("1");
+        assert_eq!(one.social_posture, SocialPosture::Lively);
+        assert_eq!(one.memory_recall_mode, MemoryRecallMode::Associative);
+        assert_eq!(
+            one.working_reaction, None,
+            "an empty string switches it off"
+        );
+        assert!(one.voice_workflows);
+        assert_eq!(one.proactive.enabled, Some(true));
+        assert!(one.proactive.modes.is_empty());
+
+        assert_eq!(of("2").proactive.enabled, Some(true));
+        assert_eq!(of("3").proactive.enabled, Some(false));
+        assert_eq!(of("4").proactive.enabled, Some(true));
+        assert_eq!(
+            reg.effective_multi_bubble_max(&ActiveScope::group("qq", "0").unwrap()),
+            3
+        );
+        assert_eq!(
+            reg.effective_multi_bubble_max(&ActiveScope::group("qq", "1").unwrap()),
+            1
+        );
+
+        // Editing a mask takes effect without a restart.
+        let mask = dir.path().join("masks/group__qq__2.json");
+        fs::write(
+            &mask,
+            r#"{ "initiativePolicy": { "socialPosture": "balanced" } }"#,
+        )
+        .unwrap();
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(5);
+        fs::File::options()
+            .write(true)
+            .open(&mask)
+            .unwrap()
+            .set_modified(later)
+            .unwrap();
+        assert_eq!(of("2").social_posture, SocialPosture::Balanced);
+        assert_eq!(of("2").proactive.enabled, None);
+    }
+
+    #[test]
+    fn self_memory_and_closeness_are_opt_in_and_scoped() {
+        let scope = |id: &str| ActiveScope::group("qq", id).unwrap();
+        let neutral = PersonaRegistry::neutral_fallback("x".into());
+        assert!(!neutral.effective_self_memory_policy(&scope("1")).enabled);
+        assert!(!neutral.effective_closeness_policy(&scope("1")).enabled);
+
+        let dir = tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("masks/presets")).unwrap();
+        let write = |rel: &str, body: &str| fs::write(dir.path().join(rel), body).unwrap();
+        write(
+            "persona.json",
+            r#"{ "selfMemory": { "enabled": true }, "closeness": { "affects": ["gate", "proactive_dm"] } }"#,
+        );
+        write(
+            "masks/presets/friends.json",
+            r#"{ "closeness": { "enabled": true } }"#,
+        );
+        write(
+            "masks/group__qq__1.json",
+            r#"{ "extends": "friends", "selfMemory": { "enabled": false } }"#,
+        );
+        write(
+            "masks/group__qq__2.json",
+            r#"{ "extends": "friends", "closeness": { "affects": [] } }"#,
+        );
+        let reg = PersonaRegistry::load_from_dir(dir.path()).unwrap();
+        assert!(!reg.effective_self_memory_policy(&scope("1")).enabled);
+        assert!(reg.effective_self_memory_policy(&scope("2")).enabled);
+        let one = reg.effective_closeness_policy(&scope("1"));
+        assert!(one.affects(ClosenessEffect::Gate) && !one.affects(ClosenessEffect::Tone));
+        let two = reg.effective_closeness_policy(&scope("2"));
+        assert!(two.enabled && !two.affects(ClosenessEffect::Gate));
+        let unset = reg.effective_closeness_policy(&scope("3"));
+        assert!(
+            !unset.affects(ClosenessEffect::Gate),
+            "off means no effect, whatever is listed"
+        );
+    }
+
+    #[test]
+    fn working_reaction_accepts_only_a_short_emoji() {
+        let sanitized = |raw: &str| {
+            InitiativePolicy {
+                working_reaction: Some(raw.into()),
+                ..Default::default()
+            }
+            .sanitized()
+            .working_reaction
+        };
+        for ok in ["👀", "❤️", "👨‍💻", " 👍 "] {
+            assert_eq!(sanitized(ok).as_deref(), Some(ok.trim()));
+        }
+        for bad in ["", "ok", "<b>", "收到", "👀\n👀", "👀👀👀👀👀👀👀👀👀"]
+        {
+            assert_eq!(sanitized(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn example_personas_are_complete_and_differ_from_each_other() {
+        let root = Path::new("data/persona");
+        let protocol = fs::read_to_string(root.join("protocol.md")).unwrap();
+        let group = ActiveScope::group("telegram", "1").unwrap();
+        let dm = ActiveScope::private("telegram", "1").unwrap();
+        let load = |name: &str| {
+            let dir = root.join("examples").join(name);
+            assert_eq!(
+                fs::read_to_string(dir.join("protocol.md")).unwrap(),
+                protocol,
+                "{name}: protocol.md belongs to the engine and must match the template"
+            );
+            let reg = PersonaRegistry::load_from_dir(&dir).unwrap();
+            for scope in [&group, &dm] {
+                let zone1 = reg.render_zone1(scope);
+                let budget = reg.manifest.budgets.max_zone1_chars;
+                assert!(
+                    zone1.chars().count() < budget * 9 / 10,
+                    "{name}: Zone 1 is close to its budget"
+                );
+                assert!(zone1.contains(reg.name()) && !zone1.contains("{{name}}"));
+                assert!(!zone1.contains("Martin") && !zone1.contains("马丁"));
+            }
+            assert!(
+                reg.zone4_tail_anchor(reg.manifest.voice_policy.reinforce_every_n_turns, None)
+                    .is_some()
+            );
+            reg
+        };
+        let (june, azhe, nora) = (load("june"), load("azhe"), load("nora"));
+
+        let postures =
+            [&june, &azhe, &nora].map(|r| r.effective_initiative_policy(&group).social_posture);
+        assert_eq!(
+            postures,
+            [
+                SocialPosture::Lively,
+                SocialPosture::Balanced,
+                SocialPosture::Quiet
+            ]
+        );
+        assert!(
+            june.effective_initiative_policy(&dm)
+                .proactive
+                .allows(ProactiveMode::Followup)
+        );
+        assert!(
+            nora.effective_initiative_policy(&dm)
+                .proactive
+                .modes
+                .is_empty()
+        );
+        // Everything the engine says for a persona is in that persona's language.
+        for reg in [&june, &nora] {
+            let c = &reg.manifest.voice_policy.corrective_messages;
+            for text in [&c.ooc, &c.slop, &c.list_wall, &c.too_long] {
+                assert!(text.as_deref().is_some_and(|t| !has_cjk(t)));
+            }
+        }
+        assert!(has_cjk(&azhe.format_reminder("x")));
     }
 }

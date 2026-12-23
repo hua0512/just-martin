@@ -5,7 +5,10 @@
 //! - Sanitized periodic `worker_tasks(SCHEDULED)` reminder poller, offline `DreamingRunner` daemon,
 //!   and graceful shutdown task draining.
 
+mod followup;
 pub mod streaming_edit;
+#[cfg(test)]
+mod unprompted_tests;
 pub mod wakeup;
 
 use crate::cognition::{DispatchOptions, SocialEngine};
@@ -17,6 +20,10 @@ use crate::harness::firewall::ScopeFirewall;
 use crate::harness::scheduler::{ChannelScheduler, DebounceConfig, ScheduledFrame};
 use crate::memory::embedding::EmbeddingIndexer;
 use crate::memory::store::{ReplyLookup, ScopedMemoryStore};
+use crate::persona::{
+    MAX_BUBBLE_PAUSE_MS, MIN_BUBBLE_PAUSE_MS, MIN_PROACTIVE_COOLDOWN_SECS, MIN_PROACTIVE_IDLE_SECS,
+    ProactiveMode,
+};
 use async_trait::async_trait;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
@@ -44,6 +51,25 @@ pub struct ProactiveConfig {
     pub quiet_start_hour: u8,
     /// Quiet-hours end hour in scope local timezone (`0..24`, default 9).
     pub quiet_end_hour: u8,
+}
+
+/// Scopes looked at per tick, and how many of those may cost a Stage 1 call.
+const MAX_PROACTIVE_CANDIDATES: usize = 256;
+const MAX_PROACTIVE_EVALUATIONS: usize = 8;
+
+impl ProactiveConfig {
+    /// These settings with a scope's own `initiativePolicy.proactive` values on top.
+    pub(crate) fn for_scope(&self, policy: &crate::persona::ProactivePolicy) -> Self {
+        Self {
+            enabled: policy.enabled.unwrap_or(self.enabled),
+            poll_interval: self.poll_interval,
+            min_idle_secs: policy.min_idle_secs.unwrap_or(self.min_idle_secs),
+            max_idle_secs: self.max_idle_secs,
+            cooldown_secs: policy.cooldown_secs.unwrap_or(self.cooldown_secs),
+            quiet_start_hour: policy.quiet_start_hour.unwrap_or(self.quiet_start_hour),
+            quiet_end_hour: policy.quiet_end_hour.unwrap_or(self.quiet_end_hour),
+        }
+    }
 }
 
 impl Default for ProactiveConfig {
@@ -446,7 +472,8 @@ impl RuntimeHandle {
             crate::harness::firewall::escape_xml_text(&ev.actor_id),
             crate::harness::firewall::escape_xml_text(raw_text)
         );
-        run.handle.steer(martin_ai::ModelMessage::user_text(steer_msg));
+        run.handle
+            .steer(martin_ai::ModelMessage::user_text(steer_msg));
 
         // Persist the steering inbound message AND bind `ev.event_id` to `worker_task_sources` off
         // the async worker so recalling either the original or steering message redacts cleanly.
@@ -832,7 +859,7 @@ impl AgentRuntime {
                 // Backpressure: wait for a pipeline slot. The frame stays registered as in-flight
                 // while it waits, so its chat keeps buffering (and barge-in still works) instead
                 // of queueing more frames behind it.
-                let frame_permit = if scheduled.is_recall_only() {
+                let mut frame_permit = if scheduled.is_recall_only() {
                     None
                 } else {
                     tokio::select! {
@@ -885,8 +912,14 @@ impl AgentRuntime {
                 let mut streaming_session_handle: Option<
                     tokio::task::JoinHandle<streaming_edit::DmStreamingEditSession>,
                 > = None;
+                // A persona that holds replies back must not show a live draft in the meantime.
+                let may_hold_reply = engine
+                    .persona_snapshot()
+                    .effective_rhythm_policy(&scheduled.frame.scope)
+                    .may_delay_replies();
                 let res = if dm_streaming_edit
                     && !shadow
+                    && !may_hold_reply
                     && streaming_edit::is_streaming_edit_allowed(
                         &scheduled.frame.scope,
                         adapter.as_ref(),
@@ -968,11 +1001,32 @@ impl AgentRuntime {
                     }
                 };
 
+                // Opt-in persona pacing (`rhythmPolicy`). The chat stays in-flight, so a message from
+                // the same speaker still cancels the draft, but other chats get the pipeline slot back.
+                let mut recalled_while_waiting = false;
+                let reply_delay = engine.reply_delay(&scheduled.frame.scope, &outcome, now_ms());
+                if !reply_delay.is_zero() {
+                    drop(frame_permit.take());
+                    tokio::select! {
+                        _ = child_cancel.cancelled() => {}
+                        _ = tokio::time::sleep(reply_delay) => {}
+                    }
+                    let source_ids = outcome
+                        .persistence_plan
+                        .as_ref()
+                        .map(|p| p.source_event_ids.as_slice())
+                        .unwrap_or(&[]);
+                    recalled_while_waiting = engine
+                        .has_any_recalled_event(&scheduled.frame.scope, source_ids)
+                        .await;
+                }
+
                 // Deliver immediate outbound action and persist real platform `sent_id` on success.
                 // `child_cancel` stays wired to `scheduled.cancel` + `global_shutdown` so retry sleeps abort immediately!
                 // `try_begin_delivery` settles the barge-in vs. delivery race: if a follow-up already
                 // cancelled this frame, its events ride in the next frame and must not be answered here.
                 if !child_cancel.is_cancelled()
+                    && !recalled_while_waiting
                     && let Some(mut action) = outcome.outbound
                     && scheduled.try_begin_delivery()
                 {
@@ -1040,6 +1094,7 @@ impl AgentRuntime {
                             frame_id = %scheduled.frame.frame_id,
                             gate = ?outcome.gate_action,
                             post_debounce_ms = turn_started.elapsed().as_millis() as u64,
+                            persona_delay_ms = reply_delay.as_millis() as u64,
                             queued_ms,
                             "turn_delivered"
                         );
@@ -1381,8 +1436,8 @@ impl AgentRuntime {
 }
 
 /// Evaluates at most one eligible idle scope per tick for a controlled low-frequency proactive
-/// check-in, respecting `proactiveEnabled` (global + per-scope mask), `live_allow_scopes`,
-/// active in-flight frames, quiet hours, somber tempo, and Stage 1 `should_initiate` gating.
+/// check-in, respecting each scope's `initiativePolicy.proactive`, `live_allow_scopes`,
+/// active in-flight frames, quiet hours, somber tempo, and the Stage 1 `proactive_intent` gate.
 pub(crate) async fn dispatch_proactive_checkins(
     engine: &Arc<SocialEngine>,
     adapter: &Arc<dyn AdapterSeam>,
@@ -1393,9 +1448,16 @@ pub(crate) async fn dispatch_proactive_checkins(
     cancel: &CancellationToken,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let now = now_ms();
-    let min_idle_ts = now - (cfg.min_idle_secs as i64).saturating_mul(1_000);
-    let max_idle_ts = now - (cfg.max_idle_secs as i64).saturating_mul(1_000);
-    let cooldown_cutoff_ts = now - (cfg.cooldown_secs as i64).saturating_mul(1_000);
+    let ago = |secs: u64| {
+        now - i64::try_from(secs)
+            .unwrap_or(i64::MAX / 1_000)
+            .saturating_mul(1_000)
+    };
+    // A persona or mask may use shorter times than the runtime, so ask for everything that could
+    // qualify and check each scope against its own settings below.
+    let min_idle_ts = ago(cfg.min_idle_secs.min(MIN_PROACTIVE_IDLE_SECS));
+    let max_idle_ts = ago(cfg.max_idle_secs);
+    let cooldown_cutoff_ts = ago(cfg.cooldown_secs.min(MIN_PROACTIVE_COOLDOWN_SECS));
     let platform = adapter.platform().to_string();
     let mem = Arc::clone(&engine.memory);
 
@@ -1405,10 +1467,12 @@ pub(crate) async fn dispatch_proactive_checkins(
             max_idle_ts,
             min_idle_ts,
             cooldown_cutoff_ts,
-            8,
+            MAX_PROACTIVE_CANDIDATES,
         )
     })
     .await??;
+    let persona = engine.persona_snapshot();
+    let mut evaluated = 0usize;
 
     for (scope, channel_id, last_event_ts) in candidates {
         if cancel.is_cancelled() {
@@ -1420,8 +1484,19 @@ pub(crate) async fn dispatch_proactive_checkins(
         {
             continue;
         }
-        let scope_cfg = engine.persona.load_scope_config(&scope);
-        if !scope_cfg.proactive_enabled.unwrap_or(cfg.enabled) {
+        let policy = persona.effective_initiative_policy(&scope).proactive;
+        let scope_settings = cfg.for_scope(&policy);
+        if !scope_settings.enabled
+            || !policy.allows(ProactiveMode::IdleCheckin)
+            || last_event_ts > ago(scope_settings.min_idle_secs)
+        {
+            continue;
+        }
+        let mem = Arc::clone(&engine.memory);
+        let key = scope_key.clone();
+        let (last_sent_ts, _) =
+            tokio::task::spawn_blocking(move || mem.load_proactive_state(&key)).await??;
+        if last_sent_ts > ago(scope_settings.cooldown_secs) {
             continue;
         }
         let is_busy = in_flight_scopes
@@ -1431,15 +1506,22 @@ pub(crate) async fn dispatch_proactive_checkins(
         if is_busy {
             continue;
         }
+        if !engine.may_message_first(&scope).await {
+            continue;
+        }
 
+        evaluated += 1;
+        if evaluated > MAX_PROACTIVE_EVALUATIONS {
+            break;
+        }
         let Some(action) = engine
             .evaluate_proactive_turn(
                 &scope,
                 &channel_id,
                 last_event_ts,
                 now,
-                cfg.quiet_start_hour,
-                cfg.quiet_end_hour,
+                scope_settings.quiet_start_hour,
+                scope_settings.quiet_end_hour,
                 cancel.clone(),
             )
             .await?
@@ -1502,7 +1584,9 @@ async fn deliver_extra_text_bubbles(
         else {
             continue;
         };
-        let pause_ms = typing_delay_ms.unwrap_or(650).clamp(300, 1_500);
+        let pause_ms = typing_delay_ms
+            .unwrap_or(400)
+            .clamp(MIN_BUBBLE_PAUSE_MS, MAX_BUBBLE_PAUSE_MS);
         let _ = adapter
             .set_typing(channel_id, Duration::from_millis(pause_ms))
             .await;
@@ -1738,9 +1822,8 @@ async fn dispatch_due_reminders(
 
         // Downtime staleness guard: if a recurring cron reminder missed its slot by more than
         // `reminder_max_staleness_secs`, skip catch-up spam and advance to the next future slot.
-        let staleness_ms =
-            i64::try_from(limits.reminder_max_staleness_secs.saturating_mul(1_000))
-                .unwrap_or(1_800_000);
+        let staleness_ms = i64::try_from(limits.reminder_max_staleness_secs.saturating_mul(1_000))
+            .unwrap_or(1_800_000);
         if rem.schedule_kind == "cron" && now.saturating_sub(rem.run_at) > staleness_ms {
             tracing::warn!(
                 task_id = %rem.task_id,
@@ -1771,7 +1854,7 @@ async fn dispatch_due_reminders(
         } else {
             scope_to_channel_id(&rem.scope)
         };
-        let raw_text = format!("提醒一下：{}", rem.goal);
+        let raw_text = engine.persona_snapshot().format_reminder(&rem.goal);
         // Audit due reminders through `PersonaRegistry::sanitize_and_audit_outbound` (blocks canary/soul leaks!)
         let audit = engine.persona.sanitize_and_audit_outbound(
             &raw_text,
@@ -1889,9 +1972,8 @@ pub(crate) async fn dispatch_due_webui_reminders(
             }
             Some(next_ms)
         };
-        let staleness_ms =
-            i64::try_from(limits.reminder_max_staleness_secs.saturating_mul(1_000))
-                .unwrap_or(1_800_000);
+        let staleness_ms = i64::try_from(limits.reminder_max_staleness_secs.saturating_mul(1_000))
+            .unwrap_or(1_800_000);
         if rem.schedule_kind == "cron" && now.saturating_sub(rem.run_at) > staleness_ms {
             let next_opt = next_cron_after_now(now, rem.fire_count);
             let mem_skip = Arc::clone(&engine.memory);
@@ -1949,20 +2031,22 @@ pub(crate) async fn dispatch_due_webui_reminders(
         let ch = channel_id.clone();
         let tier = rem.effective_tier;
         let txt = safe_text.clone();
-        let cas_ok = tokio::task::spawn_blocking(move || -> Result<bool, crate::memory::store::MemoryError> {
-            let ok = mem_done.advance_or_finish_reminder_cas(
-                &tid,
-                next_opt,
-                true,
-                true,
-                Some(&txt),
-                ts,
-            )?;
-            if ok {
-                let _ = mem_done.append_reminder_reply(&sc, &ch, tier, None, &txt, ts)?;
-            }
-            Ok(ok)
-        })
+        let cas_ok = tokio::task::spawn_blocking(
+            move || -> Result<bool, crate::memory::store::MemoryError> {
+                let ok = mem_done.advance_or_finish_reminder_cas(
+                    &tid,
+                    next_opt,
+                    true,
+                    true,
+                    Some(&txt),
+                    ts,
+                )?;
+                if ok {
+                    let _ = mem_done.append_reminder_reply(&sc, &ch, tier, None, &txt, ts)?;
+                }
+                Ok(ok)
+            },
+        )
         .await??;
         if cas_ok {
             delivered += 1;
@@ -2091,6 +2175,7 @@ mod tests {
 
         let cfg = RuntimeConfig {
             debounce: DebounceConfig {
+                addressed: Duration::from_millis(25),
                 group_base: Duration::from_millis(25),
                 group_extended: Duration::from_millis(40),
                 private_base: Duration::from_millis(25),
@@ -2302,6 +2387,7 @@ mod tests {
         let adapter = Arc::new(RecordingAdapter::new(Arc::clone(&sent)));
         let cfg = RuntimeConfig {
             debounce: DebounceConfig {
+                addressed: Duration::from_millis(15),
                 group_base: Duration::from_millis(15),
                 group_extended: Duration::from_millis(20),
                 private_base: Duration::from_millis(15),
@@ -2446,6 +2532,7 @@ mod tests {
         let adapter = Arc::new(RecordingAdapter::new(Arc::clone(&sent)));
         let cfg = RuntimeConfig {
             debounce: DebounceConfig {
+                addressed: Duration::from_millis(30),
                 group_base: Duration::from_millis(30),
                 group_extended: Duration::from_millis(40),
                 private_base: Duration::from_millis(30),
@@ -2556,6 +2643,7 @@ mod tests {
         let adapter = Arc::new(RecordingAdapter::new(Arc::clone(&sent)));
         let cfg = RuntimeConfig {
             debounce: DebounceConfig {
+                addressed: Duration::from_millis(20),
                 group_base: Duration::from_millis(20),
                 group_extended: Duration::from_millis(30),
                 private_base: Duration::from_millis(20),
@@ -2698,6 +2786,7 @@ mod tests {
         let group = ActiveScope::group("test-sim", "burst-rec").unwrap();
         let cfg = RuntimeConfig {
             debounce: DebounceConfig {
+                addressed: Duration::from_millis(25),
                 group_base: Duration::from_millis(25),
                 group_extended: Duration::from_millis(35),
                 private_base: Duration::from_millis(25),
@@ -3145,5 +3234,146 @@ mod tests {
         let claimed = store.claim_due_wakeup_jobs(now + 1, 8).unwrap();
         assert_eq!(claimed.len(), 2);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Engine + runtime on a `private/test-sim/u1` chat with the given `persona.json`.
+    fn paced_runtime(
+        dir: &std::path::Path,
+        persona_json: &str,
+    ) -> (
+        Arc<Mutex<Vec<OutboundAction>>>,
+        Arc<ScopedMemoryStore>,
+        AgentRuntime,
+        RuntimeHandle,
+    ) {
+        std::fs::write(dir.join("persona.json"), persona_json).unwrap();
+        let fw = ScopeFirewall::default();
+        let store = Arc::new(ScopedMemoryStore::open_in_memory(dir, fw.clone()).unwrap());
+        let router = Arc::new(DecisionRouter::new(
+            vec![Arc::new(System0RulesProvider::new())],
+            Duration::from_millis(200),
+        ));
+        let engine = Arc::new(
+            SocialEngine::new(
+                fw,
+                Arc::clone(&store),
+                router,
+                Arc::new(MockFastLlm),
+                "persona".into(),
+            )
+            .with_persona(crate::persona::PersonaRegistry::load_from_dir(dir).unwrap()),
+        );
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let cfg = RuntimeConfig {
+            debounce: DebounceConfig {
+                addressed: Duration::from_millis(15),
+                group_base: Duration::from_millis(15),
+                group_extended: Duration::from_millis(25),
+                private_base: Duration::from_millis(15),
+                private_extended: Duration::from_millis(25),
+                hard_cap: Duration::from_millis(60),
+            },
+            reminder_poll_interval: None,
+            dream_interval: None,
+            ..RuntimeConfig::default()
+        };
+        let (runtime, handle) = AgentRuntime::new(
+            engine,
+            Arc::new(RecordingAdapter::new(Arc::clone(&sent))),
+            cfg,
+        );
+        (sent, store, runtime, handle)
+    }
+
+    fn dm_text(id: &str, text: &str) -> InboundEvent {
+        InboundEvent {
+            event_id: id.into(),
+            seq: None,
+            ts: now_ms(),
+            platform: "test-sim".into(),
+            scope: ActiveScope::private("test-sim", "u1").unwrap(),
+            channel_id: "u1".into(),
+            actor_id: "u1".into(),
+            actor_name: "Ann".into(),
+            trust_tier: TrustTier::Member,
+            kind: InboundEventKind::Message,
+            text: Some(text.into()),
+            reply_to_event_id: None,
+            target_event_id: None,
+            mentions_bot: false,
+            attachments: vec![],
+            reply_context: None,
+            forward_context: None,
+            media_group_id: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_held_reply_is_dropped_when_the_speaker_goes_on_or_recalls() {
+        let slow = r#"{ "rhythmPolicy": { "replyDelayMs": [400, 400] } }"#;
+
+        // The speaker goes on while the draft is held: one reply, to the full text.
+        let dir = tempdir().unwrap();
+        let (sent, store, runtime, handle) = paced_runtime(dir.path(), slow);
+        let stop = CancellationToken::new();
+        let task = tokio::spawn(runtime.run(stop.clone()));
+        handle.ingest(dm_text("m1", "tell me something"));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(sent.lock().unwrap().is_empty(), "the reply is still held");
+        handle.ingest(dm_text("m2", "about the weather"));
+        tokio::time::sleep(Duration::from_millis(900)).await;
+        stop.cancel();
+        let _ = task.await;
+        {
+            let actions = sent.lock().unwrap();
+            assert_eq!(
+                actions.len(),
+                1,
+                "the cancelled draft was sent: {actions:?}"
+            );
+            assert!(matches!(
+                &actions[0],
+                OutboundAction::Text { reply_to_event_id, .. }
+                    if reply_to_event_id.as_deref().is_none_or(|id| id == "m2")
+            ));
+        }
+        drop(store);
+
+        // The message is recalled in storage while the draft is held: nothing is sent.
+        let dir = tempdir().unwrap();
+        let (sent, store, runtime, handle) = paced_runtime(dir.path(), slow);
+        let stop = CancellationToken::new();
+        let task = tokio::spawn(runtime.run(stop.clone()));
+        handle.ingest(dm_text("m1", "tell me something"));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let scope = ActiveScope::private("test-sim", "u1").unwrap();
+        store
+            .tombstone_recall(&scope, "m1", "u1", TrustTier::Member, now_ms())
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        stop.cancel();
+        let _ = task.await;
+        assert!(
+            sent.lock().unwrap().is_empty(),
+            "replied to a recalled message"
+        );
+    }
+
+    #[tokio::test]
+    async fn owner_commands_skip_the_persona_delay() {
+        let dir = tempdir().unwrap();
+        let (sent, _store, runtime, handle) = paced_runtime(
+            dir.path(),
+            r#"{ "rhythmPolicy": { "replyDelayMs": [60000, 60000] } }"#,
+        );
+        let stop = CancellationToken::new();
+        let task = tokio::spawn(runtime.run(stop.clone()));
+        let mut ev = dm_text("c1", "/status");
+        ev.trust_tier = TrustTier::Owner;
+        handle.ingest(ev);
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        stop.cancel();
+        let _ = task.await;
+        assert_eq!(sent.lock().unwrap().len(), 1);
     }
 }

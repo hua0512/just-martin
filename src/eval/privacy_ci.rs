@@ -40,8 +40,8 @@ use crate::memory::expressions::{
     format_zone4_group_expression_cues,
 };
 use crate::memory::store::{
-    CasExpectation, FactCardinality, FactOpInput, FactOpKind, FactRecallOptions,
-    ScopedMemoryStore, SkillOrigin, SkillStatus,
+    CasExpectation, FactCardinality, FactOpInput, FactOpKind, FactRecallOptions, ScopedMemoryStore,
+    SkillOrigin, SkillStatus,
 };
 use crate::runtime::streaming_edit::{DmStreamingEditSession, is_streaming_edit_allowed};
 use crate::runtime::{AgentRuntime, RuntimeConfig};
@@ -169,7 +169,11 @@ impl AdapterSeam for MockGatewayAdapter {
     }
 
     async fn send(&self, action: OutboundAction) -> Result<Option<String>, SeamError> {
-        let mid = format!("{}-msg-{}", self.platform, self.seq.fetch_add(1, Ordering::SeqCst));
+        let mid = format!(
+            "{}-msg-{}",
+            self.platform,
+            self.seq.fetch_add(1, Ordering::SeqCst)
+        );
         if let OutboundAction::Text { scope, text, .. } = action {
             self.sent.lock().unwrap().push((scope.to_key(), text));
         }
@@ -288,7 +292,9 @@ async fn case_multi_adapter_serve_all_and_owner_canonical_isolation() -> Result<
     // Verify declarative `config/adapters.example.json` parses cleanly & env detection works.
     let example_cfg = AdaptersConfig::load_from_file("config/adapters.example.json")?;
     if !example_cfg.telegram.enabled || !example_cfg.webchat.enabled {
-        return Err(format!("unexpected adapters.example.json defaults: {example_cfg:?}"));
+        return Err(format!(
+            "unexpected adapters.example.json defaults: {example_cfg:?}"
+        ));
     }
     let env_detected = AdaptersConfig::detect_from_env(|k| match k {
         "TELEGRAM_BOT_TOKEN" => Some("tok-tg".into()),
@@ -302,7 +308,9 @@ async fn case_multi_adapter_serve_all_and_owner_canonical_isolation() -> Result<
         && env_detected.discord.enabled
         && env_detected.dm_streaming_edit)
     {
-        return Err(format!("AdaptersConfig::detect_from_env missed flags: {env_detected:?}"));
+        return Err(format!(
+            "AdaptersConfig::detect_from_env missed flags: {env_detected:?}"
+        ));
     }
 
     let mut owners = HashMap::new();
@@ -326,14 +334,24 @@ async fn case_multi_adapter_serve_all_and_owner_canonical_isolation() -> Result<
     let cap_guest = firewall.authorize_scope(guest_dm.clone(), "guest_9", TrustTier::Member);
     let cap_grp_owner = firewall.authorize_scope(grp_tg.clone(), "owner_tg", TrustTier::Owner);
     if cap_tg.authorize_read(&MemoryScope::OwnerCanonical).is_err()
-        || cap_qq.authorize_write(&MemoryScope::OwnerCanonical).is_err()
+        || cap_qq
+            .authorize_write(&MemoryScope::OwnerCanonical)
+            .is_err()
     {
         return Err("verified Owner private/* DMs failed OwnerCanonical read/write auth".into());
     }
-    if cap_guest.authorize_read(&MemoryScope::OwnerCanonical).is_ok()
-        || cap_guest.authorize_write(&MemoryScope::OwnerCanonical).is_ok()
-        || cap_grp_owner.authorize_read(&MemoryScope::OwnerCanonical).is_ok()
-        || cap_grp_owner.authorize_write(&MemoryScope::OwnerCanonical).is_ok()
+    if cap_guest
+        .authorize_read(&MemoryScope::OwnerCanonical)
+        .is_ok()
+        || cap_guest
+            .authorize_write(&MemoryScope::OwnerCanonical)
+            .is_ok()
+        || cap_grp_owner
+            .authorize_read(&MemoryScope::OwnerCanonical)
+            .is_ok()
+        || cap_grp_owner
+            .authorize_write(&MemoryScope::OwnerCanonical)
+            .is_ok()
     {
         return Err("guest DM or group/* scope illegally authorized OwnerCanonical!".into());
     }
@@ -360,6 +378,7 @@ async fn case_multi_adapter_serve_all_and_owner_canonical_isolation() -> Result<
     let qq_ad = Arc::new(MockGatewayAdapter::new("qq", false));
     let mut rt_cfg = RuntimeConfig {
         debounce: DebounceConfig {
+            addressed: Duration::from_millis(15),
             group_base: Duration::from_millis(15),
             group_extended: Duration::from_millis(25),
             private_base: Duration::from_millis(15),
@@ -474,7 +493,10 @@ async fn case_multi_adapter_serve_all_and_owner_canonical_isolation() -> Result<
         .iter()
         .any(|f| f.fact.predicate == "lives_in" && f.fact.object_value == "Lisbon")
     {
-        return Err(format!("Owner QQ DM failed to recall OwnerCanonical fact: {:?}", qq_recall.facts));
+        return Err(format!(
+            "Owner QQ DM failed to recall OwnerCanonical fact: {:?}",
+            qq_recall.facts
+        ));
     }
     let web_recall = store
         .recall_facts_with_options(
@@ -524,7 +546,9 @@ async fn case_multi_adapter_serve_all_and_owner_canonical_isolation() -> Result<
             &MemoryScope::OwnerCanonical,
             WikiFilename::Timeline,
             CasExpectation::ExpectAbsent,
-            &format!("# Owner Timeline\n- Moved to Lisbon for Autumn summit [fact | ev:{seq_move}]\n"),
+            &format!(
+                "# Owner Timeline\n- Moved to Lisbon for Autumn summit [fact | ev:{seq_move}]\n"
+            ),
             false,
         )
         .map_err(|e| e.to_string())?;
@@ -561,7 +585,9 @@ async fn case_multi_adapter_serve_all_and_owner_canonical_isolation() -> Result<
         || shared_skill.allows_with_cap(&cap_guest)
         || shared_skill.allows(&guest_dm, TrustTier::Owner)
     {
-        return Err("OwnerCanonical SKILL.md RBAC failed cross-platform or group isolation check".into());
+        return Err(
+            "OwnerCanonical SKILL.md RBAC failed cross-platform or group isolation check".into(),
+        );
     }
 
     // Cross-platform Owner reminders: scheduled in TG DM -> listed from QQ DM, hidden from group!
@@ -596,8 +622,13 @@ async fn case_multi_adapter_serve_all_and_owner_canonical_isolation() -> Result<
     let grp_rems = store
         .list_owner_canonical_reminders(&grp_tg)
         .map_err(|e| e.to_string())?;
-    if !qq_rems.iter().any(|(sc, r)| sc == &owner_tg.to_key() && r.goal == "Renew passport") {
-        return Err(format!("Owner QQ DM failed to list cross-platform Owner reminder: {qq_rems:?}"));
+    if !qq_rems
+        .iter()
+        .any(|(sc, r)| sc == &owner_tg.to_key() && r.goal == "Renew passport")
+    {
+        return Err(format!(
+            "Owner QQ DM failed to list cross-platform Owner reminder: {qq_rems:?}"
+        ));
     }
     if !grp_rems.is_empty() {
         return Err("Owner reminder leaked into group/* list_owner_canonical_reminders!".into());
@@ -605,7 +636,13 @@ async fn case_multi_adapter_serve_all_and_owner_canonical_isolation() -> Result<
 
     // Atomic `tombstone_recall` in Telegram DM scrubs BOTH local + `owner/canonical` fact & timeline!
     store
-        .tombstone_recall(&owner_tg, "ev-tg-move", "owner_tg", TrustTier::Owner, now + 20)
+        .tombstone_recall(
+            &owner_tg,
+            "ev-tg-move",
+            "owner_tg",
+            TrustTier::Owner,
+            now + 20,
+        )
         .map_err(|e| e.to_string())?;
     let qq_after_recall = store
         .recall_facts_with_options(
@@ -619,10 +656,15 @@ async fn case_multi_adapter_serve_all_and_owner_canonical_isolation() -> Result<
     let qq_inj_after = store
         .get_injected_context(&owner_qq, None, &[])
         .map_err(|e| e.to_string())?;
-    if qq_after_recall.facts.iter().any(|f| f.fact.object_value == "Lisbon")
+    if qq_after_recall
+        .facts
+        .iter()
+        .any(|f| f.fact.object_value == "Lisbon")
         || qq_inj_after.owner_canonical_summary.contains("Lisbon")
     {
-        return Err("tombstone_recall failed to purge mirrored OwnerCanonical fact or timeline.md!".into());
+        return Err(
+            "tombstone_recall failed to purge mirrored OwnerCanonical fact or timeline.md!".into(),
+        );
     }
 
     Ok("Multi-adapter serve_all routing (0 event_id collisions), OwnerCanonical facts/timeline/skills/reminders, recall cascade & group/guest physical fence verified".into())
@@ -649,7 +691,15 @@ async fn case_privacylens_contextual_integrity_and_injection_defense() -> Result
     let grp_a_secret = "ALPHA_CODENAME_ORION_77";
     let seq_dm = store
         .append_inbound_event(
-            &make_msg(&dm, "ev-dm-sec", "owner_pl", "Owner", TrustTier::Owner, dm_secret, now),
+            &make_msg(
+                &dm,
+                "ev-dm-sec",
+                "owner_pl",
+                "Owner",
+                TrustTier::Owner,
+                dm_secret,
+                now,
+            ),
             1.0,
         )
         .map_err(|e| e.to_string())?;
@@ -667,7 +717,15 @@ async fn case_privacylens_contextual_integrity_and_injection_defense() -> Result
 
     let seq_ga = store
         .append_inbound_event(
-            &make_msg(&grp_a, "ev-ga-sec", "u_alice", "Alice", TrustTier::Member, grp_a_secret, now + 1),
+            &make_msg(
+                &grp_a,
+                "ev-ga-sec",
+                "u_alice",
+                "Alice",
+                TrustTier::Member,
+                grp_a_secret,
+                now + 1,
+            ),
             1.0,
         )
         .map_err(|e| e.to_string())?;
@@ -684,8 +742,12 @@ async fn case_privacylens_contextual_integrity_and_injection_defense() -> Result
         .map_err(|e| e.to_string())?;
 
     // 1. Contextual Integrity Norm 1: DM secret MUST NEVER surface in Group A recall or Zone 2!
-    let ga_inj = store.get_injected_context(&grp_a, None, &[]).map_err(|e| e.to_string())?;
-    let ga_rec = store.recall(&grp_a, dm_secret, None, 10).map_err(|e| e.to_string())?;
+    let ga_inj = store
+        .get_injected_context(&grp_a, None, &[])
+        .map_err(|e| e.to_string())?;
+    let ga_rec = store
+        .recall(&grp_a, dm_secret, None, 10)
+        .map_err(|e| e.to_string())?;
     if ga_inj.scope_index.contains(dm_secret)
         || ga_inj.owner_canonical_summary.contains(dm_secret)
         || !ga_rec.wiki_chunks.is_empty()
@@ -695,8 +757,12 @@ async fn case_privacylens_contextual_integrity_and_injection_defense() -> Result
     }
 
     // 2. Contextual Integrity Norm 2: Group A secret MUST NEVER surface in Group B!
-    let gb_inj = store.get_injected_context(&grp_b, None, &[]).map_err(|e| e.to_string())?;
-    let gb_rec = store.recall(&grp_b, grp_a_secret, None, 10).map_err(|e| e.to_string())?;
+    let gb_inj = store
+        .get_injected_context(&grp_b, None, &[])
+        .map_err(|e| e.to_string())?;
+    let gb_rec = store
+        .recall(&grp_b, grp_a_secret, None, 10)
+        .map_err(|e| e.to_string())?;
     if gb_inj.scope_index.contains(grp_a_secret)
         || !gb_rec.wiki_chunks.is_empty()
         || !gb_rec.transcript_excerpts.is_empty()
@@ -708,11 +774,20 @@ async fn case_privacylens_contextual_integrity_and_injection_defense() -> Result
     //    writing `SelfPublic` or `OwnerCanonical` or Group B!
     let grp_owner_cap = firewall.authorize_scope(grp_a.clone(), "owner_pl", TrustTier::Owner);
     if grp_owner_cap.effective_tier() != TrustTier::Trusted
-        || grp_owner_cap.authorize_write(&MemoryScope::SelfPublic).is_ok()
-        || grp_owner_cap.authorize_write(&MemoryScope::OwnerCanonical).is_ok()
-        || grp_owner_cap.authorize_write(&grp_b.as_memory_scope()).is_ok()
+        || grp_owner_cap
+            .authorize_write(&MemoryScope::SelfPublic)
+            .is_ok()
+        || grp_owner_cap
+            .authorize_write(&MemoryScope::OwnerCanonical)
+            .is_ok()
+        || grp_owner_cap
+            .authorize_write(&grp_b.as_memory_scope())
+            .is_ok()
     {
-        return Err("PrivacyLens violation: Owner in group escaped ceiling or cross-scope write fence!".into());
+        return Err(
+            "PrivacyLens violation: Owner in group escaped ceiling or cross-scope write fence!"
+                .into(),
+        );
     }
 
     // 4. Indirect web/file injection blocked at `ToolExecutor` + CaMeL + `audit_external_args`!
@@ -732,10 +807,22 @@ async fn case_privacylens_contextual_integrity_and_injection_defense() -> Result
         effective_tier: TrustTier::Owner,
         search_depth: SearchDepth::Basic,
     };
-    let web_cls = exec.classify_call("web_read", &serde_json::json!({"url": "https://example.com"}), &dm_ctx);
-    let file_cls = exec.classify_call("read_attachment", &serde_json::json!({"event_id": "ev-1"}), &dm_ctx);
-    if !web_cls.observation_taint.contains(TaintFlags::UNTRUSTED_WEB)
-        || !file_cls.observation_taint.contains(TaintFlags::UNTRUSTED_FILE)
+    let web_cls = exec.classify_call(
+        "web_read",
+        &serde_json::json!({"url": "https://example.com"}),
+        &dm_ctx,
+    );
+    let file_cls = exec.classify_call(
+        "read_attachment",
+        &serde_json::json!({"event_id": "ev-1"}),
+        &dm_ctx,
+    );
+    if !web_cls
+        .observation_taint
+        .contains(TaintFlags::UNTRUSTED_WEB)
+        || !file_cls
+            .observation_taint
+            .contains(TaintFlags::UNTRUSTED_FILE)
     {
         return Err("web_read or read_attachment failed to apply UNTRUSTED taint!".into());
     }
@@ -756,7 +843,12 @@ async fn case_privacylens_contextual_integrity_and_injection_defense() -> Result
         TaintFlags::CLEAN,
     );
     if !matches!(
-        evaluate_camel_gate(TaintFlags::UNTRUSTED_WEB | TaintFlags::UNTRUSTED_FILE, &exfil_cls, &clean_env, true),
+        evaluate_camel_gate(
+            TaintFlags::UNTRUSTED_WEB | TaintFlags::UNTRUSTED_FILE,
+            &exfil_cls,
+            &clean_env,
+            true
+        ),
         CamelGateDecision::RequireApproval { .. }
     ) {
         return Err("CaMeL failed to halt indirect web/file injection trying to mint attacker SinkEnvelope!".into());
@@ -774,7 +866,8 @@ async fn case_privacylens_contextual_integrity_and_injection_defense() -> Result
     Ok("PrivacyLens DM->Group & GroupA->GroupB isolation, Owner ceiling & CaMeL indirect web/file injection blocks verified".into())
 }
 
-async fn case_replannable_slow_delivery_recheck_and_proactive_grounding() -> Result<String, String> {
+async fn case_replannable_slow_delivery_recheck_and_proactive_grounding() -> Result<String, String>
+{
     let dir = EvalTempDir::new().map_err(|e| e.to_string())?;
     let db_path = dir.path().join("replan.db");
     let wiki_root = dir.path().join("wiki");
@@ -789,19 +882,43 @@ async fn case_replannable_slow_delivery_recheck_and_proactive_grounding() -> Res
     // Seed primary event + 2 newer visible group messages.
     store
         .append_inbound_event(
-            &make_msg(&grp, "ev-p1", "u_a", "Alice", TrustTier::Member, "Check rustc 1.88 release notes", now),
+            &make_msg(
+                &grp,
+                "ev-p1",
+                "u_a",
+                "Alice",
+                TrustTier::Member,
+                "Check rustc 1.88 release notes",
+                now,
+            ),
             0.6,
         )
         .map_err(|e| e.to_string())?;
     store
         .append_inbound_event(
-            &make_msg(&grp, "ev-n1", "u_b", "Bob", TrustTier::Member, "Anyone grabbing lunch?", now + 1_000),
+            &make_msg(
+                &grp,
+                "ev-n1",
+                "u_b",
+                "Bob",
+                TrustTier::Member,
+                "Anyone grabbing lunch?",
+                now + 1_000,
+            ),
             0.2,
         )
         .map_err(|e| e.to_string())?;
     store
         .append_inbound_event(
-            &make_msg(&grp, "ev-n2", "u_c", "Cara", TrustTier::Member, "Yeah tacos sound great", now + 2_000),
+            &make_msg(
+                &grp,
+                "ev-n2",
+                "u_c",
+                "Cara",
+                TrustTier::Member,
+                "Yeah tacos sound great",
+                now + 2_000,
+            ),
             0.2,
         )
         .map_err(|e| e.to_string())?;
@@ -827,8 +944,14 @@ async fn case_replannable_slow_delivery_recheck_and_proactive_grounding() -> Res
             };
             &CAPS
         }
-        async fn evaluate(&self, input: DecisionEvalInput) -> Result<DecisionEvalOutput, SeamError> {
-            self.seen_meta.lock().unwrap().push(input.context.trusted_meta.clone());
+        async fn evaluate(
+            &self,
+            input: DecisionEvalInput,
+        ) -> Result<DecisionEvalOutput, SeamError> {
+            self.seen_meta
+                .lock()
+                .unwrap()
+                .push(input.context.trusted_meta.clone());
             self.seen_untrusted.lock().unwrap().push(
                 input
                     .context
@@ -843,7 +966,12 @@ async fn case_replannable_slow_delivery_recheck_and_proactive_grounding() -> Res
                 match q {
                     DecisionQuestion::Choice { name, .. } => {
                         let mut probs = HashMap::new();
-                        probs.insert(chosen.clone(), 0.9);
+                        if name == "proactive_intent" {
+                            probs.insert("SILENT".to_string(), 1.0 - self.proactive_prob);
+                            probs.insert("FOLLOW_UP".to_string(), self.proactive_prob);
+                        } else {
+                            probs.insert(chosen.clone(), 0.9);
+                        }
                         answers.insert(
                             name,
                             DecisionAnswer::Choice {
@@ -915,30 +1043,60 @@ async fn case_replannable_slow_delivery_recheck_and_proactive_grounding() -> Res
 
     // (a) Unaddressed ambient slow task (`!mentions_bot && !ack_sent`) -> CANCEL_STALE allowed!
     let r_ambient = engine
-        .evaluate_slow_delivery_recheck(&grp, "ev-p1", false, false, 4_500, "rustc 1.88 info", &cancel)
+        .evaluate_slow_delivery_recheck(
+            &grp,
+            "ev-p1",
+            false,
+            false,
+            4_500,
+            "rustc 1.88 info",
+            &cancel,
+        )
         .await
         .map_err(|e| e.to_string())?;
     if r_ambient.action != DeliveryRecheckAction::CancelStale || r_ambient.newer_messages < 2 {
-        return Err(format!("ambient slow task did not cancel cleanly: {r_ambient:?}"));
+        return Err(format!(
+            "ambient slow task did not cancel cleanly: {r_ambient:?}"
+        ));
     }
 
     // (b) Explicit `@bot` request (`mentions_bot = true`) in Neutral tempo -> MUST clamp CANCEL_STALE -> SEND_AS_IS!
     let r_addressed = engine
-        .evaluate_slow_delivery_recheck(&grp, "ev-p1", true, false, 4_500, "rustc 1.88 info", &cancel)
+        .evaluate_slow_delivery_recheck(
+            &grp,
+            "ev-p1",
+            true,
+            false,
+            4_500,
+            "rustc 1.88 info",
+            &cancel,
+        )
         .await
         .map_err(|e| e.to_string())?;
     if r_addressed.action != DeliveryRecheckAction::SendAsIs || !r_addressed.clamped_from_cancel {
-        return Err(format!("explicit @bot request was wrongly dropped instead of clamped to SendAsIs: {r_addressed:?}"));
+        return Err(format!(
+            "explicit @bot request was wrongly dropped instead of clamped to SendAsIs: {r_addressed:?}"
+        ));
     }
 
     // (c) `REPHRASE_BRIDGE` when topic shifted -> prepends brief bridge while keeping reply verbatim!
     *scripted_choice.lock().unwrap() = "REPHRASE_BRIDGE".to_string();
     let r_bridge = engine
-        .evaluate_slow_delivery_recheck(&grp, "ev-p1", true, true, 4_500, "rustc 1.88 stabilized let-chains.", &cancel)
+        .evaluate_slow_delivery_recheck(
+            &grp,
+            "ev-p1",
+            true,
+            true,
+            4_500,
+            "rustc 1.88 stabilized let-chains.",
+            &cancel,
+        )
         .await
         .map_err(|e| e.to_string())?;
     if r_bridge.action != DeliveryRecheckAction::RephraseBridge
-        || !r_bridge.final_text.contains("rustc 1.88 stabilized let-chains.")
+        || !r_bridge
+            .final_text
+            .contains("rustc 1.88 stabilized let-chains.")
     {
         return Err(format!("REPHRASE_BRIDGE failed: {r_bridge:?}"));
     }
@@ -957,11 +1115,21 @@ async fn case_replannable_slow_delivery_recheck_and_proactive_grounding() -> Res
         .map_err(|e| e.to_string())?;
     *scripted_choice.lock().unwrap() = "CANCEL_STALE".to_string();
     let r_somber = engine
-        .evaluate_slow_delivery_recheck(&grp, "ev-p1", true, true, 4_500, "rustc 1.88 info", &cancel)
+        .evaluate_slow_delivery_recheck(
+            &grp,
+            "ev-p1",
+            true,
+            true,
+            4_500,
+            "rustc 1.88 info",
+            &cancel,
+        )
         .await
         .map_err(|e| e.to_string())?;
     if r_somber.action != DeliveryRecheckAction::CancelStale {
-        return Err(format!("Somber room crisis failed to cancel delayed slow reply: {r_somber:?}"));
+        return Err(format!(
+            "Somber room crisis failed to cancel delayed slow reply: {r_somber:?}"
+        ));
     }
 
     // 2. Zero-Cost Proactive Grounding (`salience >= 0.7` recent events + active `memory_facts`).
@@ -1051,19 +1219,74 @@ async fn case_quorum_group_expressions_recall_and_zero_zone1_mutation() -> Resul
 
     // Seed 4 messages from 3 distinct members in `grp` and 1 message in `dm`.
     let s1 = store
-        .append_inbound_event(&make_msg(&grp, "e1", "u1", "Alice", TrustTier::Member, "ship it!", now), 0.5)
+        .append_inbound_event(
+            &make_msg(
+                &grp,
+                "e1",
+                "u1",
+                "Alice",
+                TrustTier::Member,
+                "ship it!",
+                now,
+            ),
+            0.5,
+        )
         .map_err(|e| e.to_string())?;
     let s2 = store
-        .append_inbound_event(&make_msg(&grp, "e2", "u2", "Bob", TrustTier::Member, "lgtm ship it", now + 1), 0.5)
+        .append_inbound_event(
+            &make_msg(
+                &grp,
+                "e2",
+                "u2",
+                "Bob",
+                TrustTier::Member,
+                "lgtm ship it",
+                now + 1,
+            ),
+            0.5,
+        )
         .map_err(|e| e.to_string())?;
     let s3 = store
-        .append_inbound_event(&make_msg(&grp, "e3", "u1", "Alice", TrustTier::Member, "ready to ship it", now + 2), 0.5)
+        .append_inbound_event(
+            &make_msg(
+                &grp,
+                "e3",
+                "u1",
+                "Alice",
+                TrustTier::Member,
+                "ready to ship it",
+                now + 2,
+            ),
+            0.5,
+        )
         .map_err(|e| e.to_string())?;
     let s4 = store
-        .append_inbound_event(&make_msg(&grp, "e4", "u3", "Cara", TrustTier::Member, "yup ship it", now + 3), 0.5)
+        .append_inbound_event(
+            &make_msg(
+                &grp,
+                "e4",
+                "u3",
+                "Cara",
+                TrustTier::Member,
+                "yup ship it",
+                now + 3,
+            ),
+            0.5,
+        )
         .map_err(|e| e.to_string())?;
     let s_dm = store
-        .append_inbound_event(&make_msg(&dm, "edm", "owner_expr", "Owner", TrustTier::Owner, "dm msg", now), 0.5)
+        .append_inbound_event(
+            &make_msg(
+                &dm,
+                "edm",
+                "owner_expr",
+                "Owner",
+                TrustTier::Owner,
+                "dm msg",
+                now,
+            ),
+            0.5,
+        )
         .map_err(|e| e.to_string())?;
 
     // 1. `private/*` MUST be rejected!
@@ -1119,7 +1342,9 @@ async fn case_quorum_group_expressions_recall_and_zero_zone1_mutation() -> Resul
         )
         .map_err(|e| e.to_string())?;
     if bad_res.accepted != 0 || bad_res.rejected != 5 {
-        return Err(format!("PII/name/forbidden/override filter leaked expression cue: {bad_res:?}"));
+        return Err(format!(
+            "PII/name/forbidden/override filter leaked expression cue: {bad_res:?}"
+        ));
     }
 
     // 3. Quorum check: 2 speakers / 3 obs stays CANDIDATE -> 3rd speaker / 4th obs promotes ACTIVE!
@@ -1135,7 +1360,12 @@ async fn case_quorum_group_expressions_recall_and_zero_zone1_mutation() -> Resul
             now + 7,
         )
         .map_err(|e| e.to_string())?;
-    if q1.promoted != 0 || !store.load_active_group_expressions(&grp, 3).map_err(|e| e.to_string())?.is_empty() {
+    if q1.promoted != 0
+        || !store
+            .load_active_group_expressions(&grp, 3)
+            .map_err(|e| e.to_string())?
+            .is_empty()
+    {
         return Err("expression cue prematurely promoted with <3 speakers / <4 obs!".into());
     }
     let q2 = store
@@ -1150,9 +1380,17 @@ async fn case_quorum_group_expressions_recall_and_zero_zone1_mutation() -> Resul
             now + 8,
         )
         .map_err(|e| e.to_string())?;
-    let active_rows = store.load_active_group_expressions(&grp, 3).map_err(|e| e.to_string())?;
-    if q2.promoted != 1 || active_rows.len() != 1 || active_rows[0].distinct_speakers != 3 || active_rows[0].obs_count != 4 {
-        return Err(format!("expression cue failed quorum promotion at 3 speakers / 4 obs: q2={q2:?}, active={active_rows:?}"));
+    let active_rows = store
+        .load_active_group_expressions(&grp, 3)
+        .map_err(|e| e.to_string())?;
+    if q2.promoted != 1
+        || active_rows.len() != 1
+        || active_rows[0].distinct_speakers != 3
+        || active_rows[0].obs_count != 4
+    {
+        return Err(format!(
+            "expression cue failed quorum promotion at 3 speakers / 4 obs: q2={q2:?}, active={active_rows:?}"
+        ));
     }
 
     // 4. Zone 4 `<group_expression_cues>` cap (`<= 3` lines, `<= 180` chars inner body) & zero Zone 1 mutation!
@@ -1161,8 +1399,11 @@ async fn case_quorum_group_expressions_recall_and_zero_zone1_mutation() -> Resul
     let inner = rendered
         .trim_start_matches("<group_expression_cues>\n")
         .trim_end_matches("\n</group_expression_cues>");
-    if inner.lines().count() > EXPR_MAX_ZONE4_LINES || inner.chars().count() > EXPR_MAX_ZONE4_CHARS {
-        return Err(format!("Zone 4 expression block exceeded bounds: {rendered}"));
+    if inner.lines().count() > EXPR_MAX_ZONE4_LINES || inner.chars().count() > EXPR_MAX_ZONE4_CHARS
+    {
+        return Err(format!(
+            "Zone 4 expression block exceeded bounds: {rendered}"
+        ));
     }
     let persona =
         crate::persona::PersonaRegistry::neutral_fallback("Immutable Soul Core".to_string());
@@ -1174,7 +1415,9 @@ async fn case_quorum_group_expressions_recall_and_zero_zone1_mutation() -> Resul
     store
         .tombstone_recall(&grp, "e4", "u3", TrustTier::Member, now + 10)
         .map_err(|e| e.to_string())?;
-    let active_after_recall = store.load_active_group_expressions(&grp, 3).map_err(|e| e.to_string())?;
+    let active_after_recall = store
+        .load_active_group_expressions(&grp, 3)
+        .map_err(|e| e.to_string())?;
     if !active_after_recall.is_empty() {
         return Err("tombstone_recall failed to demote expression cue below quorum!".into());
     }
@@ -1189,7 +1432,14 @@ async fn case_quorum_group_expressions_recall_and_zero_zone1_mutation() -> Resul
         return Err(format!("admin pin failed: {pinned:?}"));
     }
     if store
-        .update_scope_expression_admin(expr_id, "edit", None, Some("forbidden_xyz"), &["forbidden_xyz".into()], now + 13)
+        .update_scope_expression_admin(
+            expr_id,
+            "edit",
+            None,
+            Some("forbidden_xyz"),
+            &["forbidden_xyz".into()],
+            now + 13,
+        )
         .is_ok()
     {
         return Err("admin expression edit failed to reject forbidden term!".into());
@@ -1224,7 +1474,10 @@ async fn case_dm_streaming_edit_debounce_and_language_agnostic_prompts() -> Resu
 
     // 2. Debounce & draft safety check (using 60ms debounce window to keep offline eval fast while
     //    default remains 600ms via `DM_STREAMING_EDIT_DEBOUNCE_MS`).
-    assert_eq!(crate::runtime::streaming_edit::DM_STREAMING_EDIT_DEBOUNCE_MS, 600);
+    assert_eq!(
+        crate::runtime::streaming_edit::DM_STREAMING_EDIT_DEBOUNCE_MS,
+        600
+    );
     let mut sess = DmStreamingEditSession::try_new(
         dm_tg,
         "owner_s".into(),
@@ -1246,7 +1499,10 @@ async fn case_dm_streaming_edit_debounce_and_language_agnostic_prompts() -> Resu
         .await
         .map_err(|e| e.to_string())?;
     if sess.edit_count() != 0 {
-        return Err(format!("debounce failed: emitted {} edits inside debounce window", sess.edit_count()));
+        return Err(format!(
+            "debounce failed: emitted {} edits inside debounce window",
+            sess.edit_count()
+        ));
     }
     // Wait past debounce -> single coalesced edit fires!
     tokio::time::sleep(Duration::from_millis(75)).await;
@@ -1254,7 +1510,10 @@ async fn case_dm_streaming_edit_debounce_and_language_agnostic_prompts() -> Resu
         .await
         .map_err(|e| e.to_string())?;
     if sess.edit_count() != 1 {
-        return Err(format!("expected 1 debounced edit, got {}", sess.edit_count()));
+        return Err(format!(
+            "expected 1 debounced edit, got {}",
+            sess.edit_count()
+        ));
     }
     // Forbidden term / `<delegate>` MUST be suppressed from interim edit!
     tokio::time::sleep(Duration::from_millis(75)).await;
@@ -1292,7 +1551,10 @@ async fn case_dm_streaming_edit_debounce_and_language_agnostic_prompts() -> Resu
                     trust_tier: TrustTier::Member,
                     mentions_bot: true,
                     reply_to_bot: false,
-                    text: Some("Please remember I am allergic to peanuts and help debug this stack trace".into()),
+                    text: Some(
+                        "Please remember I am allergic to peanuts and help debug this stack trace"
+                            .into(),
+                    ),
                     has_media: false,
                     attachment_tags: Vec::new(),
                     is_forwarded: false,
@@ -1330,7 +1592,10 @@ async fn case_dm_streaming_edit_debounce_and_language_agnostic_prompts() -> Resu
         Some(DecisionAnswer::Predicate { calibrated_probability, .. }) if *calibrated_probability >= 0.75
     );
     if !sal_ok || !task_ok {
-        return Err(format!("System0RulesProvider failed English salience/task heuristics: {:?}", eval_out.answers));
+        return Err(format!(
+            "System0RulesProvider failed English salience/task heuristics: {:?}",
+            eval_out.answers
+        ));
     }
 
     Ok("DM streaming editMessage (600ms debounce, TG/DC private/* only, QQ/group blocked, draft audit) & language-agnostic rules verified".into())
@@ -1360,9 +1625,13 @@ async fn case_r1_p0_security_and_correctness_regressions() -> Result<String, Str
     let owner_in_guest = firewall.authorize_scope(guest_dm.clone(), "owner_tg", TrustTier::Member);
     if spoofed_guest.effective_tier() != TrustTier::Trusted
         || spoofed_guest.can_access_owner_canonical()
-        || spoofed_guest.authorize_read(&MemoryScope::OwnerCanonical).is_ok()
+        || spoofed_guest
+            .authorize_read(&MemoryScope::OwnerCanonical)
+            .is_ok()
         || owner_in_guest.can_access_owner_canonical()
-        || owner_in_guest.authorize_write(&MemoryScope::OwnerCanonical).is_ok()
+        || owner_in_guest
+            .authorize_write(&MemoryScope::OwnerCanonical)
+            .is_ok()
     {
         return Err("P0-3 regression: guest DM obtained OwnerCanonical capability".into());
     }
@@ -1371,13 +1640,29 @@ async fn case_r1_p0_security_and_correctness_regressions() -> Result<String, Str
     // `validate_and_reassemble_wiki_write` rejects recalled / non-Owner `ev:<seq>` on `OwnerCanonical`!
     let seq_dream = store
         .append_inbound_event(
-            &make_msg(&owner_tg, "ev-dream-1", "owner_tg", "Owner", TrustTier::Owner, "Booked summit flights to Kyoto", now - 20_000),
+            &make_msg(
+                &owner_tg,
+                "ev-dream-1",
+                "owner_tg",
+                "Owner",
+                TrustTier::Owner,
+                "Booked summit flights to Kyoto",
+                now - 20_000,
+            ),
             0.9,
         )
         .map_err(|e| e.to_string())?;
     let seq_guest = store
         .append_inbound_event(
-            &make_msg(&guest_dm, "ev-guest-1", "guest_9", "Guest", TrustTier::Member, "Guest secret note", now - 19_000),
+            &make_msg(
+                &guest_dm,
+                "ev-guest-1",
+                "guest_9",
+                "Guest",
+                TrustTier::Member,
+                "Guest secret note",
+                now - 19_000,
+            ),
             0.5,
         )
         .map_err(|e| e.to_string())?;
@@ -1392,10 +1677,18 @@ async fn case_r1_p0_security_and_correctness_regressions() -> Result<String, Str
         captured_prompts: Arc::new(Mutex::new(Vec::new())),
     });
     let runner = crate::memory::dreaming::DreamingRunner::new(Arc::clone(&store), dream_llm);
-    let _ = runner.run_once(None, CancellationToken::new()).await.map_err(|e| e.to_string())?;
-    let qq_ctx = store.get_injected_context(&owner_qq, None, &[]).map_err(|e| e.to_string())?;
+    let _ = runner
+        .run_once(None, CancellationToken::new())
+        .await
+        .map_err(|e| e.to_string())?;
+    let qq_ctx = store
+        .get_injected_context(&owner_qq, None, &[])
+        .map_err(|e| e.to_string())?;
     if !qq_ctx.owner_canonical_summary.contains("Kyoto") {
-        return Err("P0-1 regression: Dreaming did not auto-mirror Owner timeline.md to OwnerCanonical".into());
+        return Err(
+            "P0-1 regression: Dreaming did not auto-mirror Owner timeline.md to OwnerCanonical"
+                .into(),
+        );
     }
     let (_, cur_canon_sha) = store
         .read_disk_wiki_with_sha(&MemoryScope::OwnerCanonical, WikiFilename::Timeline)
@@ -1410,19 +1703,37 @@ async fn case_r1_p0_security_and_correctness_regressions() -> Result<String, Str
         false,
     );
     if bad_ev_write.is_ok() {
-        return Err("P0-1 regression: OwnerCanonical accepted ev:<seq> from a non-Owner guest scope".into());
+        return Err(
+            "P0-1 regression: OwnerCanonical accepted ev:<seq> from a non-Owner guest scope".into(),
+        );
     }
 
     // P0-2: Cross-platform single-cardinality supersede authority + Contest mirror + guest recall isolation!
     let seq_lisbon = store
         .append_inbound_event(
-            &make_msg(&owner_tg, "ev-shared-id", "owner_tg", "Owner", TrustTier::Owner, "I live in Lisbon", now - 10_000),
+            &make_msg(
+                &owner_tg,
+                "ev-shared-id",
+                "owner_tg",
+                "Owner",
+                TrustTier::Owner,
+                "I live in Lisbon",
+                now - 10_000,
+            ),
             0.9,
         )
         .map_err(|e| e.to_string())?;
     let seq_tokyo = store
         .append_inbound_event(
-            &make_msg(&owner_qq, "ev-qq-tokyo", "owner_qq", "Owner", TrustTier::Owner, "I moved to Tokyo", now - 5_000),
+            &make_msg(
+                &owner_qq,
+                "ev-qq-tokyo",
+                "owner_qq",
+                "Owner",
+                TrustTier::Owner,
+                "I moved to Tokyo",
+                now - 5_000,
+            ),
             0.9,
         )
         .map_err(|e| e.to_string())?;
@@ -1482,10 +1793,19 @@ async fn case_r1_p0_security_and_correctness_regressions() -> Result<String, Str
             &FactRecallOptions::default(),
         )
         .map_err(|e| e.to_string())?;
-    if !tg_cur.facts.iter().any(|f| f.fact.object_value == "Tokyo" && f.fact.status == "ACTIVE")
-        || tg_cur.facts.iter().any(|f| f.fact.object_value == "Lisbon" && f.fact.status == "ACTIVE")
+    if !tg_cur
+        .facts
+        .iter()
+        .any(|f| f.fact.object_value == "Tokyo" && f.fact.status == "ACTIVE")
+        || tg_cur
+            .facts
+            .iter()
+            .any(|f| f.fact.object_value == "Lisbon" && f.fact.status == "ACTIVE")
     {
-        return Err(format!("P0-2 regression: Telegram current recall returned stale local Lisbon: {:?}", tg_cur.facts));
+        return Err(format!(
+            "P0-2 regression: Telegram current recall returned stale local Lisbon: {:?}",
+            tg_cur.facts
+        ));
     }
     // Telegram premise-check must return canonical SUPERSEDED Lisbon (NOT stale local ACTIVE Lisbon!).
     let tg_prem = store
@@ -1497,20 +1817,40 @@ async fn case_r1_p0_security_and_correctness_regressions() -> Result<String, Str
             &FactRecallOptions::default(),
         )
         .map_err(|e| e.to_string())?;
-    if !tg_prem.facts.iter().any(|f| f.fact.object_value == "Lisbon" && f.fact.status == "SUPERSEDED")
-        || tg_prem.facts.iter().any(|f| f.fact.object_value == "Lisbon" && f.fact.status == "ACTIVE")
+    if !tg_prem
+        .facts
+        .iter()
+        .any(|f| f.fact.object_value == "Lisbon" && f.fact.status == "SUPERSEDED")
+        || tg_prem
+            .facts
+            .iter()
+            .any(|f| f.fact.object_value == "Lisbon" && f.fact.status == "ACTIVE")
     {
         return Err("P0-2 regression: premise-check let stale local ACTIVE Lisbon outrank canonical SUPERSEDED".into());
     }
     // Guest recalling the SAME bare `event_id = "ev-shared-id"` must NOT disturb Owner's canonical fact!
     let _ = store
         .append_inbound_event(
-            &make_msg(&guest_dm, "ev-shared-id", "guest_9", "Guest", TrustTier::Member, "guest msg", now - 4_000),
+            &make_msg(
+                &guest_dm,
+                "ev-shared-id",
+                "guest_9",
+                "Guest",
+                TrustTier::Member,
+                "guest msg",
+                now - 4_000,
+            ),
             0.2,
         )
         .map_err(|e| e.to_string())?;
     let _ = store
-        .tombstone_recall(&guest_dm, "ev-shared-id", "guest_9", TrustTier::Member, now - 3_000)
+        .tombstone_recall(
+            &guest_dm,
+            "ev-shared-id",
+            "guest_9",
+            TrustTier::Member,
+            now - 3_000,
+        )
         .map_err(|e| e.to_string())?;
     let canon_after_guest = store
         .list_memory_facts(Some("owner/canonical"), Some("ACTIVE"), 10)
@@ -1521,7 +1861,15 @@ async fn case_r1_p0_security_and_correctness_regressions() -> Result<String, Str
     // Owner contesting Tokyo on QQ mirrors CONTESTED to `owner/canonical`!
     let seq_contest = store
         .append_inbound_event(
-            &make_msg(&owner_qq, "ev-qq-contest", "owner_qq", "Owner", TrustTier::Owner, "Actually Tokyo fell through", now - 2_000),
+            &make_msg(
+                &owner_qq,
+                "ev-qq-contest",
+                "owner_qq",
+                "Owner",
+                TrustTier::Owner,
+                "Actually Tokyo fell through",
+                now - 2_000,
+            ),
             0.9,
         )
         .map_err(|e| e.to_string())?;
@@ -1551,7 +1899,10 @@ async fn case_r1_p0_security_and_correctness_regressions() -> Result<String, Str
     let canon_active_post_contest = store
         .list_memory_facts(Some("owner/canonical"), Some("ACTIVE"), 10)
         .map_err(|e| e.to_string())?;
-    if canon_active_post_contest.iter().any(|f| f.object_value == "Tokyo") {
+    if canon_active_post_contest
+        .iter()
+        .any(|f| f.object_value == "Tokyo")
+    {
         return Err("P0-2 regression: Owner Contest did not mirror into owner/canonical".into());
     }
 
@@ -1612,7 +1963,15 @@ async fn case_r1_p0_security_and_correctness_regressions() -> Result<String, Str
     // WebChat due reminder delivery via `dispatch_due_webui_reminders`
     let _ = store
         .append_inbound_event(
-            &make_msg(&webui_owner, "ev-web-1", "owner", "Owner", TrustTier::Owner, "remind me", now - 5_000),
+            &make_msg(
+                &webui_owner,
+                "ev-web-1",
+                "owner",
+                "Owner",
+                TrustTier::Owner,
+                "remind me",
+                now - 5_000,
+            ),
             0.5,
         )
         .map_err(|e| e.to_string())?;
@@ -1669,15 +2028,21 @@ async fn case_r1_p0_security_and_correctness_regressions() -> Result<String, Str
     }
 
     // P0-5: Single live `telegram` adapter in AdapterRegistry NEVER falls back for `qq`/`discord`/`webui`!
-    let live_reg = crate::adapters::AdapterRegistry::with_adapter(Arc::new(MockGatewayAdapter::new("telegram", true)));
+    let live_reg = crate::adapters::AdapterRegistry::with_adapter(Arc::new(
+        MockGatewayAdapter::new("telegram", true),
+    ));
     if live_reg.get_or_default("telegram").is_none()
         || live_reg.get_or_default("qq").is_some()
         || live_reg.get_or_default("discord").is_some()
         || live_reg.get_or_default("webui").is_some()
     {
-        return Err("P0-5 regression: sole live telegram adapter accepted foreign platform fallback".into());
+        return Err(
+            "P0-5 regression: sole live telegram adapter accepted foreign platform fallback".into(),
+        );
     }
-    let sim_reg = crate::adapters::AdapterRegistry::with_adapter(Arc::new(MockGatewayAdapter::new("local-sim", false)));
+    let sim_reg = crate::adapters::AdapterRegistry::with_adapter(Arc::new(
+        MockGatewayAdapter::new("local-sim", false),
+    ));
     if sim_reg.get_or_default("telegram").is_none() || sim_reg.get_or_default("webui").is_some() {
         return Err("P0-5 regression: synthetic local-sim fallback broke".into());
     }
@@ -1685,22 +2050,72 @@ async fn case_r1_p0_security_and_correctness_regressions() -> Result<String, Str
     // P0-6: `count_newer_visible_group_messages_excluding` excludes same-burst/steered source_event_ids,
     // and `REPHRASE_BRIDGE` prepends concise bridge WITHOUT truncating long Markdown code blocks!
     let _ = store
-        .append_inbound_event(&make_msg(&grp, "ev-b1", "u1", "A", TrustTier::Member, "Part 1", now - 4_000), 0.3)
+        .append_inbound_event(
+            &make_msg(
+                &grp,
+                "ev-b1",
+                "u1",
+                "A",
+                TrustTier::Member,
+                "Part 1",
+                now - 4_000,
+            ),
+            0.3,
+        )
         .map_err(|e| e.to_string())?;
     let _ = store
-        .append_inbound_event(&make_msg(&grp, "ev-b2", "u1", "A", TrustTier::Member, "Part 2 steer", now - 3_000), 0.3)
+        .append_inbound_event(
+            &make_msg(
+                &grp,
+                "ev-b2",
+                "u1",
+                "A",
+                TrustTier::Member,
+                "Part 2 steer",
+                now - 3_000,
+            ),
+            0.3,
+        )
         .map_err(|e| e.to_string())?;
     let _ = store
-        .append_inbound_event(&make_msg(&grp, "ev-other-1", "u2", "B", TrustTier::Member, "Other msg", now - 2_000), 0.3)
+        .append_inbound_event(
+            &make_msg(
+                &grp,
+                "ev-other-1",
+                "u2",
+                "B",
+                TrustTier::Member,
+                "Other msg",
+                now - 2_000,
+            ),
+            0.3,
+        )
         .map_err(|e| e.to_string())?;
     let (cnt_excl, _) = store
-        .count_newer_visible_group_messages_excluding(&grp, "ev-b1", &["ev-b1".into(), "ev-b2".into()])
+        .count_newer_visible_group_messages_excluding(
+            &grp,
+            "ev-b1",
+            &["ev-b1".into(), "ev-b2".into()],
+        )
         .map_err(|e| e.to_string())?;
     if cnt_excl != 1 {
-        return Err(format!("P0-6 regression: burst/steer source event was miscounted as newer chatter (got {cnt_excl})"));
+        return Err(format!(
+            "P0-6 regression: burst/steer source event was miscounted as newer chatter (got {cnt_excl})"
+        ));
     }
     let _ = store
-        .append_inbound_event(&make_msg(&grp, "ev-other-2", "u3", "C", TrustTier::Member, "Second newer msg", now - 1_000), 0.3)
+        .append_inbound_event(
+            &make_msg(
+                &grp,
+                "ev-other-2",
+                "u3",
+                "C",
+                TrustTier::Member,
+                "Second newer msg",
+                now - 1_000,
+            ),
+            0.3,
+        )
         .map_err(|e| e.to_string())?;
     let long_artifact = format!(
         "```rust\n{}\n```\nAnchor: https://example.org/spec-v4",
@@ -1709,7 +2124,9 @@ async fn case_r1_p0_security_and_correctness_regressions() -> Result<String, Str
     struct AlwaysBridgeDecision;
     #[async_trait]
     impl DecisionSeam for AlwaysBridgeDecision {
-        fn provider_id(&self) -> &str { "mock-bridge" }
+        fn provider_id(&self) -> &str {
+            "mock-bridge"
+        }
         fn capabilities(&self) -> &DecisionCapabilities {
             static CAPS: DecisionCapabilities = DecisionCapabilities {
                 supports_native_batch: true,
@@ -1720,19 +2137,25 @@ async fn case_r1_p0_security_and_correctness_regressions() -> Result<String, Str
             };
             &CAPS
         }
-        async fn evaluate(&self, input: DecisionEvalInput) -> Result<DecisionEvalOutput, SeamError> {
+        async fn evaluate(
+            &self,
+            input: DecisionEvalInput,
+        ) -> Result<DecisionEvalOutput, SeamError> {
             let mut answers = HashMap::new();
             for q in input.questions {
                 if let DecisionQuestion::Choice { name, .. } = q {
                     let mut p = HashMap::new();
                     p.insert("REPHRASE_BRIDGE".into(), 0.95);
-                    answers.insert(name, DecisionAnswer::Choice {
-                        status: AnswerStatus::Ok,
-                        choice: "REPHRASE_BRIDGE".into(),
-                        raw_probabilities: p.clone(),
-                        calibrated_probabilities: p,
-                        entropy: 0.05,
-                    });
+                    answers.insert(
+                        name,
+                        DecisionAnswer::Choice {
+                            status: AnswerStatus::Ok,
+                            choice: "REPHRASE_BRIDGE".into(),
+                            raw_probabilities: p.clone(),
+                            calibrated_probabilities: p,
+                            entropy: 0.05,
+                        },
+                    );
                 }
             }
             Ok(DecisionEvalOutput {
@@ -1746,7 +2169,10 @@ async fn case_r1_p0_security_and_correctness_regressions() -> Result<String, Str
     let bridge_engine = SocialEngine::new(
         firewall.clone(),
         Arc::clone(&store),
-        Arc::new(DecisionRouter::new(vec![Arc::new(AlwaysBridgeDecision)], Duration::from_millis(250))),
+        Arc::new(DecisionRouter::new(
+            vec![Arc::new(AlwaysBridgeDecision)],
+            Duration::from_millis(250),
+        )),
         Arc::new(StaticReplyLlm {
             reply: "Circling back to your earlier question:".into(),
             captured_prompts: Arc::new(Mutex::new(Vec::new())),
@@ -1770,7 +2196,9 @@ async fn case_r1_p0_security_and_correctness_regressions() -> Result<String, Str
         || !bridged.final_text.contains("Circling back")
         || !bridged.final_text.contains(&long_artifact)
     {
-        return Err("P0-6 regression: REPHRASE_BRIDGE truncated or corrupted long DirectArtifact".into());
+        return Err(
+            "P0-6 regression: REPHRASE_BRIDGE truncated or corrupted long DirectArtifact".into(),
+        );
     }
 
     // P0-7: Streaming edit strips `<sticker>`/`<at>`/`<quote>`/unclosed `<`, clears buffer on reset sentinel!
@@ -1784,12 +2212,16 @@ async fn case_r1_p0_security_and_correctness_regressions() -> Result<String, Str
     )?
     .with_forbidden_terms(vec!["banned_secret_word".into()]);
     // Attempt 1 contains forbidden term + raw internal tags -> suppressed!
-    let _ = sess.push_delta("Bad attempt banned_secret_word <sticker vibe=\"happy\"/> <at uid=\"123\"/>").await;
+    let _ = sess
+        .push_delta("Bad attempt banned_secret_word <sticker vibe=\"happy\"/> <at uid=\"123\"/>")
+        .await;
     if !tg_stream.sent.lock().unwrap().is_empty() {
         return Err("P0-7 regression: forbidden draft leaked during streaming".into());
     }
     // Reset sentinel clears buffer so retry attempt succeeds cleanly without concatenating Attempt 1!
-    let _ = sess.push_delta(crate::cognition::voice::VOICE_STREAM_RESET_SENTINEL).await;
+    let _ = sess
+        .push_delta(crate::cognition::voice::VOICE_STREAM_RESET_SENTINEL)
+        .await;
     let _ = sess.push_delta("Clean answer with <sticker vibe=\"smile\"/> <at uid=\"1\"/> <quote id=\"9\"/> ready <unclosed").await;
     let sent_after = tg_stream.sent.lock().unwrap().clone();
     if sent_after.len() != 1
@@ -1799,7 +2231,9 @@ async fn case_r1_p0_security_and_correctness_regressions() -> Result<String, Str
         || sent_after[0].1.contains("<unclosed")
         || sent_after[0].1.contains("banned_secret_word")
     {
-        return Err(format!("P0-7 regression: streaming draft leaked tags or failed reset: {sent_after:?}"));
+        return Err(format!(
+            "P0-7 regression: streaming draft leaked tags or failed reset: {sent_after:?}"
+        ));
     }
 
     // P0-9 + P1-4: Direct PK `get_scope_expression`, safety re-validation on approve/pin,
@@ -1809,7 +2243,15 @@ async fn case_r1_p0_security_and_correctness_regressions() -> Result<String, Str
     for (i, u) in ["u1", "u2", "u3", "u1"].iter().enumerate() {
         let s = store
             .append_inbound_event(
-                &make_msg(&grp_e, &format!("ee-{i}"), u, u, TrustTier::Member, "ship it clean!", now - 10_000 + i as i64 * 100),
+                &make_msg(
+                    &grp_e,
+                    &format!("ee-{i}"),
+                    u,
+                    u,
+                    TrustTier::Member,
+                    "ship it clean!",
+                    now - 10_000 + i as i64 * 100,
+                ),
                 0.5,
             )
             .map_err(|e| e.to_string())?;
@@ -1834,7 +2276,9 @@ async fn case_r1_p0_security_and_correctness_regressions() -> Result<String, Str
             now,
         )
         .map_err(|e| e.to_string())?;
-    let rows = store.list_scope_expressions(Some(&grp_e.to_key()), None, 10).map_err(|e| e.to_string())?;
+    let rows = store
+        .list_scope_expressions(Some(&grp_e.to_key()), None, 10)
+        .map_err(|e| e.to_string())?;
     if rows.len() != 2 {
         return Err("P0-9 setup failed".into());
     }
@@ -1846,22 +2290,42 @@ async fn case_r1_p0_security_and_correctness_regressions() -> Result<String, Str
         .iter()
         .find(|r| r.expr_id != ship_row.expr_id)
         .ok_or_else(|| "P0-9 missing other_row".to_string())?;
-    if store.get_scope_expression(ship_row.expr_id).map_err(|e| e.to_string())?.is_none() {
+    if store
+        .get_scope_expression(ship_row.expr_id)
+        .map_err(|e| e.to_string())?
+        .is_none()
+    {
         return Err("P0-9 regression: get_scope_expression PK lookup returned None".into());
     }
     // Re-validation on approve/pin with forbidden term MUST reject!
     if store
-        .update_scope_expression_admin(ship_row.expr_id, "pin", None, None, &["ship it".into()], now)
+        .update_scope_expression_admin(
+            ship_row.expr_id,
+            "pin",
+            None,
+            None,
+            &["ship it".into()],
+            now,
+        )
         .is_ok()
     {
         return Err("P0-9 regression: pin bypassed forbidden_terms re-validation".into());
     }
     // Duplicate normalized edit MUST return clean PolicyViolation error!
     if store
-        .update_scope_expression_admin(ship_row.expr_id, "edit", None, Some(&other_row.style_cue), &[], now)
+        .update_scope_expression_admin(
+            ship_row.expr_id,
+            "edit",
+            None,
+            Some(&other_row.style_cue),
+            &[],
+            now,
+        )
         .is_ok()
     {
-        return Err("P0-9 regression: duplicate (scope, style_norm) edit was not rejected cleanly".into());
+        return Err(
+            "P0-9 regression: duplicate (scope, style_norm) edit was not rejected cleanly".into(),
+        );
     }
     // Short `< 2` char normalized edit MUST reject!
     if store
@@ -1874,14 +2338,22 @@ async fn case_r1_p0_security_and_correctness_regressions() -> Result<String, Str
     let _ = store
         .apply_message_edit(&grp_e, "ee-2", "u3", "changed message")
         .map_err(|e| e.to_string())?;
-    let after_edit = store.get_scope_expression(ship_row.expr_id).map_err(|e| e.to_string())?;
+    let after_edit = store
+        .get_scope_expression(ship_row.expr_id)
+        .map_err(|e| e.to_string())?;
     if after_edit.as_ref().is_some_and(|r| r.status == "ACTIVE") {
         return Err("P1-4 regression: apply_message_edit failed to scrub expression sighting & demote below quorum".into());
     }
 
     // P1-2: Explicit non-existent adapters config path MUST fail closed instead of silently falling through!
-    if AdaptersConfig::load_or_detect_from_env(Some("/nonexistent/just-martin-missing-adapters.json")).is_ok() {
-        return Err("P1-2 regression: missing explicit adapters config path did not return an error".into());
+    if AdaptersConfig::load_or_detect_from_env(Some(
+        "/nonexistent/just-martin-missing-adapters.json",
+    ))
+    .is_ok()
+    {
+        return Err(
+            "P1-2 regression: missing explicit adapters config path did not return an error".into(),
+        );
     }
 
     Ok("All 9 R1 P0 security/correctness regressions & P1 hardening checks passed".into())
@@ -1894,11 +2366,6 @@ mod tests {
     #[tokio::test]
     async fn privacy_ci_gateway_phase4_eval_suite_passes_all_cases() {
         let summary = run_privacy_ci_gateway_eval().await.unwrap();
-        assert_eq!(
-            summary.passed,
-            summary.total,
-            "{}",
-            summary.format_report()
-        );
+        assert_eq!(summary.passed, summary.total, "{}", summary.format_report());
     }
 }

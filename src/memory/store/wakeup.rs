@@ -1,7 +1,7 @@
 //! Durable SQLite backing store for the Unified `WakeupBus` (`wakeup_jobs`, RFC-0005 §4.3).
 //!
 //! Consolidates `ReminderText`, `AgentWorkflow`, `InboundWebhook`, `ApprovalResume`,
-//! `ProactiveCheckin`, and `OfflineMaintenance` into a single transactional queue with:
+//! `ProactiveCheckin`, `ProactiveFollowup`, and `OfflineMaintenance` into a single transactional queue with:
 //! - Atomic `SCHEDULED -> RUNNING` claiming so concurrent workers never double-fire a job;
 //! - Normalized output SHA-256 deduplication (`deliver_if_changed`) for quiet monitoring workflows;
 //! - Per-scope active workflow caps (`workflowMaxPerScope`) and rolling 24h daily run caps
@@ -23,6 +23,8 @@ pub enum WakeupJobKind {
     InboundWebhook,
     ApprovalResume,
     ProactiveCheckin,
+    /// Asks one person how a plan they mentioned went.
+    ProactiveFollowup,
     OfflineMaintenance,
 }
 
@@ -34,6 +36,7 @@ impl WakeupJobKind {
             Self::InboundWebhook => "InboundWebhook",
             Self::ApprovalResume => "ApprovalResume",
             Self::ProactiveCheckin => "ProactiveCheckin",
+            Self::ProactiveFollowup => "ProactiveFollowup",
             Self::OfflineMaintenance => "OfflineMaintenance",
         }
     }
@@ -45,6 +48,7 @@ impl WakeupJobKind {
             "InboundWebhook" => Some(Self::InboundWebhook),
             "ApprovalResume" => Some(Self::ApprovalResume),
             "ProactiveCheckin" => Some(Self::ProactiveCheckin),
+            "ProactiveFollowup" => Some(Self::ProactiveFollowup),
             "OfflineMaintenance" => Some(Self::OfflineMaintenance),
             _ => None,
         }
@@ -162,7 +166,9 @@ pub(super) fn cancel_wakeup_jobs_for_recalled_event_in_tx(
          WHERE scope = ?1 AND status IN ('SCHEDULED', 'RUNNING')",
     )?;
     let rows: Vec<(String, String, String)> = stmt
-        .query_map(params![scope_key], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .query_map(params![scope_key], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })?
         .collect::<Result<Vec<_>, _>>()?;
     drop(stmt);
 
@@ -239,8 +245,8 @@ impl ScopedMemoryStore {
     ) -> Result<WakeupJobRow, MemoryError> {
         let job_id = format!("wk-{}", Uuid::new_v4());
         let short_id = generate_job_short_id();
-        let src_json = serde_json::to_string(&input.source_event_ids)
-            .unwrap_or_else(|_| "[]".to_string());
+        let src_json =
+            serde_json::to_string(&input.source_event_ids).unwrap_or_else(|_| "[]".to_string());
         let max_fires = input.max_fires.max(1);
         let sched = if input.schedule_kind == "cron" {
             "cron"
@@ -421,7 +427,13 @@ impl ScopedMemoryStore {
                      last_output_sha256 = COALESCE(?4, last_output_sha256),
                      updated_at = ?3
                  WHERE job_id = ?5 AND status = 'RUNNING'",
-                params![next_run_at.unwrap(), next_fires, now_ts, new_output_sha256, job_id],
+                params![
+                    next_run_at.unwrap(),
+                    next_fires,
+                    now_ts,
+                    new_output_sha256,
+                    job_id
+                ],
             )?;
         } else {
             tx.execute(
@@ -583,7 +595,7 @@ impl ScopedMemoryStore {
             "DELETE FROM wakeup_jobs
              WHERE job_id IN (
                  SELECT job_id FROM wakeup_jobs
-                 WHERE kind IN ('OfflineMaintenance', 'ProactiveCheckin')
+                 WHERE kind IN ('OfflineMaintenance', 'ProactiveCheckin', 'ProactiveFollowup')
                    AND status IN ('COMPLETED', 'FAILED', 'CANCELLED')
                    AND updated_at < ?1
                  ORDER BY updated_at ASC
@@ -595,7 +607,7 @@ impl ScopedMemoryStore {
             "DELETE FROM wakeup_job_runs
              WHERE run_id IN (
                  SELECT run_id FROM wakeup_job_runs
-                 WHERE kind IN ('OfflineMaintenance', 'ProactiveCheckin')
+                 WHERE kind IN ('OfflineMaintenance', 'ProactiveCheckin', 'ProactiveFollowup')
                    AND fired_at < ?1
                  ORDER BY fired_at ASC
                  LIMIT ?2
