@@ -123,7 +123,7 @@ tokio::spawn(async move {
   - **MCP External Tool Plane** ([config/mcp-servers.example.json](config/mcp-servers.example.json)): `JUST_MARTIN_MCP_CONFIG` (default `config/mcp-servers.json`)
   - **Sticker Engine & Three-Tier Media Cache** ([data/stickers/packs/_example/manifest.json](data/stickers/packs/_example/manifest.json)): `STICKERS_ROOT`, `MEDIA_CACHE_ROOT`, `STICKER_ENABLED`, `STICKER_INTAKE_MODE` (`stickers_and_memes|stickers_only|disabled`), `STICKER_MAX_PER_SCOPE` (default `200`), `STICKER_SELECTOR_MODE` (`hybrid_rrf|hybrid_plus_llm_rerank`), `STICKER_QUORUM_MIN_SENDERS`, `STICKER_MIN_COOLDOWN_SECS`, `STICKER_ANTI_REPEAT_SECS`, `STICKER_MAX_CONCURRENT_CURATIONS`, `STICKER_DAILY_VISION_LIMIT`, `STICKER_MAX_SENDS_PER_HOUR`
   - **Controlled Low-Frequency Proactive Engagement & Isolated Outbound Review**: `PROACTIVE_ENABLED` (default `false`; also per persona and scope via `initiativePolicy.proactive`, which picks idle check-ins, follow-ups or both), `PROACTIVE_POLL_SECS`, `PROACTIVE_MIN_IDLE_SECS`, `PROACTIVE_COOLDOWN_SECS`, `PROACTIVE_QUIET_START_HOUR`, `PROACTIVE_QUIET_END_HOUR`; `OUTBOUND_REVIEW_ENABLED` (also per-scope `outboundReview`)
-  - **Background Daemons**: `REMINDER_POLL_SECS` (default `5`), `DREAM_INTERVAL_SECS` (default `3600`), `JUST_MARTIN_SHADOW=1`, `JUST_MARTIN_ALLOW_SCOPES`
+  - **Background Daemons**: `REMINDER_POLL_SECS` (default `5`), `DREAM_INTERVAL_SECS` (default `3600`), `DREAM_MAX_OUTPUT_TOKENS` (Pass-1 dreaming patch budget, default `12288`; a smaller value silently truncates the JSON patch), `JUST_MARTIN_SHADOW=1`, `JUST_MARTIN_ALLOW_SCOPES`
 
 ## Documentation & Source Map
 
