@@ -117,12 +117,12 @@ impl GateReport {
     pub fn estimated_recall(&self) -> Option<f64> {
         let hits = self.respond as f64 * self.precision()?;
         let misses = (self.total - self.respond) as f64 * self.miss_rate()?;
-        (hits + misses > 0.0).then(|| hits / (hits + misses))
+        (hits + misses > 0.0).then_some(hits / (hits + misses))
     }
 }
 
 fn ratio(part: usize, whole: usize) -> Option<f64> {
-    (whole > 0).then(|| part as f64 / whole as f64)
+    (whole > 0).then_some(part as f64 / whole as f64)
 }
 
 fn percentile(sorted: &[u64], pct: usize) -> u64 {

@@ -359,7 +359,7 @@ impl TelemetrySink {
             .fold((0u64, 0u64), |(acc_i, acc_c), (_, i, c)| {
                 (acc_i + u64::from(*i), acc_c + u64::from(*c))
             });
-        let rolling_pct = (sum_in > 0).then(|| (sum_cached as f64 / sum_in as f64) * 100.0);
+        let rolling_pct = (sum_in > 0).then_some((sum_cached as f64 / sum_in as f64) * 100.0);
         let global_cap = self.budget.global_daily_micro_usd();
         let global_exceeded = global_cap.is_some_and(|cap| st.global_micro_usd >= cap);
         let cache_hit_alert_active = samples >= 5
